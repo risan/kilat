@@ -797,7 +797,12 @@ impl App {
                 self.load_sheet(id, sheet);
             }
             Ok(Loaded::Doc(doc)) => {
+                let warning = doc.warning.clone();
                 tab.view = View::Doc(Box::new(DocView::new(*doc)));
+
+                if let Some(warning) = warning {
+                    self.say(&warning);
+                }
             }
             Err(error) => {
                 tab.view = View::Message(format!("{error:#}"));
@@ -833,8 +838,11 @@ impl App {
                 proxy.send(Msg::Sheet(id, cancel.clone(), event));
                 !cancel.load(Ordering::Relaxed)
             });
-            let error = result.err().map(|e| format!("{e:#}"));
-            proxy.send(Msg::SheetDone(id, cancel, error));
+            let warning = match result {
+                Err(error) => Some(format!("Part of this sheet could not be read: {error:#}")),
+                Ok(_) => book.warning().map(str::to_owned),
+            };
+            proxy.send(Msg::SheetDone(id, cancel, warning));
         });
     }
 
@@ -1367,14 +1375,14 @@ impl App {
                     grid.add(event);
                 }
             }
-            Msg::SheetDone(id, cancel, error) => {
+            Msg::SheetDone(id, cancel, warning) => {
                 if !cancel.load(Ordering::Relaxed) {
                     if let Some(grid) = self.grid_by_id(id) {
                         grid.sheet_done();
                     }
 
-                    if let Some(error) = error {
-                        self.say(&format!("Part of this sheet could not be read: {error}"));
+                    if let Some(warning) = warning {
+                        self.say(&warning);
                     }
                 }
             }
