@@ -34,6 +34,28 @@ Settings are in `%APPDATA%\Kilat\settings.txt`. The environment variable `KILAT_
 folder. After a crash or a shutdown, unsaved text and the changed rows of tables are in the
 folder `recovered` next to it.
 
+## Speed
+
+Measured with `scripts/measure.ps1` on one PC on 30 December 2026: a small project with one open file,
+all processes of each program, second and later starts. Zed was still working in the background when
+its memory was read.
+
+| | Text visible | Private memory | Peak |
+|---|---|---|---|
+| Kilat | 59–63 ms | 3 MB | 3 MB |
+| Sublime Text | 220–229 ms | 55–56 MB | 65 MB |
+| Zed | 497–527 ms | 261–465 MB | 422–587 MB |
+
+The first start after a while takes longer: 0.5 s, 1.3 s and 1.8 s.
+
+| File in Kilat | Text visible | Private memory | Peak |
+|---|---|---|---|
+| CSV, 100 MB | 76 ms | 4 MB | 5 MB |
+| CSV, 1 GB, 8.7 million rows | 56 ms | 4 MB | 6 MB |
+| TypeScript, 43 MB | 73 ms | 48 MB | 131 MB |
+| Excel, 150,000 rows | 59 ms | 24 MB | 25 MB |
+| Word, small | 74 ms | 3 MB | 3 MB |
+
 ## Build
 
 You need Rust and the Visual Studio C++ build tools on Windows.
