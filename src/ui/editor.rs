@@ -7,17 +7,24 @@ use kilat_core::canvas::{Rect, mix, with_alpha};
 use kilat_core::git::Hunk;
 use kilat_core::syntax::{Highlighter, Kind, Lang, Span, StateId};
 use regex::Regex;
+use std::cell::RefCell;
 use std::ops::Range;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// Longer lines are drawn without colours.
 const MAX_COLORED_LINE: usize = 20_000;
-/// In still longer lines a comment may start without being noticed.
-const MAX_LEXED_LINE: usize = 1 << 20;
 pub const MAX_FOUND: usize = 100_000;
+/// The most text after a replacement.
+const MAX_REPLACED: usize = 256 << 20;
+/// The bytes in a part of a line that is not wrapped.
+const PART: usize = 1 << 10;
+const MAX_LONG_LINES: usize = 4;
 /// Time per frame to colour lines above the screen, after a jump far down.
 const LEX_BUDGET: Duration = Duration::from_millis(6);
+/// The bytes after which the time is looked at.
+const LEX_STEP: usize = 8 << 10;
 
 pub struct Editor {
     pub buffer: Buffer,
@@ -41,11 +48,41 @@ pub struct Editor {
     pub hunks_version: Option<u64>,
     pub found: Vec<Range<usize>>,
     found_for: Option<(u64, String)>,
+    /// Finds the matches after the first `MAX_FOUND`.
+    found_with: Option<Regex>,
     /// The name under the mouse while Ctrl is down.
     pub link: Option<Range<usize>>,
     /// The part that was selected first, while the mouse extends by words or lines.
     drag_unit: Option<(Range<usize>, u32)>,
     reveal: Option<Reveal>,
+    /// The layouts of very long lines on the screen: the version of the text, the line and its layout.
+    long_lines: RefCell<Vec<(u64, usize, Rc<Layout>)>>,
+}
+
+/// A line of text in parts. With wrapping, each part is a row on the screen. Otherwise only a very
+/// long line has more than one, so that not all of it has to be measured and drawn.
+struct Layout {
+    text: String,
+    parts: Vec<Part>,
+}
+
+#[derive(Clone, Copy)]
+struct Part {
+    start: usize,
+    x: f32,
+}
+
+impl Layout {
+    /// The part with a byte.
+    fn part_at(&self, byte: usize) -> usize {
+        self.parts.partition_point(|p| p.start <= byte) - 1
+    }
+
+    fn range(&self, part: usize) -> Range<usize> {
+        let end = self.parts.get(part + 1).map_or(self.text.len(), |p| p.start);
+
+        self.parts[part].start..end
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -84,9 +121,11 @@ impl Editor {
             hunks_version: None,
             found: Vec::new(),
             found_for: None,
+            found_with: None,
             link: None,
             drag_unit: None,
             reveal: None,
+            long_lines: RefCell::default(),
         }
     }
 
@@ -107,6 +146,7 @@ impl Editor {
 
     pub fn set_wrap(&mut self, wrap: bool) {
         self.wrap = wrap;
+        self.long_lines.take();
         self.wrap_width = 0.0;
         self.widest = 0.0;
         self.reveal = Some(Reveal::Near);
@@ -123,6 +163,14 @@ impl Editor {
         self.buffer
             .set_caret((start + column).min(self.buffer.line_end(line)));
         self.reveal = Some(Reveal::Center);
+    }
+
+    /// Selects bytes that count from the start of a line. They may go beyond its end.
+    pub fn select_in_line(&mut self, line: usize, bytes: Range<usize>) {
+        let line = line.min(self.buffer.line_count() - 1);
+        let start = self.buffer.line_start(line);
+        let place = |byte: usize| self.buffer.boundary((start + byte).min(self.buffer.len()));
+        self.select(place(bytes.start)..place(bytes.end));
     }
 
     pub fn select(&mut self, range: Range<usize>) {
@@ -169,7 +217,7 @@ impl Editor {
         for (i, height) in heights.into_iter().enumerate() {
             total += if height == 0 {
                 self.buffer.read_line(i, &mut line);
-                self.breaks(ui, &line).len() as u32
+                self.parts(ui, &line).len() as u32
             } else {
                 height
             };
@@ -220,28 +268,10 @@ impl Editor {
         });
     }
 
-    /// Reads a line and lexes it, up to the given length. Returns the state after it.
-    fn lex(&mut self, line: usize, most: usize, text: &mut String, spans: &mut Vec<Span>) -> StateId {
-        self.buffer.read_line(line, text);
-        let state = self.states[line];
-
-        if text.len() > most {
-            spans.clear();
-            spans.push(Span {
-                end: text.len() as u32,
-                kind: Kind::Text,
-            });
-            return state;
-        }
-
-        self.highlighter.line(state, text, spans)
-    }
-
     /// Makes the states up to `last` known, as far as the time allows. False when there is more to do.
     fn lex_to(&mut self, last: usize, started: Instant) -> bool {
         let mut text = String::new();
-        let mut spans = Vec::new();
-        let mut count = 0;
+        let mut size = 0;
 
         loop {
             let line = match self.relex {
@@ -250,13 +280,18 @@ impl Editor {
                 _ => return true,
             };
 
-            count += 1;
+            if size > LEX_STEP {
+                size = 0;
 
-            if count % 64 == 0 && started.elapsed() > LEX_BUDGET {
-                return false;
+                if started.elapsed() > LEX_BUDGET {
+                    return false;
+                }
             }
 
-            let next = self.lex(line, MAX_LEXED_LINE, &mut text, &mut spans);
+            self.buffer.read_line(line, &mut text);
+            // An empty line costs time too.
+            size += text.len() + 32;
+            let next = self.highlighter.state_after(self.states[line], &text);
 
             if let Some((_, stable)) = self.relex.filter(|r| r.0 == line) {
                 if line + 1 >= self.states.len() {
@@ -282,24 +317,70 @@ impl Editor {
         ui.text.advance(font) * 4.0
     }
 
-    /// Where a line is broken into screen rows; the first entry is always 0.
-    fn breaks(&self, ui: &mut Ui, line: &str) -> Vec<usize> {
-        let mut breaks = vec![0];
+    fn layout(&self, ui: &mut Ui, line: usize) -> Rc<Layout> {
+        let version = self.buffer.version();
+        let mut kept = self.long_lines.borrow_mut();
+        kept.retain(|l| l.0 == version);
 
-        if !self.wrap {
-            return breaks;
+        if let Some(found) = kept.iter().find(|l| l.1 == line) {
+            return found.2.clone();
         }
+
+        let mut text = String::new();
+        self.buffer.read_line(line, &mut text);
+        let parts = self.parts(ui, &text);
+        let layout = Rc::new(Layout { text, parts });
+
+        if layout.text.len() > MAX_COLORED_LINE {
+            if kept.len() == MAX_LONG_LINES {
+                kept.remove(0);
+            }
+
+            kept.push((version, line, layout.clone()));
+        }
+
+        layout
+    }
+
+    /// Divides a line; the first part always starts at 0.
+    fn parts(&self, ui: &mut Ui, line: &str) -> Vec<Part> {
+        let mut parts = vec![Part { start: 0, x: 0.0 }];
 
         let font = ui.code_font();
         let advance = ui.text.advance(font);
         let width = self.wrap_width;
+        let tab = advance * 4.0;
+
+        if !self.wrap {
+            let mut start = 0;
+            let mut x = 0.0;
+
+            while line.len() - start > 2 * PART {
+                let mut end = start + PART;
+
+                while !line.is_char_boundary(end) {
+                    end -= 1;
+                }
+
+                // Behind a tab, the next tabs are at the same places as from the start of the line.
+                if let Some(at) = line[start..end].rfind('\t') {
+                    end = start + at + 1;
+                }
+
+                x += ui.text.width_from(font, &line[start..end], x, tab);
+                start = end;
+                parts.push(Part { start, x });
+            }
+
+            return parts;
+        }
+
         let tabs = line.bytes().filter(|b| *b == b'\t').count();
 
         if (line.len() + tabs * 3) as f32 * advance <= width {
-            return breaks;
+            return parts;
         }
 
-        let tab = advance * 4.0;
         let mut start = 0;
         let mut x = 0.0;
         let mut space = None;
@@ -314,7 +395,7 @@ impl Editor {
 
             if x + step > width && i > start {
                 start = space.filter(|s| *s > start).unwrap_or(i);
-                breaks.push(start);
+                parts.push(Part { start, x: 0.0 });
                 x = ui.text.width_from(font, &line[start..i], 0.0, tab);
                 space = None;
             }
@@ -326,7 +407,7 @@ impl Editor {
             }
         }
 
-        breaks
+        parts
     }
 
     fn update_wrap(&mut self, ui: &mut Ui, width: f32) {
@@ -335,6 +416,7 @@ impl Editor {
         }
 
         self.wrap_width = width;
+        self.long_lines.take();
         self.fill_rows(ui, Vec::new());
     }
 
@@ -367,37 +449,41 @@ impl Editor {
     /// The screen row and x of a byte offset.
     fn locate(&self, ui: &mut Ui, offset: usize) -> (usize, f32) {
         let line = self.buffer.line_of(offset);
-        let mut text = String::new();
-        self.buffer.read_line(line, &mut text);
-        let column = (offset - self.buffer.line_start(line)).min(text.len());
-        let breaks = self.breaks(ui, &text);
-        let part = breaks.partition_point(|b| *b <= column) - 1;
+        let layout = self.layout(ui, line);
+        let column = (offset - self.buffer.line_start(line)).min(layout.text.len());
+        let index = layout.part_at(column);
+        let part = layout.parts[index];
         let font = ui.code_font();
         let tab = Self::tab_width(ui);
+        let row = self.first_row(line) + if self.wrap { index } else { 0 };
+        let width = ui
+            .text
+            .width_from(font, &layout.text[part.start..column], part.x, tab);
 
-        (
-            self.first_row(line) + part,
-            ui.text.width_from(font, &text[breaks[part]..column], 0.0, tab),
-        )
+        (row, part.x + width)
     }
 
     fn offset_at_row(&self, ui: &mut Ui, row: usize, x: f32) -> usize {
         let line = self.line_at_row(row);
-        let mut text = String::new();
-        self.buffer.read_line(line, &mut text);
-        let breaks = self.breaks(ui, &text);
-        let part = (row.saturating_sub(self.first_row(line))).min(breaks.len() - 1);
-        let end = breaks.get(part + 1).copied().unwrap_or(text.len());
+        let layout = self.layout(ui, line);
+        let index = if self.wrap {
+            row.saturating_sub(self.first_row(line))
+                .min(layout.parts.len() - 1)
+        } else {
+            layout.parts.partition_point(|p| p.x <= x).max(1) - 1
+        };
+        let part = layout.range(index);
+        let text = &layout.text[part.clone()];
         let font = ui.code_font();
         let tab = Self::tab_width(ui);
-        let mut column = breaks[part] + ui.text.offset_at(font, &text[breaks[part]..end], x, tab);
+        let mut column = ui.text.offset_at(font, text, x - layout.parts[index].x, tab);
 
         // The end of a wrapped row belongs to the next row.
-        if part + 1 < breaks.len() && column == end {
-            column = text[..end].char_indices().next_back().map_or(0, |(i, _)| i);
+        if self.wrap && index + 1 < layout.parts.len() && column == text.len() {
+            column = text.char_indices().next_back().map_or(0, |(i, _)| i);
         }
 
-        self.buffer.line_start(line) + column
+        self.buffer.line_start(line) + part.start + column
     }
 
     pub fn offset_at(&self, ui: &mut Ui, x: i32, y: i32) -> usize {
@@ -545,6 +631,7 @@ impl Editor {
                 .map(|m| m.range()),
         );
         self.found_for = Some(key);
+        self.found_with = Some(pattern.clone());
     }
 
     /// Selects the next match after the caret, or the one before it.
@@ -565,7 +652,14 @@ impl Editor {
         } else {
             (self.found.partition_point(|m| m.start < sel.start) + count - 1) % count
         };
-        let range = self.found[index].clone();
+        let mut range = self.found[index].clone();
+
+        if count == MAX_FOUND
+            && let Some(other) = self.find_beyond(&sel, forward)
+        {
+            range = other;
+        }
+
         let row = self.first_row(self.buffer.line_of(range.start).min(self.buffer.line_count() - 1));
         let y = row as f64 * self.row_height as f64;
         let visible =
@@ -575,6 +669,52 @@ impl Editor {
         if visible {
             self.reveal = Some(Reveal::Near);
         }
+    }
+
+    /// The next match when it is not in the list of the first `MAX_FOUND`.
+    fn find_beyond(&self, sel: &Range<usize>, forward: bool) -> Option<Range<usize>> {
+        let pattern = self.found_with.as_ref()?;
+        let last = self.found.last()?;
+        let is_past = if forward {
+            sel.end > last.start
+        } else {
+            sel.start > last.end
+        };
+        let wraps_back = !forward && sel.start <= self.found[0].start;
+
+        if !is_past && !wraps_back {
+            return None;
+        }
+
+        let text = self.buffer.text();
+        let mut at = if forward { sel.end } else { last.end };
+        let mut hit = None;
+
+        // `find_at` still sees the text before `at`, which matters for word borders.
+        while let Some(found) = pattern.find_at(&text, at) {
+            if !forward && !wraps_back && found.start() >= sel.start {
+                break;
+            }
+
+            if found.is_empty() {
+                let next = text[found.end()..].chars().next();
+                let Some(next) = next else {
+                    break;
+                };
+
+                at = found.end() + next.len_utf8();
+                continue;
+            }
+
+            hit = Some(found.range());
+            at = found.end();
+
+            if forward {
+                break;
+            }
+        }
+
+        hit
     }
 
     /// The number of the selected match, starting at 1.
@@ -587,8 +727,9 @@ impl Editor {
     }
 
     /// Replaces the selected match, or all of them. With `expand`, for a regular expression, `$1`
-    /// and `\n` have their meaning; otherwise the new text is taken as it is.
-    pub fn replace(&mut self, pattern: &Regex, with: &str, expand: bool, all: bool) -> usize {
+    /// and `\n` have their meaning; otherwise the new text is taken as it is. None when the text would
+    /// become too large; then nothing changes.
+    pub fn replace(&mut self, pattern: &Regex, with: &str, expand: bool, all: bool) -> Option<usize> {
         let selected = self.buffer.primary().range();
         let text = self.buffer.text();
         let with = if expand {
@@ -596,24 +737,33 @@ impl Editor {
         } else {
             with.to_owned()
         };
-        let edits: Vec<Edit> = pattern
-            .captures_iter(&text)
-            .filter(|c| !c[0].is_empty() && (all || c.get_match().range() == selected))
-            .map(|c| {
-                let mut new = String::new();
+        let mut edits: Vec<Edit> = Vec::new();
+        let mut size = text.len();
 
-                if expand {
-                    c.expand(&with, &mut new);
-                } else {
-                    new.push_str(&with);
-                }
+        for found in pattern.captures_iter(&text) {
+            let range = found.get_match().range();
 
-                Edit {
-                    range: c.get_match().range(),
-                    text: new,
-                }
-            })
-            .collect();
+            if range.is_empty() || (!all && range != selected) {
+                continue;
+            }
+
+            let mut new = String::new();
+
+            if expand {
+                found.expand(&with, &mut new);
+            } else {
+                new.push_str(&with);
+            }
+
+            size += new.len();
+
+            if size > MAX_REPLACED {
+                return None;
+            }
+
+            edits.push(Edit { range, text: new });
+        }
+
         let count = edits.len();
 
         if count > 0 {
@@ -625,7 +775,7 @@ impl Editor {
             }
         }
 
-        count
+        Some(count)
     }
 
     /// Jumps to the next or previous group of changed lines.
@@ -738,15 +888,16 @@ impl Editor {
         let caret_line = self.buffer.line_of(self.buffer.primary().head);
         let bracket = self.buffer.matching_bracket(self.buffer.primary().head);
         let current = self.buffer.primary().range();
-        let mut text = String::new();
         let mut spans = Vec::new();
         let origin = text_area.x as f32 - self.scroll.x as f32;
 
         for line in lines.0..=lines.1 {
-            if line < self.states.len() {
-                self.lex(line, MAX_COLORED_LINE, &mut text, &mut spans);
+            let layout = self.layout(ui, line);
+            let text = &layout.text;
+
+            if line < self.states.len() && text.len() <= MAX_COLORED_LINE {
+                self.highlighter.line(self.states[line], text, &mut spans);
             } else {
-                self.buffer.read_line(line, &mut text);
                 spans.clear();
                 spans.push(Span {
                     end: text.len() as u32,
@@ -755,30 +906,48 @@ impl Editor {
             }
 
             let start = self.buffer.line_start(line);
-            let breaks = self.breaks(ui, &text);
             let first = self.first_row(line);
 
-            for (part, &from) in breaks.iter().enumerate() {
-                let to = breaks.get(part + 1).copied().unwrap_or(text.len());
-                let y = area.y + ((first + part) as f64 * row_height as f64 - self.scroll.y).round() as i32;
+            for (index, part) in layout.parts.iter().enumerate() {
+                let Range { start: from, end: to } = layout.range(index);
+                let y = first + if self.wrap { index } else { 0 };
+                let y = area.y + (y as f64 * row_height as f64 - self.scroll.y).round() as i32;
                 let row = Rect::new(area.x, y, area.w, row_height);
 
                 if row.intersect(ui.canvas.clip()).is_empty() {
-                    continue;
+                    if self.wrap {
+                        continue;
+                    }
+
+                    break;
                 }
 
-                if line == caret_line && self.buffer.primary().is_empty() {
+                if (self.wrap || index == 0) && line == caret_line && self.buffer.primary().is_empty() {
                     ui.canvas.fill(row, theme.line);
                 }
 
-                if part == 0 {
+                if index == 0 {
                     self.draw_gutter(ui, row, line, line == caret_line);
+                }
+
+                if !self.wrap {
+                    self.widest = self.widest.max(part.x);
+                    let next = layout.parts.get(index + 1);
+
+                    if next.is_some_and(|n| origin + n.x < text_area.x as f32) {
+                        continue;
+                    }
+
+                    if origin + part.x > text_area.right() as f32 {
+                        self.widest = self.widest.max(layout.parts[layout.parts.len() - 1].x);
+                        break;
+                    }
                 }
 
                 let old = ui
                     .canvas
                     .push_clip(Rect::new(text_area.x - 1, area.y, text_area.w + 1, area.h));
-                let last_part = part + 1 == breaks.len();
+                let last_part = index + 1 == layout.parts.len();
                 let whole = start + from..start + to;
 
                 for sel in self.buffer.sels().iter().filter(|s| !s.is_empty()) {
@@ -788,8 +957,8 @@ impl Editor {
                         font,
                         tab,
                         (origin, row),
-                        &text,
-                        (start, &whole),
+                        text,
+                        (start, &whole, part.x),
                         &sel.range(),
                         extra,
                         theme.selection,
@@ -809,8 +978,8 @@ impl Editor {
                         font,
                         tab,
                         (origin, row),
-                        &text,
-                        (start, &whole),
+                        text,
+                        (start, &whole, part.x),
                         found,
                         0.0,
                         color,
@@ -823,20 +992,20 @@ impl Editor {
                         font,
                         tab,
                         (origin, row),
-                        &text,
-                        (start, &whole),
+                        text,
+                        (start, &whole, part.x),
                         &(at..at + 1),
                         0.0,
                         theme.active,
                     );
                 }
 
-                if part == 0 {
-                    self.draw_indent_guides(ui, row, origin, &text, advance);
+                if index == 0 {
+                    self.draw_indent_guides(ui, row, origin, text, advance);
                 }
 
                 let baseline = ui.text.baseline(font, row.y, row.h);
-                let mut x = origin;
+                let mut x = origin + part.x;
                 let mut done = from;
 
                 for span in &spans {
@@ -860,14 +1029,14 @@ impl Editor {
                     let line_range = link.start.max(whole.start)..link.end.min(whole.end);
 
                     if line_range.start < line_range.end {
-                        let left = ui
-                            .text
-                            .width_from(font, &text[from..line_range.start - start], 0.0, tab);
-                        let right = ui
-                            .text
-                            .width_from(font, &text[from..line_range.end - start], 0.0, tab);
+                        let left =
+                            ui.text
+                                .width_from(font, &text[from..line_range.start - start], part.x, tab);
+                        let right =
+                            ui.text
+                                .width_from(font, &text[from..line_range.end - start], part.x, tab);
                         let under = Rect::new(
-                            (origin + left) as i32,
+                            (origin + part.x + left) as i32,
                             baseline + ui.px(2.0),
                             (right - left) as i32,
                             ui.px(1.0).max(1),
@@ -1075,13 +1244,13 @@ fn mark(
     tab: f32,
     place: (f32, Rect),
     text: &str,
-    row: (usize, &Range<usize>),
+    row: (usize, &Range<usize>, f32),
     range: &Range<usize>,
     extra: f32,
     color: u32,
 ) {
     let (origin, rect) = place;
-    let (line_start, whole) = row;
+    let (line_start, whole, start) = row;
     let from = range.start.max(whole.start);
     let to = range.end.min(whole.end);
 
@@ -1090,14 +1259,17 @@ fn mark(
     }
 
     let base = whole.start - line_start;
-    let left = ui.text.width_from(font, &text[base..from - line_start], 0.0, tab);
-    let mut right = ui.text.width_from(font, &text[base..to - line_start], 0.0, tab);
+    let left = ui
+        .text
+        .width_from(font, &text[base..from - line_start], start, tab);
+    let mut right = ui.text.width_from(font, &text[base..to - line_start], start, tab);
 
     // The line ending is part of the selection.
     if range.end > whole.end {
         right += extra;
     }
 
+    let origin = origin + start;
     let x = (origin + left).round() as i32;
     ui.canvas.fill(
         Rect::new(x, rect.y, (origin + right).round() as i32 - x, rect.h),

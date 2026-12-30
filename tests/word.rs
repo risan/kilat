@@ -3,6 +3,8 @@ use std::path::PathBuf;
 
 #[path = "fixtures/office/damage.rs"]
 mod damage;
+#[path = "fixtures/office/memory.rs"]
+mod memory;
 
 fn fixture(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -310,6 +312,173 @@ fn repeated_content_has_a_limit() {
         document.warning.as_deref(),
         Some("This document is too large to show completely.")
     );
+}
+
+/// A copy of `sample.docx` with other parts, one after the other.
+fn changed(parts: &[(&str, &str)]) -> PathBuf {
+    let mut path = fixture("sample.docx");
+    for (step, (part, content)) in parts.iter().enumerate() {
+        let next = damage::with_part(&path, part, |out| out.push_str(content));
+        if step > 0 {
+            let _ = std::fs::remove_file(path);
+        }
+
+        path = next;
+    }
+
+    path
+}
+
+/// Reads such a copy, and tells how much memory that took.
+fn open_changed(parts: &[(&str, &str)]) -> (Document, usize) {
+    let copy = changed(parts);
+    let (document, peak) = memory::peak_of(|| word::open(&copy).unwrap());
+    let _ = std::fs::remove_file(copy);
+
+    (document, peak)
+}
+
+fn body(content: &str) -> String {
+    format!("<document><body>{content}</body></document>")
+}
+
+fn list_item(list: u32, level: u32, text: &str) -> String {
+    format!("<p><pPr><numPr><ilvl val='{level}'/><numId val='{list}'/></numPr></pPr><r><t>{text}</t></r></p>")
+}
+
+#[test]
+fn lists_that_link_to_one_style_share_its_levels() {
+    let style = "<styles><style type='paragraph' styleId='Linked'><pPr><numPr><numId val='1'/></numPr></pPr>\
+                 </style></styles>";
+    let links: String = (1..500)
+        .map(|id| format!("<abstractNum abstractNumId='{id}'><numStyleLink val='Linked'/></abstractNum>"))
+        .collect();
+    let numbering = format!(
+        "<numbering><abstractNum abstractNumId='0'><lvl ilvl='0'><numFmt val='{}'/><lvlText val='%1'/></lvl>\
+         </abstractNum>{links}<num numId='1'><abstractNumId val='0'/></num></numbering>",
+        "x".repeat(1_000_000)
+    );
+    let (_, peak) = open_changed(&[("word/styles.xml", style), ("word/numbering.xml", &numbering)]);
+    assert!(peak < 100 << 20, "{peak}");
+}
+
+#[test]
+fn table_styles_inherit_only_the_parts_that_are_used() {
+    let parts: String = (0..3000)
+        .map(|part| format!("<tblStylePr type='t{part}'/>"))
+        .collect();
+    let children: String = (0..1000)
+        .map(|child| format!("<style type='table' styleId='s{child}'><basedOn val='base'/></style>"))
+        .collect();
+    let styles = format!("<styles><style type='table' styleId='base'>{parts}</style>{children}</styles>");
+    let (_, peak) = open_changed(&[("word/styles.xml", &styles)]);
+    assert!(peak < 100 << 20, "{peak}");
+}
+
+#[test]
+fn page_breaks_and_table_rows_count_against_the_limit() {
+    let too_large = Some("This document is too large to show completely.");
+    let breaks = format!("<p><r>{}</r></p>", "<br type='page'/>".repeat(1_100_000));
+    let rows = format!("<tbl>{}</tbl>", "<tr/>".repeat(1_100_000));
+    for content in [breaks, rows] {
+        let (document, _) = open_changed(&[("word/document.xml", &body(&content))]);
+        assert_eq!(document.warning.as_deref(), too_large);
+        assert!(document.blocks.len() <= 1_000_001);
+    }
+}
+
+#[test]
+fn a_document_without_a_body_is_an_error() {
+    let copy = changed(&[("word/document.xml", "<document/>")]);
+    let result = word::open(&copy);
+    let _ = std::fs::remove_file(copy);
+    assert!(result.is_err());
+}
+
+#[test]
+fn a_document_with_missing_pieces_has_a_warning() {
+    let unreadable = Some("Part of this document could not be read.");
+    let picture = |blip: &str| {
+        body(&format!(
+            "<p><r><drawing><graphicData><pic><blipFill>{blip}</blipFill></pic></graphicData></drawing></r></p>"
+        ))
+    };
+    let styles_only =
+        "<Relationships><Relationship Id='rId1' Type='x/styles' Target='gone.xml'/></Relationships>";
+    let outside = "<Relationships><Relationship Id='rId5' Type='x/image' Target='http://a.example/i.png' \
+                   TargetMode='External'/></Relationships>";
+    let nowhere =
+        "<Relationships><Relationship Id='rId5' Type='x/image' Target='media/gone.png'/></Relationships>";
+    let deep = format!("{}<p/>{}", "<sdt>".repeat(200), "</sdt>".repeat(200));
+    let cases: [&[(&str, &str)]; 8] = [
+        // Every element that there is, is whole.
+        &[("word/styles.xml", "<styles><style styleId='a'/>")],
+        &[("word/_rels/document.xml.rels", styles_only)],
+        &[("word/document.xml", &picture("<blip embed='gone'/>"))],
+        &[("word/document.xml", &picture("<blip link='rId5'/>"))],
+        &[
+            ("word/_rels/document.xml.rels", outside),
+            ("word/document.xml", &picture("<blip embed='rId5'/>")),
+        ],
+        &[
+            ("word/_rels/document.xml.rels", nowhere),
+            ("word/document.xml", &picture("<blip embed='rId5'/>")),
+        ],
+        &[
+            ("word/media/image1.png", ""),
+            ("word/document.xml", &picture("<blip embed='rId5'/>")),
+        ],
+        &[("word/document.xml", &body(&deep))],
+    ];
+    for (number, parts) in cases.iter().enumerate() {
+        let (document, _) = open_changed(parts);
+        assert_eq!(document.warning.as_deref(), unreadable, "case {number}");
+    }
+}
+
+#[test]
+fn a_level_restarts_after_the_level_that_it_names() {
+    let level = |level: u32, restart: &str| {
+        format!(
+            "<lvl ilvl='{level}'><start val='1'/><numFmt val='decimal'/><lvlText val='%{}'/>{restart}</lvl>",
+            level + 1
+        )
+    };
+    let numbering = format!(
+        "<numbering><abstractNum abstractNumId='0'>{}{}{}</abstractNum>\
+         <num numId='1'><abstractNumId val='0'/></num>\
+         <num numId='2'><abstractNumId val='0'/><lvlOverride ilvl='0'><startOverride val='10'/></lvlOverride>\
+         </num></numbering>",
+        level(0, ""),
+        level(1, ""),
+        // Only the first level restarts the third one.
+        level(2, "<lvlRestart val='1'/>"),
+    );
+    let levels = [
+        (1, 0),
+        (1, 1),
+        (1, 2),
+        (1, 1),
+        (1, 2),
+        (1, 0),
+        (1, 2),
+        (2, 0),
+        (1, 0),
+    ];
+    let items: String = levels
+        .iter()
+        .map(|(list, level)| list_item(*list, *level, "item"))
+        .collect();
+    let (document, _) = open_changed(&[
+        ("word/numbering.xml", &numbering),
+        ("word/document.xml", &body(&items)),
+    ]);
+    let markers: Vec<_> = paragraphs(&document.blocks)
+        .into_iter()
+        .map(|item| item.marker.as_deref().unwrap())
+        .collect();
+    // The last two: lists of one template count together, also after one of them restarts.
+    assert_eq!(markers, ["1", "1", "1", "2", "2", "2", "1", "10", "11"]);
 }
 
 #[test]

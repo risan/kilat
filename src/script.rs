@@ -28,7 +28,10 @@ pub fn run(script: &Path) -> Result<()> {
         .lines()
         .filter(|l| !l.trim().is_empty() && !l.starts_with('#'))
     {
-        step(&mut app, line, folder).with_context(|| format!("in the step: {line}"))?;
+        let done = step(&mut app, line, folder);
+        let dialog = app.modal.as_ref().map(|m| format!("{}: {}", m.title, m.text));
+        let toast = app.toast.as_ref().map(|t| &t.0);
+        done.with_context(|| format!("in the step: {line}\ndialog: {dialog:?}, message: {toast:?}"))?;
     }
 
     Ok(())
@@ -153,6 +156,14 @@ fn step(app: &mut App, line: &str, folder: &Path) -> Result<()> {
                 bail!("{} tabs are open", app.tabs.len());
             }
         }
+        // Clicks where the caret was drawn last.
+        "click-caret" => {
+            let caret = app.ui.caret_rect;
+            let (x, y) = (caret.x + 1, caret.y + caret.h / 2);
+            app.mouse_move(x, y, Mods::default());
+            app.mouse_down(x, y, 1, Mods::default());
+            app.mouse_up(x, y);
+        }
         "expect-clipboard" => {
             let text = app
                 .window
@@ -216,11 +227,14 @@ fn settle(app: &mut App, time: Duration) -> Result<()> {
     loop {
         // Before the messages are handled: finished work has sent its messages.
         let working = crate::app::is_working();
-        app.receive();
+        let started = crate::app::started_jobs();
+        let received = app.receive();
         app.render(app.ui.canvas.bounds(), |_, _| {});
         let now = Instant::now();
+        // Neither a message nor the drawing started something new.
+        let quiet = !working && !received && started == crate::app::started_jobs();
 
-        if now >= end && !working && !app.ui.animating && !crate::app::is_working() {
+        if now >= end && quiet && !app.ui.animating {
             return Ok(());
         }
 

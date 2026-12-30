@@ -52,25 +52,21 @@ fn is_ideograph(char: char) -> bool {
         | '\u{FF01}'..='\u{FF9F}' | '\u{20000}'..='\u{3FFFD}')
 }
 
-/// Splits a word that is wider than a line. Each part gets at least one letter.
-pub fn split_to_width(word: &str, room: f32, mut width: impl FnMut(&str) -> f32) -> Vec<&str> {
-    let mut parts = Vec::new();
-    let mut start = 0;
+/// Cuts off what fits in a line, at least one letter, of a word that is wider than that. The caller
+/// takes one part at a time and can stop, since a word can be as long as a whole document.
+pub fn split_first(word: &str, room: f32, mut width: impl FnMut(&str) -> f32) -> (&str, &str) {
     let mut used = 0.0;
     for (at, letter) in word.grapheme_indices(true) {
         // Blanks at the end may stick out.
         let next = if letter == " " { 0.0 } else { width(letter) };
-        if at > start && used + next > room {
-            parts.push(&word[start..at]);
-            start = at;
-            used = 0.0;
+        if at > 0 && used + next > room {
+            return word.split_at(at);
         }
 
         used += next;
     }
 
-    parts.push(&word[start..]);
-    parts
+    (word, "")
 }
 
 #[cfg(test)]
@@ -95,7 +91,15 @@ mod tests {
 
     #[test]
     fn a_long_word_is_split_between_letters() {
-        let split = |word, room| split_to_width(word, room, |_| 1.0);
+        let split = |word, room| {
+            let mut rest = word;
+            std::iter::from_fn(|| {
+                let part;
+                (part, rest) = split_first(rest, room, |_| 1.0);
+                Some(part).filter(|part| !part.is_empty())
+            })
+            .collect::<Vec<_>>()
+        };
         assert_eq!(split("abcdefg ", 3.0), ["abc", "def", "g "]);
         assert_eq!(split("abc ", 3.0), ["abc "]);
         // A letter with its accent, and an emoji of several characters.

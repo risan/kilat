@@ -115,7 +115,11 @@ impl DocView {
             return "Word document, read-only, too long to show completely".to_owned();
         }
 
-        "Word document, read-only".to_owned()
+        // The message about it goes away; this stays as long as the document is open.
+        match &self.doc.warning {
+            Some(warning) => format!("Word document, read-only. {warning}"),
+            None => "Word document, read-only".to_owned(),
+        }
     }
 
     fn layout(&mut self, ui: &mut Ui, width: i32) {
@@ -420,18 +424,31 @@ impl DocView {
             self.selection.0.min(self.selection.1),
             self.selection.0.max(self.selection.1),
         );
-        let found: Vec<Range<usize>> = pattern
-            .find_iter(&self.text)
-            .filter(|m| !m.is_empty())
-            .map(|m| m.range())
-            .collect();
+        // A long document can have millions of matches, so they are looked at one at a time.
+        let mut found = pattern.find_iter(&self.text).filter(|m| !m.is_empty());
         let hit = if forward {
             let from = if stay { a } else { b };
-            found.iter().find(|m| m.start >= from).or(found.first())
+            let first = found.next();
+            let next = first
+                .filter(|m| m.start() >= from)
+                .or_else(|| found.find(|m| m.start() >= from));
+            next.or(first)
         } else {
-            found.iter().rfind(|m| m.end <= a).or(found.last())
+            let (mut before, mut last) = (None, None);
+
+            for m in found {
+                if m.end() <= a {
+                    before = Some(m);
+                } else if before.is_some() {
+                    break;
+                }
+
+                last = Some(m);
+            }
+
+            before.or(last)
         };
-        let Some(hit) = hit else {
+        let Some(hit) = hit.map(|m| m.range()) else {
             return false;
         };
 
@@ -516,18 +533,20 @@ impl Layout<'_> {
         let mut can_break = can_break;
 
         for word in breaks::parts(text) {
-            let solid = self.ui.text.width(font, word.trim_end_matches(' '));
-            let pieces = if solid > room {
-                breaks::split_to_width(word, room, |letter| self.ui.text.width(font, letter))
-            } else {
-                vec![word]
-            };
+            let too_wide = self.ui.text.width(font, word.trim_end_matches(' ')) > room;
+            let mut rest = word;
 
-            for piece in pieces {
+            while !rest.is_empty() {
                 if self.chunks_left == 0 {
                     return;
                 }
 
+                let piece;
+                (piece, rest) = if too_wide {
+                    breaks::split_first(rest, room, |letter| self.ui.text.width(font, letter))
+                } else {
+                    (rest, "")
+                };
                 self.chunks_left -= 1;
                 let start = self.view.text.len() as u32;
                 self.view.text.push_str(piece);
@@ -1032,6 +1051,26 @@ pub mod tests {
         );
         assert!(view.lines.len() > 10);
         assert!(view.text.starts_with(&long) && view.text.contains(&ideographs));
+    }
+
+    #[test]
+    fn find_goes_round_the_document() {
+        let mut ui = ui(800, 600);
+        let mut view = view(vec![text("ab ab ab")], Vec::new());
+        view.draw(&mut ui, Rect::new(0, 0, 800, 600));
+        let pattern = Regex::new("ab").unwrap();
+        let mut next = |view: &mut DocView, forward, stay| {
+            assert!(view.find(&mut ui, &pattern, forward, stay));
+            view.selection.0
+        };
+        assert_eq!(next(&mut view, true, true), 0);
+        assert_eq!(next(&mut view, true, true), 0);
+        assert_eq!(next(&mut view, true, false), 3);
+        assert_eq!(next(&mut view, true, false), 6);
+        assert_eq!(next(&mut view, true, false), 0);
+        assert_eq!(next(&mut view, false, false), 6);
+        assert_eq!(next(&mut view, false, false), 3);
+        assert_eq!(next(&mut view, false, false), 0);
     }
 
     #[test]

@@ -9,8 +9,8 @@ use super::sheet::{
     BlockWriter, CellRange, CellStyle, ColumnWidth, HAlign, Layout, MAX_COLS, MAX_ROWS, PackedValue,
     SheetEvent, SheetInfo, Source, Strings, Styles, Workbook,
 };
-use super::xml::{self, Node, Tree, attribute, local, push_reference};
-use anyhow::{Result, anyhow, bail};
+use super::xml::{self, Nesting, Node, Tree, attribute, local, push_reference};
+use anyhow::{Context, Result, anyhow, bail};
 use quick_xml::events::{BytesStart, Event};
 use std::collections::HashMap;
 use std::io::BufRead;
@@ -23,8 +23,10 @@ pub const DEFAULT_ROW_HEIGHT: f32 = 20.0;
 pub struct Book {
     pub package: Package,
     pub theme: Theme,
-    /// The part of each sheet, empty when the file does not have it.
-    parts: Vec<String>,
+    /// Of the workbook. Many sheets can name the same one, so no sheet keeps a copy.
+    relations: Relations,
+    /// The relationship id of each sheet.
+    sheet_ids: Vec<String>,
 }
 
 pub fn open(file: SharedFile) -> Result<Workbook> {
@@ -44,31 +46,25 @@ pub fn open(file: SharedFile) -> Result<Workbook> {
     let date1904 = root.child("workbookPr").and_then(|node| node.attr("date1904"));
 
     let mut sheets = Vec::new();
-    let mut parts = Vec::new();
+    let mut sheet_ids = Vec::new();
     for node in root.child("sheets").into_iter().flat_map(Node::children) {
         sheets.push(SheetInfo {
             name: node.attr("name").unwrap_or("").to_string(),
             hidden: matches!(node.attr("state"), Some("hidden" | "veryHidden")),
         });
-        let relation = node.attr("id").and_then(|id| relations.get(id));
-        parts.push(
-            relation
-                .map(|relation| relation.target.clone())
-                .unwrap_or_default(),
-        );
+        sheet_ids.push(node.attr("id").unwrap_or("").to_string());
     }
 
     if sheets.is_empty() {
         bail!("the workbook has no sheets");
     }
 
-    let part = |kind: &str| first_of_kind(&relations, kind);
-    let theme = part("theme").and_then(|part| package.tree(part).ok());
+    let theme = package.related(&relations, "theme");
     let theme = theme.map_or_else(Theme::default, |tree| Theme::read(&tree));
-    let styles = part("styles").and_then(|part| package.tree(part).ok());
+    let styles = package.related(&relations, "styles");
     let styles = styles.map_or_else(Styles::new, |tree| read_styles(&tree, &theme));
     let mut strings = Strings::default();
-    if let Some(part) = part("sharedStrings") {
+    if let Some(part) = first_of_kind(&relations, "sharedStrings") {
         // Damaged strings are no reason to hide the numbers.
         let result = package.read(part, |input| read_strings(input, &mut strings));
         if result.is_err() {
@@ -86,7 +82,8 @@ pub fn open(file: SharedFile) -> Result<Workbook> {
         source: Source::Xlsx(Book {
             package,
             theme,
-            parts,
+            relations,
+            sheet_ids,
         }),
     })
 }
@@ -97,17 +94,28 @@ fn read_strings(input: impl BufRead, strings: &mut Strings) -> Result<()> {
     let mut text = String::new();
     let mut capture = false;
     let mut phonetic = false;
+    // Only an open item is added, or stray end tags would add the same long text again and again.
+    let mut in_item = false;
+    let mut nesting = Nesting::default();
     loop {
         buf.clear();
-        match reader.read_event_into(&mut buf)? {
+        let event = reader.read_event_into(&mut buf)?;
+        nesting.see(&event)?;
+        match event {
             Event::Start(element) => match element.local_name().as_ref() {
-                "si" => text.clear(),
+                "si" => {
+                    text.clear();
+                    in_item = true;
+                }
                 "t" => capture = !phonetic,
                 "rPh" => phonetic = true,
                 _ => {}
             },
             Event::End(element) => match element.local_name().as_ref() {
-                "si" => push_string(strings, &text)?,
+                "si" if in_item => {
+                    push_string(strings, &text)?;
+                    in_item = false;
+                }
                 "t" => capture = false,
                 "rPh" => phonetic = false,
                 _ => {}
@@ -417,7 +425,10 @@ struct SheetReader<'a, 'b> {
     layout: Layout,
     merges: Vec<CellRange>,
     drawing: Option<String>,
+    /// A cell refers to a shared string that is not there.
+    missing_text: bool,
     in_data: bool,
+    in_cell: bool,
     row: u32,
     next_row: u32,
     col: u32,
@@ -434,21 +445,30 @@ impl Book {
         index: usize,
         sink: &mut dyn FnMut(SheetEvent) -> bool,
     ) -> Result<()> {
-        let part = self.parts.get(index).filter(|part| !part.is_empty());
+        let part = self.part(index);
         let part = part.ok_or_else(|| anyhow!("the file does not have this sheet"))?;
         let Some(drawing) = self.stream(workbook, part, sink)? else {
             return Ok(());
         };
 
         let relations: Relations = self.package.relations(part);
-        if let Some(relation) = relations.get(&drawing) {
-            let charts = chart::read(self, workbook, &relation.target);
-            if !charts.is_empty() {
-                sink(SheetEvent::Charts(charts));
-            }
+        let Some(relation) = relations.get(&drawing) else {
+            self.package.mark_incomplete();
+            return Ok(());
+        };
+
+        let charts = chart::read(self, workbook, &relation.target);
+        if !charts.is_empty() {
+            sink(SheetEvent::Charts(charts));
         }
 
         Ok(())
+    }
+
+    /// The part of a sheet, unless the file does not have it.
+    pub fn part(&self, index: usize) -> Option<&str> {
+        let relation = self.relations.get(self.sheet_ids.get(index)?)?;
+        Some(&relation.target)
     }
 
     /// Sends only the cells of a sheet.
@@ -458,7 +478,8 @@ impl Book {
         index: usize,
         sink: &mut dyn FnMut(SheetEvent) -> bool,
     ) -> Result<()> {
-        self.stream(workbook, &self.parts[index], sink)?;
+        let part = self.part(index).context("the file does not have this sheet")?;
+        self.stream(workbook, part, sink)?;
         Ok(())
     }
 
@@ -479,7 +500,9 @@ impl Book {
             },
             merges: Vec::new(),
             drawing: None,
+            missing_text: false,
             in_data: false,
+            in_cell: false,
             row: 0,
             next_row: 0,
             col: 0,
@@ -494,7 +517,11 @@ impl Book {
         let merges = std::mem::take(&mut sheet.merges);
         let stopped = matches!(result, Ok(false))
             || !sheet.writer.finish()
-            || !(merges.is_empty() || sheet.writer.send(SheetEvent::Merges(merges)));
+            || !(merges.is_empty() || sheet.writer.send_merges(merges));
+        if sheet.missing_text || sheet.writer.dropped {
+            self.package.mark_incomplete();
+        }
+
         result?;
 
         Ok(sheet.drawing.filter(|_| !stopped))
@@ -509,9 +536,12 @@ impl SheetReader<'_, '_> {
         let mut capture = false;
         let mut phonetic = false;
         let mut layout_sent = false;
+        let mut nesting = Nesting::default();
         loop {
             buf.clear();
-            match reader.read_event_into(&mut buf)? {
+            let event = reader.read_event_into(&mut buf)?;
+            nesting.see(&event)?;
+            match event {
                 Event::Start(element) if self.in_data => match local(element.name().as_ref()) {
                     "c" => self.start_cell(&element),
                     "v" => capture = true,
@@ -580,15 +610,29 @@ impl SheetReader<'_, '_> {
     }
 
     fn start_row(&mut self, element: &BytesStart) {
-        let number = attribute(element, "r").and_then(|text| text.trim().parse::<u32>().ok());
+        let mut number = None;
+        let mut hidden = false;
+        for (name, value) in plain_attributes(element.attributes_raw()) {
+            match name {
+                "r" => number = value.trim().parse::<u32>().ok(),
+                "hidden" => hidden |= matches!(value, "1" | "true"),
+                "ht" => hidden |= value.trim().parse() == Ok(0.0),
+                _ => {}
+            }
+        }
+
         self.row = number
             .and_then(|number| number.checked_sub(1))
             .unwrap_or(self.next_row);
         self.next_row = self.row.saturating_add(1);
         self.next_col = 0;
+        if hidden {
+            self.writer.hide_row(self.row);
+        }
     }
 
     fn start_cell(&mut self, element: &BytesStart) {
+        self.in_cell = true;
         self.col = self.next_col;
         self.style = 0;
         self.kind = CellKind::Number;
@@ -616,6 +660,11 @@ impl SheetReader<'_, '_> {
 
     /// Returns false when the receiver wants no more.
     fn finish_cell(&mut self) -> Result<bool> {
+        // A second end tag would do the work of the cell again.
+        if !std::mem::take(&mut self.in_cell) {
+            return Ok(true);
+        }
+
         let text = self.text.trim_ascii();
         let value = match self.kind {
             _ if self.text.is_empty() => {
@@ -626,7 +675,11 @@ impl SheetReader<'_, '_> {
                 Some(PackedValue::EMPTY)
             }
             CellKind::Number => text.parse().ok().map(PackedValue::number),
-            CellKind::Shared => text.parse().ok().map(PackedValue::shared),
+            CellKind::Shared => {
+                let index = text.parse::<u32>().ok();
+                self.missing_text |= index.is_none_or(|index| index as usize >= self.workbook.strings.len());
+                index.map(PackedValue::shared)
+            }
             CellKind::Bool => Some(PackedValue::bool(matches!(text, "1" | "true"))),
             CellKind::Error => Some(PackedValue::error(text)),
             CellKind::Date => numfmt::parse_iso_date(text).map(|days| {

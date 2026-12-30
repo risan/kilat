@@ -15,16 +15,19 @@ trap 'rm -rf "$work" "$wsl_work"' EXIT
 
 run_test() {
   local file=$1 folder=$2/$(basename "$1" .txt) output code
-  mkdir -p "$folder"
-  cp "$file" "$folder/script.txt"
 
   for _ in 1 2 3 4 5; do
+    rm -rf "$folder"
+    mkdir -p "$folder"
+    cp "$file" "$folder/script.txt"
     code=0
     output=$(cd "$folder" && KILAT_DATA=$(wslpath -w "$folder/data") \
       KILAT_SCRIPT=$(wslpath -w "$folder/script.txt") WSLENV=KILAT_SCRIPT:KILAT_DATA \
       timeout 60 "$exe" 2>&1 </dev/null) || code=$?
-    # WSL sometimes fails to start a Windows program under load; then nothing ran.
-    [[ $output == *UtilAcceptVsock* ]] || break
+    # Under load, WSL sometimes starts no program for up to 30 seconds, in both directions. Kilat
+    # then says so and changes nothing, so the test starts again.
+    [[ $output == *UtilAcceptVsock* || $output == *"WSL does not answer"* ]] || break
+    echo "again $(basename "$file" .txt)  $3  (WSL did not answer)"
     sleep 2
   done
 

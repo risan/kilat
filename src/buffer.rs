@@ -358,7 +358,7 @@ impl Buffer {
         self.set_sels(vec![Sel::caret(at)]);
     }
 
-    fn boundary(&self, mut at: usize) -> usize {
+    pub fn boundary(&self, mut at: usize) -> usize {
         while !self.rope.is_char_boundary(at) {
             at -= 1;
         }
@@ -382,10 +382,14 @@ impl Buffer {
 
     /// The bytes for the disk. None when a character does not exist in the encoding.
     pub fn encode(&self) -> Option<Vec<u8>> {
+        self.encode_as(self.encoding)
+    }
+
+    fn encode_as(&self, encoding: &'static Encoding) -> Option<Vec<u8>> {
         let text = self.text();
 
-        if self.encoding == UTF_16LE || self.encoding == UTF_16BE {
-            let little = self.encoding == UTF_16LE;
+        if encoding == UTF_16LE || encoding == UTF_16BE {
+            let little = encoding == UTF_16LE;
             let units = std::iter::once(0xFEFF)
                 .filter(|_| self.bom)
                 .chain(text.encode_utf16());
@@ -397,7 +401,7 @@ impl Buffer {
             );
         }
 
-        if self.encoding == UTF_8 {
+        if encoding == UTF_8 {
             if self.bom {
                 let mut bytes = vec![0xEF, 0xBB, 0xBF];
                 bytes.extend_from_slice(text.as_bytes());
@@ -414,11 +418,14 @@ impl Buffer {
     }
 
     /// Writes the file. An error when a character does not fit the encoding; see `fits_encoding`.
-    pub fn save(&mut self, path: &Path, expect: Expect) -> io::Result<Option<Stamp>> {
+    /// With `to_utf8`, the encoding changes when the file is written.
+    pub fn save(&mut self, path: &Path, expect: Expect, to_utf8: bool) -> io::Result<Option<Stamp>> {
+        let encoding = if to_utf8 { UTF_8 } else { self.encoding };
         let bytes = self
-            .encode()
+            .encode_as(encoding)
             .ok_or_else(|| io::Error::other("The encoding has no code for a character."))?;
         let stamp = files::write(path, expect, &bytes)?;
+        self.encoding = encoding;
         self.mark_saved();
 
         Ok(stamp)
@@ -1221,16 +1228,49 @@ impl Buffer {
         self.set_sels(sels);
     }
 
+    /// Moves the lines of each selection. Blocks at the first or last line stay.
     pub fn move_lines(&mut self, down: bool) {
-        let sel = self.primary();
-        let lines = self.lines_of(sel);
+        let mut blocks: Vec<Range<usize>> = Vec::new();
 
-        if (down && lines.end >= self.line_count()) || (!down && lines.start == 0) {
+        for lines in self.sels.iter().map(|s| self.lines_of(*s)) {
+            match blocks.last_mut() {
+                Some(last) if lines.start <= last.end => last.end = last.end.max(lines.end),
+                _ => blocks.push(lines),
+            }
+        }
+
+        let count = self.line_count();
+        blocks.retain(|b| if down { b.end < count } else { b.start > 0 });
+
+        if blocks.is_empty() {
             return;
         }
 
-        // The block and the line next to it change places. Every line ending stays where it is
-        // when the file ends without one, otherwise it moves with its line.
+        let mut after = self.sels.clone();
+        let mut edits = Vec::new();
+
+        for lines in blocks {
+            let (edit, moved) = self.moved_block(&lines, down);
+            let block = self.line_start(lines.start);
+            let end = edit.range.end;
+            // The text keeps its length, so nothing else moves.
+            let place = |at: usize| (edit.range.start + moved + (at - block)).min(end);
+
+            for (sel, new) in self.sels.iter().zip(&mut after) {
+                if lines.contains(&self.lines_of(*sel).start) {
+                    *new = Sel::new(place(sel.anchor), place(sel.head));
+                }
+            }
+
+            edits.push(edit);
+        }
+
+        self.apply(edits, after, false);
+    }
+
+    /// The block and the line next to it change places. Returns the edit, and where the block starts
+    /// in its text.
+    fn moved_block(&self, lines: &Range<usize>, down: bool) -> (Edit, usize) {
         let (top, bottom) = if down {
             (lines.start, lines.end)
         } else {
@@ -1246,6 +1286,7 @@ impl Buffer {
 
         let mut endings: Vec<String> = order.iter().map(|line| self.eol_of(*line)).collect();
 
+        // Every line ending moves with its line, but the file still ends without one.
         if let Some(at) = endings.iter().position(String::is_empty) {
             let count = endings.len();
             endings.swap(at, count - 1);
@@ -1264,11 +1305,8 @@ impl Buffer {
         }
 
         let range = self.line_start(top)..self.line_start(bottom + 1);
-        let block = self.line_start(lines.start);
-        let end = range.start + text.len();
-        let place = |at: usize| (range.start + moved + (at - block)).min(end);
-        let after = vec![Sel::new(place(sel.anchor), place(sel.head))];
-        self.apply(vec![Edit { range, text }], after, false);
+
+        (Edit { range, text }, moved)
     }
 
     /// The first call selects the word, the next ones add the next place with the same text.
@@ -1418,7 +1456,14 @@ mod tests {
     use super::*;
 
     fn buffer(text: &str) -> Buffer {
-        Buffer::new(text, Lang::JavaScript)
+        let mut buffer = Buffer::new(text, Lang::JavaScript);
+
+        // Windows has another line end for a text without one.
+        if !text.contains('\n') {
+            buffer.eol = "\n";
+        }
+
+        buffer
     }
 
     #[test]
@@ -1559,7 +1604,10 @@ mod tests {
         b.set_caret(b.len());
         b.insert("日");
         assert!(!b.fits_encoding());
-        assert!(b.save(Path::new("not-written"), Expect::Version(None)).is_err());
+        assert!(
+            b.save(Path::new("not-written"), Expect::Version(None), false)
+                .is_err()
+        );
         b.encoding = UTF_8;
         assert_eq!(b.encode().unwrap(), "café日".as_bytes());
     }
@@ -1702,6 +1750,27 @@ mod tests {
         b.set_caret(1 + long.len());
         b.delete(Motion::Left);
         assert_eq!(b.text(), format!("ab{flags}"));
+    }
+
+    #[test]
+    fn moving_lines_keeps_all_carets() {
+        let mut b = Buffer::new("a\nb\nc\r\nd\ne", Lang::Plain);
+        let caret = |b: &Buffer, line| Sel::caret(b.line_start(line));
+        let at = |b: &Buffer| b.sels().iter().map(|s| b.line_of(s.head)).collect::<Vec<_>>();
+        b.set_sels(vec![caret(&b, 0), caret(&b, 2), caret(&b, 3)]);
+        b.move_lines(true);
+        assert_eq!(b.text(), "b\na\ne\nc\r\nd");
+        assert_eq!(at(&b), [1, 3, 4]);
+        // The last block stays at the end.
+        b.move_lines(true);
+        assert_eq!(b.text(), "b\ne\na\nc\r\nd");
+        assert_eq!(at(&b), [2, 3, 4]);
+        b.undo();
+        b.undo();
+        assert_eq!(b.text(), "a\nb\nc\r\nd\ne");
+        b.set_sels(vec![caret(&b, 0), caret(&b, 4)]);
+        b.move_lines(false);
+        assert_eq!((b.text().as_str(), at(&b)), ("a\nb\nc\r\ne\nd", vec![0, 3]));
     }
 
     #[test]

@@ -63,3 +63,32 @@ key enter
 settle
 expect-file old.txt ☂café\n
 expect-tabs 2
+
+# A question that is answered with yes changes nothing before the file is written.
+write old2.txt caf\xE9\n
+open old2.txt
+settle
+type ☂
+key ctrl+shift+s
+expect-question Save this file as UTF-8?
+key enter
+expect-question 
+key ctrl+s
+expect-question Save this file as UTF-8?
+key esc
+
+# The yes to replace a file counts only for the version that was there.
+write twice.txt one\n
+open twice.txt
+settle
+type my\s
+write twice.txt second\n
+key ctrl+s
+expect-question The file changed on the disk
+write twice.txt third version\n
+key enter
+expect-question The file changed on the disk
+expect-file twice.txt third version\n
+key enter
+expect-question 
+expect-file twice.txt my one\n
