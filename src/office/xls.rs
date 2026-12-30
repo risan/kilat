@@ -70,15 +70,12 @@ struct Format {
 
 pub fn open(file: SharedFile) -> Result<Workbook> {
     let container = Container::open(file)?;
-    let Some(stream) = container.stream("Workbook") else {
-        if container.stream("EncryptedPackage").is_some() {
-            bail!(PASSWORD);
-        }
+    if container.stream("EncryptedPackage").is_some() {
+        bail!(PASSWORD);
+    }
 
-        if container.stream("Book").is_some() {
-            bail!(TOO_OLD);
-        }
-
+    // Excel 95 has a "Book", but some other programs use that name for the newer format as well.
+    let Some(stream) = container.stream("Workbook").or_else(|| container.stream("Book")) else {
         bail!("This is not an Excel file.");
     };
 
@@ -409,7 +406,11 @@ impl Book {
         let mut writer = BlockWriter::new(sink);
 
         // The frozen panes and the merged cells come after the cells, so this takes two passes.
-        let (layout, merges) = self.read_layout(offset)?;
+        let (layout, merges, in_order) = self.read_layout(offset)?;
+        if !in_order {
+            writer.allow_disorder();
+        }
+
         if !writer.send(SheetEvent::Layout(layout)) {
             return Ok(());
         }
@@ -420,7 +421,7 @@ impl Book {
 
         let result = self.read_cells(workbook, offset, &mut writer);
         if !matches!(result, Ok(false)) {
-            writer.flush();
+            writer.finish();
         }
 
         result.map(|_| ())
@@ -457,13 +458,16 @@ impl Book {
         Ok(true)
     }
 
-    fn read_layout(&self, offset: u32) -> Result<(Layout, Vec<CellRange>)> {
+    /// Returns the layout, the merged cells, and whether the cells are in order.
+    fn read_layout(&self, offset: u32) -> Result<(Layout, Vec<CellRange>, bool)> {
         let mut layout = Layout {
             default_width: DEFAULT_COLUMN_WIDTH,
             default_height: DEFAULT_ROW_HEIGHT,
             ..Layout::default()
         };
         let mut merges = Vec::new();
+        let mut in_order = true;
+        let mut previous = (0, 0);
         let mut frozen = false;
         let mut pane = (0, 0);
         let result = self.for_each_record(offset, |record, records| {
@@ -506,6 +510,15 @@ impl Book {
                         });
                     }
                 }
+                _ if is_cell(record) => {
+                    in_order &= (field(0), field(1)) >= previous;
+                    previous = (field(0), field(1).saturating_add(1));
+                    if matches!(record, kind::MULRK | kind::MULBLANK) {
+                        previous.1 = u16_at(data, data.len().saturating_sub(2))
+                            .unwrap_or(0)
+                            .saturating_add(1);
+                    }
+                }
                 _ => {}
             }
 
@@ -522,7 +535,7 @@ impl Book {
             result?;
         }
 
-        Ok((layout, merges))
+        Ok((layout, merges, in_order))
     }
 
     /// Returns false when the receiver wants no more.
@@ -540,20 +553,7 @@ impl Book {
                 };
             }
 
-            let is_cell = matches!(
-                record,
-                kind::BLANK
-                    | kind::NUMBER
-                    | kind::LABEL
-                    | kind::RSTRING
-                    | kind::BOOLERR
-                    | kind::RK
-                    | kind::LABELSST
-                    | kind::FORMULA
-                    | kind::MULRK
-                    | kind::MULBLANK
-            );
-            if !is_cell {
+            if !is_cell(record) {
                 return Ok(true);
             }
 
@@ -608,6 +608,22 @@ impl Book {
             Ok(writer.push(row, col, style, value))
         })
     }
+}
+
+fn is_cell(record: u16) -> bool {
+    matches!(
+        record,
+        kind::BLANK
+            | kind::NUMBER
+            | kind::LABEL
+            | kind::RSTRING
+            | kind::BOOLERR
+            | kind::RK
+            | kind::LABELSST
+            | kind::FORMULA
+            | kind::MULRK
+            | kind::MULBLANK
+    )
 }
 
 fn number_at(data: &[u8], at: usize) -> Option<PackedValue> {

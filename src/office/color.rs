@@ -74,9 +74,14 @@ impl Theme {
         with_luminance(color, |luminance| luminance * factor + offset)
     }
 
-    /// The colour in a `solidFill` that is a child of `parent`.
-    pub fn solid_fill(&self, parent: Node) -> Option<u32> {
-        self.drawing_color(parent.child("solidFill")?.children().next()?)
+    /// The colour that fills the shape or line `parent`. Of a gradient it is the first one.
+    pub fn fill_color(&self, parent: Node) -> Option<u32> {
+        let color = match parent.child("solidFill") {
+            Some(fill) => fill.children().next()?,
+            None => parent.child("gradFill")?.find("gs")?.children().next()?,
+        };
+
+        self.drawing_color(color)
     }
 
     /// Reads an element such as `srgbClr` or `schemeClr`.

@@ -138,8 +138,9 @@ fn unescape(text: &str) -> String {
             .and_then(|code| u32::from_str_radix(code, 16).ok())
             .and_then(char::from_u32);
         match char {
+            // Excel does not show carriage returns; its line breaks are line feeds.
             Some(char) => {
-                out.push(char);
+                out.extend(Some(char).filter(|char| *char != '\r'));
                 rest = &rest[7..];
             }
             None => {
@@ -376,6 +377,25 @@ fn column_of(name: &str) -> Option<u32> {
     col.checked_sub(1)
 }
 
+/// The attributes of a cell, whose values never hold references. This runs for every cell, and is
+/// much faster than the general way.
+fn plain_attributes(raw: &str) -> impl Iterator<Item = (&str, &str)> {
+    let bytes = raw.as_bytes();
+    let mut at = 0;
+    std::iter::from_fn(move || {
+        let name = at;
+        let equals = name + bytes[name..].iter().position(|byte| *byte == b'=')?;
+        let open = equals
+            + bytes[equals..]
+                .iter()
+                .position(|byte| matches!(byte, b'"' | b'\''))?;
+        let close = open + 1 + bytes[open + 1..].iter().position(|byte| *byte == bytes[open])?;
+        at = close + 1;
+
+        Some((raw[name..equals].trim_ascii(), &raw[open + 1..close]))
+    })
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum CellKind {
     Number,
@@ -469,7 +489,7 @@ impl Book {
         // Of a damaged sheet, what was read still counts.
         let merges = std::mem::take(&mut sheet.merges);
         let stopped = matches!(result, Ok(false))
-            || !sheet.writer.flush()
+            || !sheet.writer.finish()
             || !(merges.is_empty() || sheet.writer.send(SheetEvent::Merges(merges)));
         result?;
 
@@ -568,13 +588,12 @@ impl SheetReader<'_, '_> {
         self.style = 0;
         self.kind = CellKind::Number;
         self.text.clear();
-        for attribute in element.attributes().with_checks(false).flatten() {
-            let value = &attribute.value;
-            match attribute.key.as_ref() {
+        for (name, value) in plain_attributes(element.attributes_raw()) {
+            match name {
                 "r" => self.col = column_of(value).unwrap_or(self.next_col),
                 "s" => self.style = value.parse().unwrap_or(0),
                 "t" => {
-                    self.kind = match &**value {
+                    self.kind = match value {
                         "s" => CellKind::Shared,
                         "str" | "inlineStr" => CellKind::Text,
                         "b" => CellKind::Bool,

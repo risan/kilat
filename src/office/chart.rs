@@ -323,15 +323,13 @@ impl ChartReader<'_> {
                 .child("idx")
                 .and_then(|node| node.number("val"))
                 .unwrap_or(index);
-            let color = node
-                .child("spPr")
-                .and_then(|shape| shape_color(shape, kind, theme));
+            let color = shape_color(node, kind, theme);
             let point_colors = node
                 .children()
                 .filter(|node| node.name() == "dPt")
                 .filter_map(|point| {
                     let index = point.child("idx")?.number("val")?;
-                    Some((index, shape_color(point.child("spPr")?, kind, theme)?))
+                    Some((index, shape_color(point, kind, theme)?))
                 });
             let is_round = matches!(kind, ChartKind::Pie | ChartKind::Doughnut);
             self.charts[chart].plots[plot].series.push(Series {
@@ -667,6 +665,11 @@ fn finish(chart: &mut Chart, theme: &Theme) {
         chart.value_format = "General".to_string();
     }
 
+    let series = chart.plots.iter_mut().flat_map(|plot| &mut plot.series);
+    for (index, series) in series.enumerate().filter(|(_, series)| series.name.is_empty()) {
+        series.name = format!("Series{}", index + 1);
+    }
+
     for plot in chart
         .plots
         .iter_mut()
@@ -706,12 +709,14 @@ fn kind_of(plot: Node) -> Option<ChartKind> {
     })
 }
 
-/// Lines have their colour in the outline, the other kinds in the fill.
-fn shape_color(shape: Node, kind: ChartKind, theme: &Theme) -> Option<u32> {
-    let line = || theme.solid_fill(shape.child("ln")?);
-    let fill = || theme.solid_fill(shape);
-    match kind {
-        ChartKind::Line | ChartKind::Scatter => line().or_else(fill),
-        _ => fill().or_else(line),
+/// The colour of a series or a point. Lines have it in the outline or else in the markers, the other
+/// kinds in the fill.
+fn shape_color(node: Node, kind: ChartKind, theme: &Theme) -> Option<u32> {
+    let shape = node.child("spPr");
+    if !matches!(kind, ChartKind::Line | ChartKind::Scatter) {
+        return theme.fill_color(shape?);
     }
+
+    let line = shape.and_then(|shape| theme.fill_color(shape.child("ln")?));
+    line.or_else(|| theme.fill_color(node.child("marker")?.child("spPr")?))
 }

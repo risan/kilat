@@ -6,6 +6,7 @@ use super::word::{Block, Document, Inline, Paragraph, TextStyle};
 use anyhow::{Context, Result, bail};
 use std::io::{Read, Seek, SeekFrom};
 
+const PASSWORD: &str = "This file is protected with a password. Remove the password in Word first.";
 const DAMAGED: &str = "the document is damaged";
 /// The `fib` starts the main stream; the offset of the piece table is the last field used here.
 const FIB_SIZE: u64 = 0x1AA;
@@ -22,11 +23,11 @@ struct Piece {
 
 pub fn open(file: SharedFile) -> Result<Document> {
     let container = Container::open(file)?;
-    let Some(mut main) = container.stream("WordDocument") else {
-        if container.stream("EncryptedPackage").is_some() {
-            bail!("This file is protected with a password. Remove the password in Word first.");
-        }
+    if container.stream("EncryptedPackage").is_some() {
+        bail!(PASSWORD);
+    }
 
+    let Some(mut main) = container.stream("WordDocument") else {
         bail!("This is not a Word document.");
     };
 
@@ -40,7 +41,7 @@ pub fn open(file: SharedFile) -> Result<Document> {
 
     let flags = u16_at(&fib, 0x0A).context(DAMAGED)?;
     if flags & 0x0100 != 0 {
-        bail!("This file is protected with a password. Remove the password in Word first.");
+        bail!(PASSWORD);
     }
 
     let table_name = if flags & 0x0200 != 0 { "1Table" } else { "0Table" };
