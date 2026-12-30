@@ -8,7 +8,7 @@ use kilat_core::search::Query;
 use regex::Regex;
 
 const ICON_MENU: char = '\u{E700}';
-const ICON_CLOSE: char = '\u{E8BB}';
+pub const ICON_CLOSE: char = '\u{E8BB}';
 const ICON_MINIMIZE: char = '\u{E921}';
 const ICON_MAXIMIZE: char = '\u{E922}';
 const ICON_RESTORE: char = '\u{E923}';

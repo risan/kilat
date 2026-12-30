@@ -414,6 +414,9 @@ fn spawn(name: &str, work: impl FnOnce() + Send + 'static) {
     drop(thread);
 }
 
+const EXCEL: [&str; 4] = ["xlsx", "xlsm", "xltx", "xls"];
+const WORD: [&str; 4] = ["docx", "docm", "dotx", "doc"];
+
 /// Reads a file in the way that fits its type. Runs on any thread.
 fn load(path: &Path, as_text: bool) -> Result<Loaded> {
     let kind = extension(path);
@@ -421,8 +424,8 @@ fn load(path: &Path, as_text: bool) -> Result<Loaded> {
     if !as_text {
         match kind.as_str() {
             "csv" | "tsv" => return Ok(Loaded::Rows(Arc::new(RowFile::open(path, None)?))),
-            "xlsx" | "xlsm" | "xltx" | "xls" => return Ok(Loaded::Workbook(Arc::new(Workbook::open(path)?))),
-            "docx" | "docm" | "dotx" | "doc" => return Ok(Loaded::Doc(Box::new(word::open(path)?))),
+            k if EXCEL.contains(&k) => return Ok(Loaded::Workbook(Arc::new(Workbook::open(path)?))),
+            k if WORD.contains(&k) => return Ok(Loaded::Doc(Box::new(word::open(path)?))),
             _ => {}
         }
     }
@@ -617,13 +620,10 @@ impl App {
         let (id, as_text) = (tab.id, tab.as_text);
         tab.view = View::Loading;
         tab.disk = stamp(&path);
-        let table = !as_text
-            && matches!(
-                extension(&path).as_str(),
-                "xlsx" | "xlsm" | "xltx" | "xls" | "docx" | "doc"
-            );
+        let kind = extension(&path);
+        let office = !as_text && [EXCEL, WORD].concat().contains(&kind.as_str());
 
-        if tab.disk.is_none_or(|(_, size)| size <= LOAD_NOW) && !table {
+        if tab.disk.is_none_or(|(_, size)| size <= LOAD_NOW) && !office {
             let result = load(&path, as_text);
             self.loaded(id, result, go_to);
             return;
@@ -1124,7 +1124,7 @@ impl App {
                     self.open(&path, None);
                 }
 
-                self.window.to_front();
+                self.window.bring_to_front();
             }
         }
 
@@ -1939,7 +1939,7 @@ impl App {
             // Undo and the other editing keys never reach the text behind an open palette.
             let own = matches!(cmd, Cmd::Copy | Cmd::Cut | Cmd::Paste | Cmd::SelectAll);
 
-            if self.focused_input().is_some() && !own && self.is_view_command(cmd) {
+            if self.focused_input().is_some() && !own && Self::is_view_command(cmd) {
                 return true;
             }
 
@@ -1963,7 +1963,7 @@ impl App {
         self.view_key(key, mods)
     }
 
-    fn is_view_command(&self, cmd: Cmd) -> bool {
+    fn is_view_command(cmd: Cmd) -> bool {
         use Cmd::*;
 
         matches!(
@@ -2504,7 +2504,7 @@ impl App {
     /// `lines` is in wheel lines; `smooth` is false for touch pads, which send small steps themselves.
     pub fn wheel(&mut self, dx: f64, dy: f64, mods: Mods, smooth: bool) {
         if mods.ctrl && self.palette.is_none() {
-            self.zoom(self.ui.code_size + dy.signum() as f32 * -1.0);
+            self.zoom(self.ui.code_size - dy.signum() as f32);
             self.redraw();
             return;
         }

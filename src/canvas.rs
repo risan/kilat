@@ -22,6 +22,10 @@ impl Rect {
         self.y + self.h
     }
 
+    pub fn moved(&self, x: i32, y: i32) -> Rect {
+        Rect::new(self.x + x, self.y + y, self.w, self.h)
+    }
+
     pub fn is_empty(&self) -> bool {
         self.w <= 0 || self.h <= 0
     }
@@ -223,6 +227,42 @@ impl Canvas {
 
     pub fn fill_round(&mut self, rect: Rect, radius: f32, color: u32) {
         self.round(rect, radius, None, color);
+    }
+
+    /// A soft shadow around a rounded box, `size` pixels wide.
+    pub fn shadow(&mut self, rect: Rect, radius: f32, size: f32, color: u32) {
+        let reach = size.ceil() as i32;
+        let around = Rect::new(
+            rect.x - reach,
+            rect.y - reach,
+            rect.w + 2 * reach,
+            rect.h + 2 * reach,
+        );
+        let r = around.intersect(self.clip);
+        let (half_w, half_h) = (rect.w as f32 / 2.0, rect.h as f32 / 2.0);
+        let alpha = (color >> 24) as f32;
+
+        if r.is_empty() {
+            return;
+        }
+
+        for y in r.y..r.bottom() {
+            let py = (y as f32 + 0.5 - rect.y as f32 - half_h).abs() - (half_h - radius);
+
+            for (i, pixel) in self.row(y, r.x, r.w).iter_mut().enumerate() {
+                let px = ((r.x + i as i32) as f32 + 0.5 - rect.x as f32 - half_w).abs() - (half_w - radius);
+
+                // The box itself covers the middle.
+                if px <= 0.0 && py <= 0.0 {
+                    continue;
+                }
+
+                let (px, py) = (px.max(0.0), py.max(0.0));
+                let distance = (px * px + py * py).sqrt() - radius;
+                let near = 1.0 - (distance / size).clamp(0.0, 1.0);
+                *pixel = blend(*pixel, color, (alpha * near * near) as u32);
+            }
+        }
     }
 
     pub fn stroke_round(&mut self, rect: Rect, radius: f32, width: f32, color: u32) {

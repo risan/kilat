@@ -145,7 +145,9 @@ impl Ui {
         }
 
         let color = if on || hovered { theme.text } else { theme.muted };
-        self.icon(rect, icon, 13.0, color);
+        // The cross fills its box more than the other icons do.
+        let size = if icon == chrome::ICON_CLOSE { 9.0 } else { 13.0 };
+        self.icon(rect, icon, size, color);
     }
 
     pub fn text_button(&mut self, rect: Rect, text: &str, primary: bool, action: Action) {
@@ -177,19 +179,10 @@ impl Ui {
         let theme = self.theme;
         let radius = 9.0 * self.scale;
 
-        for i in (1..=6).rev() {
-            let spread = self.px(i as f32 * 2.5);
-            let alpha = if theme.dark { 26 } else { 10 };
-            let shadow = Rect::new(
-                rect.x - spread,
-                rect.y - spread / 2,
-                rect.w + 2 * spread,
-                rect.h + 2 * spread,
-            );
-            self.canvas
-                .fill_round(shadow, radius + spread as f32, with_alpha(theme.shadow, alpha));
-        }
-
+        let shade = with_alpha(theme.shadow, if theme.dark { 120 } else { 46 });
+        let below = self.px(4.0);
+        let size = 18.0 * self.scale;
+        self.canvas.shadow(rect.moved(0, below), radius, size, shade);
         self.canvas.fill_round(rect, radius, theme.popup);
         self.canvas.stroke_round(rect, radius, 1.0, theme.border);
     }

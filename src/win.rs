@@ -120,7 +120,7 @@ impl Window {
         }
     }
 
-    pub fn to_front(&self) {
+    pub fn bring_to_front(&self) {
         if let Some(hwnd) = self.handle() {
             unsafe {
                 if IsIconic(hwnd).as_bool() {
@@ -369,8 +369,10 @@ pub fn decode_image(bytes: &[u8], width: i32, height: i32) -> Option<Image> {
             .CopyPixels(std::ptr::null(), width as u32 * 4, &mut data)
             .ok()?;
         let pixels = data
-            .chunks_exact(4)
-            .map(|p| u32::from_le_bytes([p[0], p[1], p[2], p[3]]))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|p| u32::from_le_bytes(*p))
             .collect();
 
         Some(Image {
