@@ -63,8 +63,29 @@ function lamp() {
   return mat;
 }
 
-/** The logo and the character of the homepage. `flap` moves the wings, `turn` turns the lamp to the viewer. */
-export function firefly({ flap = 0, wave = true, look = 0.04, turn = 0 } = {}) {
+/** Shows only one part. The others are there only for their shadows. */
+function showOnly(group, part, parts) {
+  for (const [name, objects] of Object.entries(parts)) {
+    if (name !== part) {
+      objects.forEach((object) =>
+        object.traverse((mesh) => {
+          if (mesh.isMesh) {
+            mesh.material = mesh.material.clone();
+            mesh.material.colorWrite = mesh.material.depthWrite = false;
+          }
+        }),
+      );
+    }
+  }
+
+  return group;
+}
+
+/**
+ * The logo and the character of the homepage. `flap` moves the wings, `turn` turns the lamp to the viewer,
+ * `part` is one of left, right (wings), body, head and eyes.
+ */
+export function firefly({ flap = 0, wave = true, look = 0.04, turn = 0, part } = {}) {
   const group = new T.Group();
   const skin = material(CORAL, { roughness: 0.38 });
   const limb = material(INK, { roughness: 0.4 });
@@ -83,6 +104,8 @@ export function firefly({ flap = 0, wave = true, look = 0.04, turn = 0 } = {}) {
     clearcoat: 1,
     depthWrite: false,
   });
+
+  const parts = { left: [], right: [], body: [], head: [], eyes: [] };
 
   const tail = ball(group, 1, lamp(), [0, -1.42, 0.02], [1, 1.02, 0.96]);
   tail.rotation.set(-0.1, -turn * 0.25, 0);
@@ -110,9 +133,11 @@ export function firefly({ flap = 0, wave = true, look = 0.04, turn = 0 } = {}) {
     head.add(eye);
     const x = look - side * 0.05;
     ball(eye, 0.36, white, [0, 0, 0], [0.96, 1.12, 0.55]);
-    ball(eye, 0.245, black, [x, -0.01, 0.13], [0.96, 1.12, 0.42]);
-    ball(eye, 0.085, shine, [x + 0.08, 0.11, 0.225], [1, 1, 0.4]);
-    ball(eye, 0.04, shine, [x - 0.08, -0.1, 0.225], [1, 1, 0.4]);
+    parts.eyes.push(
+      ball(eye, 0.245, black, [x, -0.01, 0.13], [0.96, 1.12, 0.42]),
+      ball(eye, 0.085, shine, [x + 0.08, 0.11, 0.225], [1, 1, 0.4]),
+      ball(eye, 0.04, shine, [x - 0.08, -0.1, 0.225], [1, 1, 0.4]),
+    );
     ball(head, 0.15, cheek, [side * 0.76, -0.36, 0.62], [1, 0.62, 0.4]);
 
     const antenna = [
@@ -135,6 +160,7 @@ export function firefly({ flap = 0, wave = true, look = 0.04, turn = 0 } = {}) {
     wing.rotation.set(-0.05, side * -0.2, side * (1.3 + flap));
     group.add(wing);
     ball(wing, 0.6, thin, [0, -1.02, 0], [0.6, 1.5, 0.08]);
+    parts[side < 0 ? "left" : "right"].push(cover, wing);
 
     if (side > 0 && wave) {
       const arm = [
@@ -153,6 +179,16 @@ export function firefly({ flap = 0, wave = true, look = 0.04, turn = 0 } = {}) {
       tube(group, arm, 0.1, limb, 0.95);
       ball(group, 0.135, limb, [side * 0.79, -0.9, 0.86]);
     }
+  }
+
+  if (part) {
+    const eyes = new Set(parts.eyes);
+    head.traverse((object) => object.isMesh && !eyes.has(object) && parts.head.push(object));
+    parts.body = group.children.filter(
+      (object) => object !== head && !parts.left.includes(object) && !parts.right.includes(object),
+    );
+
+    return showOnly(group, part, parts);
   }
 
   return group;

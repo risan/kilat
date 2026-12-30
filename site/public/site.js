@@ -374,7 +374,7 @@ const jars = all(".jar").map((li) => {
   canvas.height = 766;
   const flies = Array.from({ length: +li.dataset.flies }, (_, i) => ({
     x: random(i * 3 + 1), y: random(i * 3 + 2), turn: random(i * 3 + 3) * 7, pace: 0.4 + random(i + 900),
-    away: [0, 0], speed: [0, 0],
+    away: [0, 0], speed: [0, 0], shy: random(i + 1700), side: random(i + 2600) * 2.4 - 1.2,
   }));
   const jar = { li, flies, pointer: null, pen: canvas.getContext("2d"), label: $(".ms", li), text: $(".ms", li).innerHTML, light: 1 };
 
@@ -391,19 +391,20 @@ const jars = all(".jar").map((li) => {
 let lit = false;
 let begin = null; // The start of the race.
 const SLOWER = 10;
-const SCARE = 130; // How near the pointer may come.
 
-/** Moves a light away from the pointer, and slowly back when the pointer has gone. */
+/** Moves a light a little away from the pointer, and back. Each light has its own fear and its own way out. */
 function flee(fly, x, y, pointer) {
-  const { away, speed } = fly;
+  const { away, speed, shy, side } = fly;
 
   if (!paused && !still) {
     const dx = x + away[0] - (pointer?.[0] ?? Infinity);
     const dy = y + away[1] - (pointer?.[1] ?? Infinity);
     const far = Math.hypot(dx, dy) || 1;
-    const push = far < SCARE ? (1 - far / SCARE) * 5 : 0;
-    speed[0] = (speed[0] + (push && dx / far * push) - away[0] * 0.008) * 0.88;
-    speed[1] = (speed[1] + (push && dy / far * push) - away[1] * 0.008) * 0.88;
+    const scare = 45 + 105 * shy;
+    const push = far < scare ? (1 - far / scare) * (0.4 + 1.4 * shy * shy) : 0;
+    const angle = push && Math.atan2(dy, dx) + side;
+    speed[0] = (speed[0] + push * Math.cos(angle) - away[0] * 0.014) * 0.9;
+    speed[1] = (speed[1] + push * Math.sin(angle) - away[1] * 0.014) * 0.9;
     away[0] += speed[0];
     away[1] += speed[1];
   }
@@ -464,139 +465,166 @@ $("#start").addEventListener("click", () => {
   begin = clock();
 });
 
-/* The flight along one gigabyte of paper */
+/* The walk along one gigabyte of paper. The styles place everything from --at, the km of the walker. */
 
 const END = 74.1; // km: 14,820,000 rows of 5 mm
-const FRANCE = 33;
 const FINISH = 42.2;
+const REST = 43; // Just behind the ribbon.
+const PACE = 5; // km in an hour
 const scene = $(".scene");
 const world = $(".world");
 const guide = $(".guide");
+const sun = $(".sun");
 const slider = $("#km");
-const flyButton = $("#fly");
+const walkButton = $("#walk");
 const paperRows = $(".scene .cells");
 let at = 0;
-let flight = 0;
-let flying = false;
+let walk = 0;
+let walking = false;
 
-/** Puts something on the map: `x` along the paper and `y` up from it, in km. */
-function pin(element, x, y) {
-  element.style.left = `calc(${x} * var(--k))`;
-  element.style.bottom = `calc(${y + 11.5} * var(--k))`;
+// The hour, then the colours of the sky, the horizon, the sea, the deep sea and the far hills, and how dark it is.
+const COLOURS = ["--sky", "--low", "--sea", "--deep", "--hill"];
+const DAY = [
+  [8, "#7cc1f6", "#fff1e0", "#4096dc", "#1e62b4", "#6fae8a", 0],
+  [11, "#3f9df2", "#c4e6ff", "#2f86d8", "#1757a8", "#5fa57c", 0],
+  [15.5, "#3f9df2", "#c4e6ff", "#2f86d8", "#1757a8", "#5fa57c", 0],
+  [17.2, "#7a9fe0", "#ffdcc0", "#4482c4", "#1f5499", "#6b9a72", 0.05],
+  [18.6, "#a5679f", "#ffa06e", "#8a5f96", "#3f3f83", "#5b6472", 0.35],
+  [19.8, "#43296b", "#b9577a", "#40357a", "#241f55", "#33385a", 0.75],
+  [21, "#150f36", "#372a63", "#1d2154", "#101233", "#1b2542", 1],
+  [23, "#0f0b2a", "#2a2154", "#181b49", "#0d0f2b", "#161f39", 1],
+];
+
+function mixed(from, to, part) {
+  const parts = [1, 3, 5].map((i) => {
+    const [a, b] = [from, to].map((colour) => parseInt(colour.slice(i, i + 2), 16));
+
+    return Math.round(a + (b - a) * part);
+  });
+
+  return `rgb(${parts})`;
 }
 
-all(".world > [data-x]").forEach((name) => pin(name, +name.dataset.x, +name.dataset.y));
-all(".sign").forEach((sign) => {
-  sign.style.left = `calc(${sign.dataset.km} * var(--k))`;
-});
+function setTime(hour) {
+  const i = DAY.findIndex(([next]) => hour < next);
+  const [from, to] = [DAY[i - 1], DAY[i]];
+  const part = (hour - from[0]) / (to[0] - from[0]);
+  COLOURS.forEach((name, n) => scene.style.setProperty(name, mixed(from[n + 1], to[n + 1], part)));
+  scene.style.setProperty("--night", (from[6] + (to[6] - from[6]) * part).toFixed(3));
 
-for (const [x, y] of [[4, 15], [12, 18], [24, 15.5], [27, 6.4], [9, 6.6], [18, 5.6], [5, -3.4], [14, -5.6], [22, -3], [29, -8.8], [37, -9.6], [3.5, -9.8], [-12, 17], [-24, 15]]) {
-  const wave = document.createElement("i");
-  pin(wave, x, y);
-  wave.style.animationDelay = `${-random(x * 10 + 400) * 5}s`;
-  $(".waves").append(wave);
+  // The sun goes down at 19:15.
+  const way = (hour - 6.5) / 12.75;
+  sun.style.left = `${6 + way * 74}%`;
+  sun.style.top = `${17 - 15.5 * Math.sin(Math.min(1.1, way) * Math.PI)}rem`;
 }
 
 for (let i = 0; i < 34; i++) {
   const bit = document.createElement("i");
   const angle = random(i + 700) * Math.PI * 2;
-  const far = 3 + random(i + 800) * 6;
+  const far = 3 + random(i + 800) * 7;
   bit.style.background = ["#ff5a3c", "#d6f65c", "#ffffff", "#ffb62e"][i % 4];
-  bit.style.setProperty("--dx", (Math.cos(angle) * far + 2).toFixed(1));
-  bit.style.setProperty("--dy", (Math.sin(angle) * far * 0.8 + 2).toFixed(1));
+  bit.style.setProperty("--dx", `${(Math.cos(angle) * far + 2).toFixed(1)}rem`);
+  bit.style.setProperty("--dy", `${(Math.sin(angle) * far * 0.8 - 1).toFixed(1)}rem`);
   bit.style.setProperty("--r", `${Math.round(random(i + 900) * 900 - 450)}deg`);
   $(".bits").append(bit);
 }
 
-function whereIs(km) {
-  if (km === END) {
-    return "The last row";
+/** Kilat is at the last row as soon as the walk begins. */
+function sendGuide(ahead) {
+  if (guide.classList.contains("ahead") === ahead) {
+    return;
   }
 
-  if (km < 0.5) {
-    return "In England";
-  }
-
-  return km < FRANCE ? "Above the sea" : "In France";
+  guide.classList.toggle("ahead", ahead);
+  guide.classList.toggle("back", !ahead);
+  guide.classList.toggle("dash", !still);
 }
+
+guide.addEventListener("transitionend", () => guide.classList.remove("dash", "back"));
 
 function setPlace(km) {
   at = km;
   const row = Math.min(ROWS, 1 + Math.round(km / END * ROWS));
-  const k = $(".map").clientWidth / 156;
-  const width = scene.clientWidth;
-  // At the end, it stops next to the flag.
-  guide.style.translate = `${(km - 3.6 * Math.max(0, (km - 60) / (END - 60)) ** 2) * k}px`;
+  const minutes = Math.round((8 + km / PACE) * 60);
+  const time = `${Math.floor(minutes / 60)}:${String(minutes % 60).padStart(2, "0")}`;
+  scene.style.setProperty("--at", km.toFixed(3));
+  setTime(8 + km / PACE);
+  sendGuide(km > 0);
 
   if (world.classList.contains("torn") !== km >= FINISH) {
     world.classList.toggle("torn", km >= FINISH);
     world.classList.toggle("tears", km >= FINISH && !paused);
   }
 
-  // On a small screen, the map moves, and shows the printer first and the flag last. A sign with the focus stays visible.
-  const focused = $(".sign:focus-visible");
-  const shown = focused ? +focused.dataset.km : km;
-  const fits = width >= 91 * k;
-  world.style.transform = fits ? "" : `translateX(${Math.min(8.4 * k, Math.max(width - 83.5 * k, width * 0.42 - shown * k))}px)`;
-
-  $(".count b").textContent = `${km.toFixed(1)} km`;
-  $(".nth").textContent = `Row ${row.toLocaleString("en")}`;
-  $(".where").textContent = whereIs(km);
+  $(".clock").textContent = time;
+  $(".where").textContent = `${km.toFixed(1)} km, row ${row.toLocaleString("en")}`;
   drawRows(paperRows, Math.min(row, ROWS - 3), 4);
   nameButton();
   slider.value = Math.round(km * 1000);
-  slider.setAttribute("aria-valuetext", `${km.toFixed(1)} km, row ${row.toLocaleString("en")}`);
+  slider.setAttribute("aria-valuetext", `${time}, ${km.toFixed(1)} km, row ${row.toLocaleString("en")}`);
 }
 
 function nameButton() {
-  $("span", flyButton).textContent = flying ? "Stop" : at === END ? "Fly again" : "Fly to the last row";
-  $("path", flyButton).setAttribute("d", flying ? PAUSE : PLAY);
+  $("span", walkButton).textContent = walking ? "Stop" : at === END ? "Walk again" : "Walk to the last row";
+  $("path", walkButton).setAttribute("d", walking ? PAUSE : PLAY);
 }
 
-function land() {
-  flight++;
-  flying = false;
-  guide.classList.remove("busy", "back");
-  guide.style.rotate = "";
+function stand() {
+  walk++;
+  walking = false;
+  world.classList.remove("walks");
   nameButton();
 }
 
-async function flyTo(to) {
-  land();
-  const mine = flight;
-  const from = at;
-  const time = 700 + Math.abs(to - from) * 60;
-  const begun = clock();
-  let part = 0;
-  flying = true;
-  guide.classList.toggle("back", to < from);
-  guide.classList.add("busy");
+async function walkTo(to) {
+  stand();
+  const mine = walk;
+  walking = true;
+  world.classList.toggle("turned", to < at);
 
-  while (part < 1) {
-    await nextFrame();
+  // After the marathon, a short rest: time to see how the ribbon breaks.
+  for (const stop of at < FINISH && to > REST ? [REST, to] : [to]) {
+    const from = at;
+    const time = 700 + Math.abs(stop - from) * 125;
+    const begun = clock();
+    let part = 0;
+    world.classList.add("walks");
 
-    if (mine !== flight) {
-      return;
+    while (part < 1) {
+      await nextFrame();
+
+      if (mine !== walk) {
+        return;
+      }
+
+      part = still ? 1 : Math.min(1, (clock() - begun) / time);
+      // Slower at both ends.
+      setPlace(part === 1 ? stop : from + (stop - from) * (part - Math.sin(part * Math.PI * 2) / 8));
     }
 
-    part = still ? 1 : Math.min(1, (clock() - begun) / time);
-    setPlace(part === 1 ? to : from + (to - from) * part * part * (3 - 2 * part));
-    guide.style.rotate = `${Math.sign(to - from) * 64 * part * (1 - part)}deg`;
+    if (stop !== to && !still) {
+      world.classList.remove("walks");
+      await sleep(1000);
+
+      if (mine !== walk) {
+        return;
+      }
+    }
   }
 
-  land();
+  stand();
 }
 
 slider.addEventListener("input", () => {
   const km = slider.value / 1000;
-  land();
-  guide.classList.toggle("back", km < at);
+  stand();
+  world.classList.toggle("turned", km < at);
   setPlace(km);
 });
 
-flyButton.addEventListener("click", () => {
-  if (flying) {
-    land();
+walkButton.addEventListener("click", () => {
+  if (walking) {
+    stand();
 
     return;
   }
@@ -607,31 +635,28 @@ flyButton.addEventListener("click", () => {
     setPlace(0);
   }
 
-  flyTo(END);
+  walkTo(END);
 });
 
-all(".sign").forEach((sign) => {
-  sign.disabled = false;
-  sign.addEventListener("click", () => {
+all(".road button").forEach((button) => {
+  button.disabled = false;
+  button.addEventListener("click", () => {
     setPaused(false);
-    flyTo(+sign.dataset.km);
+    walkTo(+button.dataset.km);
   });
-  sign.addEventListener("focus", () => setPlace(at));
-  sign.addEventListener("blur", () => setPlace(at));
 });
-addEventListener("resize", () => setPlace(at));
 setPlace(0);
 
 if (!still) {
-  // The first flight starts by itself, when most of the picture is on the screen.
+  // The first walk starts by itself, when most of the picture is on the screen.
   const first = new IntersectionObserver(([entry]) => {
     const seen = entry.intersectionRect.height / Math.min(scene.clientHeight, innerHeight);
 
     if (seen > 0.7) {
       first.disconnect();
 
-      if (!paused && at === 0 && flight === 0) {
-        flyTo(END);
+      if (!paused && at === 0 && walk === 0) {
+        walkTo(END);
       }
     }
   }, { threshold: [0.3, 0.4, 0.5, 0.6, 0.71, 0.8, 0.9] });
@@ -656,6 +681,35 @@ if (!still) {
       img.style.rotate = Math.hypot(x, y) < 30 ? "0deg" : `${Math.max(-32, Math.min(32, angle / 3))}deg`;
     }
   });
+}
+
+/* The firefly at the end looks at your pointer, leans to it, and beats its wings while the pointer moves. */
+
+if (!still) {
+  const pet = $(".pet");
+  const footer = $("footer");
+  let calm = 0;
+
+  const look = (x, y) => {
+    pet.style.setProperty("--x", x.toFixed(3));
+    pet.style.setProperty("--y", y.toFixed(3));
+  };
+
+  footer.addEventListener("pointermove", (event) => {
+    if (paused) {
+      return;
+    }
+
+    const box = pet.getBoundingClientRect();
+    const x = (event.clientX - box.left - box.width / 2) / box.width;
+    const y = (event.clientY - box.top - box.height * 0.4) / box.height;
+    const far = Math.max(1, Math.hypot(x, y));
+    look(x / far, y / far);
+    pet.classList.add("awake");
+    clearTimeout(calm);
+    calm = setTimeout(() => pet.classList.remove("awake"), 500);
+  });
+  footer.addEventListener("pointerleave", () => look(0, 0));
 }
 
 /* A link to an answer also opens it. */

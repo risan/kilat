@@ -2,14 +2,15 @@ import * as T from "three";
 import { RoomEnvironment } from "three/addons/environments/RoomEnvironment.js";
 import * as creatures from "./creatures.js";
 import * as icons from "./icons.js";
-import * as map from "./map.js";
+import * as journey from "./journey.js";
+import { printer } from "./landmarks.js";
 
-const objects = { ...creatures, ...icons, ...map };
+const objects = { ...creatures, ...icons, ...journey, printer };
 
-const TILT = (50 / 180) * Math.PI; // How far the camera looks down on the map.
+const TILT = (9 / 180) * Math.PI; // How far the camera looks down on the walk.
 
-/** A camera without perspective: one km has the same length everywhere. `view` is left, right, top and bottom in km. */
-function mapCamera(view) {
+/** A camera without perspective, so that pictures fit next to each other. `view` is left, right, top and bottom. */
+function flatCamera(view) {
   const camera = new T.OrthographicCamera(...view, 1, 500);
   camera.position.set(0, Math.sin(TILT) * 200, Math.cos(TILT) * 200);
   camera.lookAt(0, 0, 0);
@@ -39,10 +40,11 @@ window.draw = async ({ object, options, width, height, turn, down = 0, distance,
   sun.shadow.normalBias = 0.03;
 
   if (view) {
-    sun.position.multiplyScalar(25).add(new T.Vector3(35, 0, 0));
-    sun.target.position.x = 35;
+    const middle = (view[0] + view[1]) / 2;
+    sun.position.multiplyScalar(12).add(new T.Vector3(middle, 0, 0));
+    sun.target.position.x = middle;
     sun.shadow.mapSize.set(8192, 4096);
-    Object.assign(sun.shadow.camera, { left: -95, right: 95, top: 60, bottom: -60, far: 500 });
+    Object.assign(sun.shadow.camera, { left: -45, right: 45, top: 24, bottom: -24, far: 300 });
   } else {
     Object.assign(sun.shadow.camera, { left: -4, right: 4, top: 4, bottom: -4 });
   }
@@ -60,7 +62,7 @@ window.draw = async ({ object, options, width, height, turn, down = 0, distance,
   thing.position.y = -down;
   scene.add(thing);
 
-  const camera = view ? mapCamera(view) : new T.PerspectiveCamera(24, width / height, 0.1, 60);
+  const camera = view ? flatCamera(view) : new T.PerspectiveCamera(24, width / height, 0.1, 60);
 
   if (!view) {
     camera.position.set(0, eye, distance);
