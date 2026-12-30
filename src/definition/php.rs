@@ -42,7 +42,11 @@ pub fn parse(reader: &mut Reader) {
                 let (name, _) = qualified(reader, index + 1);
                 reader.out.namespace = name;
             }
-            "use" if !class && !reader.is(index + 1, b'(') => imports(reader, index),
+            "use" if !class && !reader.is(index + 1, b'(') => {
+                // The `function` in `use function a\b` defines nothing.
+                index = imports(reader, index);
+                continue;
+            }
             "function" | "fn" => {
                 if let Some(open) = function(reader, index, &place, class) {
                     stack.push(open);
@@ -87,7 +91,8 @@ pub fn qualified(reader: &Reader, start: usize) -> (String, usize) {
 }
 
 /// `use A\B;`, `use A\B as C;`, `use A\{B, C as D};` and `use function A\b;`
-fn imports(reader: &mut Reader, keyword: usize) {
+/// Returns the index after the names.
+fn imports(reader: &mut Reader, keyword: usize) -> usize {
     let place = reader.whole_file();
     let kind = matches!(reader.word(keyword + 1), "function" | "const");
     let mut index = keyword + 1 + usize::from(kind);
@@ -96,7 +101,7 @@ fn imports(reader: &mut Reader, keyword: usize) {
         let (name, after) = qualified(reader, index);
 
         if after == index {
-            return;
+            return index;
         }
 
         if reader.is(after, b'{') {
@@ -108,13 +113,13 @@ fn imports(reader: &mut Reader, keyword: usize) {
                 index = import(reader, after, &format!("{name}\\{last}"), &place) + 1;
             }
 
-            return;
+            return index;
         }
 
         index = import(reader, after, &name, &place);
 
         if !reader.is(index, b',') {
-            return;
+            return index;
         }
 
         index += 1;
@@ -183,7 +188,7 @@ fn function(reader: &mut Reader, keyword: usize, place: &Place, class: bool) -> 
         // Default values may hold closures, but no parameter follows a bracket directly.
         if reader.word(at).starts_with('$') && !reader.is(at + 1, b'-') {
             let hint = type_before(reader, at);
-            let promoted = (at.saturating_sub(5)..at)
+            let promoted = (at.saturating_sub(5).max(index + 1)..at)
                 .rev()
                 .take_while(|before| !reader.is(*before, b','))
                 .any(|before| {

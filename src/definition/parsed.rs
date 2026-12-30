@@ -365,13 +365,28 @@ impl<'a> Reader<'a> {
     pub fn type_after(&self, index: usize) -> Option<Range<usize>> {
         let mut at = index + 1;
 
-        while matches!(self.sign(at), b':' | b'=' | b'&' | b'*' | b'?' | b'!')
-            || matches!(self.word(at), "new" | "mut")
-            || self.kind(at) == Some(Kind::Attribute)
-        {
-            at += 1;
+        loop {
+            // The members of a box are those of what is in it.
+            let boxed = matches!(
+                self.word(at),
+                "Arc" | "Rc" | "Box" | "Optional" | "Readonly" | "Partial"
+            );
+
+            if boxed && at > index + 1 && matches!(self.sign(at + 1), b'<' | b'[') {
+                at += 2;
+            } else if self.is_before_type(at) {
+                at += 1;
+            } else {
+                break;
+            }
         }
 
         (at > index + 1 && self.kind(at) == Some(Kind::Type)).then(|| self.range(at))
+    }
+
+    fn is_before_type(&self, index: usize) -> bool {
+        matches!(self.sign(index), b':' | b'=' | b'&' | b'*' | b'?' | b'!')
+            || matches!(self.word(index), "new" | "mut" | "dyn")
+            || self.kind(index) == Some(Kind::Attribute)
     }
 }

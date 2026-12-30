@@ -34,6 +34,20 @@ impl Source {
         }
     }
 
+    /// Whether the offset is in a style sheet, or in the `<style>` of a page.
+    pub fn is_style(&self, offset: usize) -> bool {
+        match self.lang {
+            Lang::Css | Lang::Scss => true,
+            Lang::Html | Lang::Vue => {
+                let (_, styles) = elements(&self.text, &self.tokens);
+                styles
+                    .iter()
+                    .any(|token| token.start as usize <= offset && offset <= token.end as usize)
+            }
+            _ => false,
+        }
+    }
+
     /// Reads a file from the disk, unless it is too big or not text.
     pub fn load(path: &Path) -> Option<Self> {
         if std::fs::metadata(path).ok()?.len() > MAX_FILE {
@@ -121,6 +135,50 @@ impl Source {
         around
             .min_by_key(|(_, body)| body.len())
             .map(|(name, _)| self.slice(name))
+    }
+
+    /// The names after a type that it takes members from: `extends A implements B`, `(A, B)` in
+    /// Python and the traits in a PHP class.
+    pub fn parents(&self, owner: &str) -> Vec<&str> {
+        let bodies = self.parsed.bodies.iter();
+        let Some((name, _)) = bodies.into_iter().find(|(name, _)| self.slice(name) == owner) else {
+            return Vec::new();
+        };
+        let first = self
+            .tokens
+            .partition_point(|token| (token.start as usize) < name.end);
+        let mut parents = Vec::new();
+        let mut generics = 0;
+        let mut body = false;
+        let mut trait_use = false;
+
+        for index in first..self.tokens.len().min(first + 100) {
+            match self.word(index) {
+                "<" => generics += 1,
+                ">" => generics -= 1,
+                ":" if self.lang == Lang::Python => break,
+                "{" if self.lang == Lang::Php && !body => body = true,
+                "{" | "function" => break,
+                "use" => trait_use = body,
+                ";" => trait_use = false,
+                word if self.kind(index) == Some(Kind::Type) && generics == 0 && (!body || trait_use) => {
+                    parents.push(word);
+                }
+                _ => {}
+            }
+        }
+
+        parents
+    }
+
+    /// The name at a location in this file.
+    pub fn name_at(&self, location: &Location) -> &str {
+        let line = self.text.lines().nth(location.line).unwrap_or_default();
+        let rest = line.get(location.column..).unwrap_or_default();
+        let end = rest
+            .find(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$'))
+            .unwrap_or(rest.len());
+        &rest[..end]
     }
 
     pub fn location(&self, decl: &Decl) -> Location {

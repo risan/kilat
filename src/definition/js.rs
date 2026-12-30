@@ -553,6 +553,8 @@ impl Parser<'_, '_> {
         while index < self.reader.len().min(start + 2000) {
             match self.reader.sign(index) {
                 b'(' | b'[' | b'{' => index = self.reader.close(index),
+                // `a: Map<string, number>` has a comma too.
+                b'<' => index = self.reader.skip_generics(index).max(index + 1) - 1,
                 b',' => return Some(index),
                 b';' | b')' | b']' | b'}' => return None,
                 // Without semicolons the next statement ends this one.

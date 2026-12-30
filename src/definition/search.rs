@@ -18,6 +18,14 @@ pub struct Search<'a> {
     pub cancel: &'a AtomicBool,
 }
 
+/// What the owner in front of a member tells.
+enum Owned {
+    Found(Location),
+    /// The owner is known, and it is not in this project or its packages.
+    External,
+    Unknown,
+}
+
 /// A name in the place where it is used.
 struct Name<'a> {
     text: &'a str,
@@ -65,6 +73,14 @@ impl Search<'_> {
         // Keywords and literals have no definition.
         if token.is_some_and(|index| matches!(source.kind(index), Some(Kind::Keyword | Kind::Number))) {
             return Vec::new();
+        }
+
+        if source.is_style(offset) {
+            return self.in_style(&name);
+        }
+
+        if self.is_macro(&name) {
+            return self.find_macro(&name);
         }
 
         match self.owner_token(&name) {
@@ -338,6 +354,46 @@ impl Search<'_> {
         file.map(|path| file_start(&path)).into_iter().collect()
     }
 
+    /// Variables, mixins and selectors have definitions; properties and most values do not.
+    fn in_style(&self, name: &Name) -> Vec<Location> {
+        let source = self.source;
+
+        if let Some(decl) = source.visible(name.text, name.offset) {
+            return vec![source.location(decl)];
+        }
+
+        let kind = name.token.and_then(|index| source.kind(index));
+
+        if matches!(kind, Some(Kind::Property | Kind::Constant | Kind::Tag)) {
+            return Vec::new();
+        }
+
+        self.scan(&Query {
+            family: Family::Css,
+            ..self.query(name.text, self.wanted_kind(name))
+        })
+    }
+
+    /// `name!(...)` in Rust, unless an import says where the macro is.
+    fn is_macro(&self, name: &Name) -> bool {
+        let Some(index) = name.token.filter(|_| self.family() == Family::Rust) else {
+            return false;
+        };
+        let visible = self
+            .source
+            .visible(name.text, name.offset)
+            .and_then(|decl| decl.import.as_ref());
+        let imported = visible.is_some_and(|import| !import.module.starts_with("self::"));
+
+        !imported && self.source.word(index + 1) == "!" && self.source.word(index + 2) != "="
+    }
+
+    fn find_macro(&self, name: &Name) -> Vec<Location> {
+        let mut found = self.scan(&self.query(name.text, Some(DefKind::Function)));
+        found.retain(|location| location.preview.starts_with("macro_rules!"));
+        found
+    }
+
     /// A class or an id in HTML leads to its selector.
     fn style(&self, offset: usize) -> Vec<Location> {
         let source = self.source;
@@ -442,7 +498,11 @@ impl Search<'_> {
         }
 
         if let Some(found) = self.near(name) {
-            return found;
+            return vec![found];
+        }
+
+        if self.is_php_path(name) {
+            return Vec::new();
         }
 
         let own: Vec<_> = self.own_file(name.text).collect();
@@ -492,42 +552,47 @@ impl Search<'_> {
     }
 
     /// What the language finds without an import: the same namespace, package or module.
-    fn near(&self, name: &Name) -> Option<Vec<Location>> {
+    fn near(&self, name: &Name) -> Option<Location> {
         let source = self.source;
 
         match self.family() {
             Family::Php => {
-                let class = self.php_name(name);
                 let import = Import {
-                    module: class,
+                    module: self.php_name(name),
                     name: None,
                 };
                 self.follow(&source.path, source.lang, &import, 0)
-                    .map(|found| vec![found])
             }
-            Family::Go => {
-                let folder = source.path.parent()?;
-                self.in_go_package(folder, |file| {
-                    file.exported(name.text).map(|decl| file.location(decl))
-                })
-            }
-            Family::Rust | Family::Python => self.globs(source, name.text, 0).map(|found| vec![found]),
+            Family::Go => self.in_go_package(source.path.parent()?, |file| {
+                file.exported(name.text).map(|decl| file.location(decl))
+            }),
+            Family::Rust | Family::Python => self.globs(source, name.text, 0),
             _ => None,
         }
     }
 
-    fn in_go_package(
-        &self,
-        folder: &Path,
-        find: impl Fn(&Source) -> Option<Location>,
-    ) -> Option<Vec<Location>> {
+    fn in_go_package(&self, folder: &Path, find: impl Fn(&Source) -> Option<Location>) -> Option<Location> {
         let files = resolve::go_files(folder)
             .into_iter()
             .filter(|path| *path != self.source.path);
-        let mut sources = files
+        let sources = files
             .take_while(|_| !self.cancelled())
             .filter_map(|path| Source::load(&path));
-        sources.find_map(|file| find(&file)).map(|found| vec![found])
+        sources.into_iter().find_map(|file| find(&file))
+    }
+
+    /// Whether this is a part of a PHP namespace, or a class of PHP itself such as `\Exception`.
+    fn is_php_path(&self, name: &Name) -> bool {
+        let Some(index) = name.token.filter(|_| self.family() == Family::Php) else {
+            return false;
+        };
+        let word = |steps: usize| {
+            index
+                .checked_sub(steps)
+                .map_or("", |index| self.source.word(index))
+        };
+
+        self.source.word(index + 1) == "\\" || word(1) == "\\" || word(1) == "namespace"
     }
 
     /// The full name of a class: `\App\User` as written, `Models\User` through the imports,
@@ -586,54 +651,52 @@ impl Search<'_> {
         let source = self.source;
         let word = source.word(owner);
         let this = matches!(word, "this" | "self" | "$this" | "static" | "cls" | "Self");
-
-        if this && let Some(owner) = source.enclosing_type(name.offset) {
-            let own: Vec<_> = source
-                .members(name.text, Some(owner))
-                .map(|decl| source.location(decl))
-                .collect();
-
-            if !own.is_empty() {
-                return own.into_iter().take(1).collect();
-            }
-        }
-
-        let named = matches!(
-            source.kind(owner),
-            Some(
-                Kind::Variable
-                    | Kind::Type
-                    | Kind::Constant
-                    | Kind::Function
-                    | Kind::Property
-                    | Kind::Keyword
-            )
-        );
+        let parent = matches!(word, "parent" | "super");
         let mut known = None;
 
-        if named && !this {
+        if this || parent {
+            let own = source.enclosing_type(name.offset);
+            let found = own.and_then(|own| self.inherited(source, own, name.text, parent, 0));
+
+            if let Some(found) = found {
+                return vec![found];
+            }
+        } else if source
+            .kind(owner)
+            .is_some_and(|kind| !matches!(kind, Kind::Punctuation | Kind::String))
+        {
             // Rust paths may be long: `crate::store::Store::open`.
             if self.family() == Family::Rust && source.word(owner + 1) == ":" {
-                let path = self.rust_path(owner);
-                let import = Import {
-                    module: format!("{path}::{}", name.text),
-                    name: None,
-                };
+                let module = format!("{}::{}", self.rust_path(owner), name.text);
 
-                if let Some(found) = self.follow(&source.path, source.lang, &import, 0) {
+                if let Some(found) = self.follow(&source.path, source.lang, &Import { module, name: None }, 0)
+                {
                     return vec![found];
                 }
             }
 
-            if let Some(found) = self.owned(name, word, name.offset, 0) {
-                return found;
-            }
+            // In `this.items.get` the owner is a member itself.
+            let place = Name {
+                text: word,
+                offset: name.offset,
+                token: Some(owner),
+            };
+            let decl = match self.owner_token(&place) {
+                Some(_) => source.members(word, None).next(),
+                None => source.visible(word, name.offset),
+            };
 
-            known = Some(word);
+            match self.owned(name, word, decl, 0) {
+                Owned::Found(found) => return vec![found],
+                Owned::External => return Vec::new(),
+                Owned::Unknown => known = Some(word),
+            }
         }
 
         let own: Vec<_> = source
             .members(name.text, None)
+            // The keys of plain objects are no members of an unknown owner.
+            .filter(|decl| decl.listed)
             .map(|decl| source.location(decl))
             .collect();
 
@@ -650,6 +713,43 @@ impl Search<'_> {
             owner: known,
             ..self.query(name.text, wants)
         })
+    }
+
+    /// A member of a type in this file, or of one that it extends, in whatever file that is.
+    fn inherited(
+        &self,
+        file: &Source,
+        owner: &str,
+        member: &str,
+        skip_own: bool,
+        depth: usize,
+    ) -> Option<Location> {
+        if !skip_own && let Some(decl) = file.members(member, Some(owner)).next() {
+            return Some(file.location(decl));
+        }
+
+        if depth > MAX_HOPS || self.cancelled() {
+            return None;
+        }
+
+        file.parents(owner)
+            .into_iter()
+            .filter(|parent| *parent != owner)
+            .find_map(|parent| {
+                let decl = file.exported(parent);
+
+                let target = match decl.map(|decl| decl.import.as_ref()) {
+                    Some(None) => return self.inherited(file, parent, member, false, depth + 1),
+                    Some(Some(import)) => self.follow(&file.path, file.lang, import, 1)?,
+                    None if file.lang == Lang::Php => {
+                        let module = format!("{}\\{parent}", file.parsed.namespace);
+                        self.follow(&file.path, file.lang, &Import { module, name: None }, 1)?
+                    }
+                    None => return None,
+                };
+                let next = Source::load(&target.path)?;
+                self.inherited(&next, next.name_at(&target), member, false, depth + 1)
+            })
     }
 
     /// The path before `::name`, with an import in place of its first part.
@@ -675,68 +775,65 @@ impl Search<'_> {
     }
 
     /// The member of a type, an object, a module or a variable with a known type.
-    fn owned(&self, name: &Name, owner: &str, offset: usize, depth: usize) -> Option<Vec<Location>> {
+    fn owned(&self, name: &Name, owner: &str, decl: Option<&Decl>, depth: usize) -> Owned {
         let source = self.source;
-        let one = |found: Location| Some(vec![found]);
-        let decl = source.visible(owner, offset);
 
         if let Some(import) = decl.and_then(|decl| decl.import.as_ref()) {
-            if self.family() == Family::Go {
-                let folder = resolve::go_package(self.root, &source.path, &import.module)?;
-                return self.in_go_package(&folder, |file| {
-                    file.exported(name.text).map(|decl| file.location(decl))
-                });
-            }
-
-            let target = self.follow(&source.path, source.lang, import, 0)?;
-            let file = Source::load(&target.path)?;
-            let module = import.name.is_none() && self.family() != Family::Php;
-
-            if module && let Some(found) = self.exported(&target.path, name.text, 1) {
-                return one(found);
-            }
-
-            // The import may have another name than the definition.
-            let line = file.text.lines().nth(target.line).unwrap_or_default();
-            let original = line.get(target.column..).unwrap_or_default();
-            let end = original.find(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$'));
-            let original = &original[..end.unwrap_or(original.len())];
-            let member = file
-                .members(name.text, Some(original))
-                .next()
-                .map(|decl| file.location(decl));
-            // `const store = require("./store")` stands for all that the module exports.
-            let exported = || self.exported(&target.path, name.text, 1);
-            return member
-                .or_else(|| self.family().eq(&Family::Web).then(exported).flatten())
-                .and_then(one);
+            return self.in_import(name, import);
         }
 
-        if let Some(found) = source.members(name.text, Some(owner)).next() {
-            return one(source.location(found));
+        if let Some(found) = self.inherited(source, owner, name.text, false, 0) {
+            return Owned::Found(found);
         }
 
         if let Some(hint) = decl.and_then(|decl| decl.type_name.as_ref())
             && depth < 3
+            && source.slice(hint) != owner
         {
             let hint = source.slice(hint);
-
-            if hint != owner {
-                return self
-                    .owned(name, hint, offset, depth + 1)
-                    .or_else(|| self.in_type(name, hint));
-            }
+            return self.owned(name, hint, source.visible(hint, name.offset), depth + 1);
         }
 
         if decl.is_none() {
             self.in_type(name, owner)
         } else {
-            None
+            Owned::Unknown
         }
     }
 
+    fn in_import(&self, name: &Name, import: &Import) -> Owned {
+        let source = self.source;
+
+        if self.family() == Family::Go {
+            let Some(folder) = resolve::go_package(self.root, &source.path, &import.module) else {
+                return Owned::External;
+            };
+            let find = |file: &Source| file.exported(name.text).map(|decl| file.location(decl));
+            return self
+                .in_go_package(&folder, find)
+                .map_or(Owned::Unknown, Owned::Found);
+        }
+
+        let Some(target) = self.follow(&source.path, source.lang, import, 0) else {
+            return Owned::External;
+        };
+        let Some(file) = Source::load(&target.path) else {
+            return Owned::Unknown;
+        };
+        let exported = || self.exported(&target.path, name.text, 1);
+        let member = || self.inherited(&file, file.name_at(&target), name.text, false, 0);
+
+        let found = match import.name {
+            None if self.family() != Family::Php => exported(),
+            // `const store = require("./store")` stands for all that the module exports.
+            Some(_) if self.family() == Family::Web => member().or_else(exported),
+            _ => member(),
+        };
+        found.map_or(Owned::Unknown, Owned::Found)
+    }
+
     /// Finds a type that has no import, and the member in its file.
-    fn in_type(&self, name: &Name, owner: &str) -> Option<Vec<Location>> {
+    fn in_type(&self, name: &Name, owner: &str) -> Owned {
         let place = Name {
             text: owner,
             offset: name.offset,
@@ -744,21 +841,26 @@ impl Search<'_> {
         };
 
         if !owner.starts_with(char::is_uppercase) {
-            return None;
+            return Owned::Unknown;
         }
 
-        let found = self.near(&place).or_else(|| {
-            let found = scan(
-                self.root?,
-                &self.query(owner, Some(DefKind::Type)),
-                false,
-                self.cancel,
-            );
-            (found.len() == 1).then_some(found)
-        })?;
-        let file = Source::load(&found.first()?.path)?;
-        let decl = file.members(name.text, Some(owner)).next()?;
-        Some(vec![file.location(decl)])
+        let types = || {
+            let query = self.query(owner, Some(DefKind::Type));
+            self.root.map(|root| scan(root, &query, false, self.cancel))
+        };
+
+        let found = match self.near(&place) {
+            Some(found) => found,
+            None => match types().as_deref() {
+                // `Math`, `String` or `Option`: a part of the language.
+                Some([]) => return Owned::External,
+                Some([found]) => found.clone(),
+                _ => return Owned::Unknown,
+            },
+        };
+        let member = Source::load(&found.path)
+            .and_then(|file| self.inherited(&file, file.name_at(&found), name.text, false, 0));
+        member.map_or(Owned::Unknown, Owned::Found)
     }
 }
 

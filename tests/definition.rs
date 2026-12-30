@@ -159,6 +159,48 @@ fn finds_members_of_classes() {
 }
 
 #[test]
+fn follows_parents_and_leaves_the_language_alone() {
+    check(
+        "web",
+        "src/models/admin.ts",
+        &[
+            ("super.ren|ame", &["src/models/user.ts:8"]),
+            ("this.ren|ame", &["src/models/user.ts:8"]),
+            ("boss.ren|ame", &["src/models/user.ts:8"]),
+            ("boss.ma|x(", &["src/models/admin.ts:6"]),
+            // `Map` and `Math` are not from here, so the methods `get` and `max` are not either.
+            ("scores.ge|t(", &[]),
+            ("Math.ma|x(", &[]),
+            ("Map<str|ing", &[]),
+            // The key of a plain object is no method.
+            ("context.sa|ve", &[]),
+        ],
+    );
+    check(
+        "php",
+        "app/Models/User.php",
+        &[
+            ("parent::sa|ve", &["app/Models/Model.php:11"]),
+            ("$this->sa|ve", &["app/Models/Model.php:11"]),
+            ("$this->sta|mp", &["app/Models/Stamps.php:7"]),
+            ("new \\Excep|tion", &[]),
+            ("namespace App\\Mod|els", &[]),
+        ],
+    );
+    check("php", "app/Models/Stamps.php", &[("str|len(", &[])]);
+    check(
+        "rust",
+        "src/store/item.rs",
+        &[("String::ne|w", &[]), ("squa|re!", &["src/lib.rs:7"])],
+    );
+    check(
+        "web",
+        "src/ui/style.css",
+        &[("co|lor: var", &[]), ("--accent: r|ed", &[])],
+    );
+}
+
+#[test]
 fn finds_from_templates_and_markup() {
     check(
         "web",
@@ -219,7 +261,7 @@ fn finds_in_php() {
             ("new Old_|Thing", &["vendor/old/lib/Thing.php:2"]),
             ("$tool->str|ike", &["vendor/acme/tools/src/Hammer.php:6"]),
             ("$user->lab|el", &["app/Models/User.php:11"]),
-            ("$user->sa|ve", &["app/Models/Model.php:7"]),
+            ("$user->sa|ve", &["app/Models/Model.php:11"]),
             ("User::RO|LE", &["app/Models/User.php:7"]),
             ("$us|er->label", &["app/Http/UserController.php:11"]),
             ("{$lab|el}", &["app/Http/UserController.php:15"]),
@@ -233,9 +275,9 @@ fn finds_in_php() {
         "php",
         "app/Models/User.php",
         &[
-            ("extends Mod|el", &["app/Models/Model.php:5"]),
+            ("extends Mod|el", &["app/Models/Model.php:7"]),
             ("$this->na|me", &["app/Models/User.php:9"]),
-            ("$this->suf|fix", &["app/Models/User.php:16"]),
+            ("$this->suf|fix", &["app/Models/User.php:24"]),
             ("self::RO|LE", &["app/Models/User.php:7"]),
         ],
     );

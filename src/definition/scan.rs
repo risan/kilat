@@ -135,6 +135,8 @@ fn search_file(path: &Path, query: &Query, finder: &memmem::Finder) -> Vec<Candi
     named
         .filter(|decl| query.family != Family::Css || decl_is_style(decl.kind, source.lang))
         .filter(|decl| !strict || query.member.is_none_or(|member| member == decl.member))
+        // The keys of plain objects are everywhere: `{ value: 1 }`.
+        .filter(|decl| decl.listed || query.owner.is_some() && source.owner(decl) == query.owner)
         .map(|decl| {
             let owned = query.owner.is_some() && source.owner(decl) == query.owner;
             let kind = query.wants.is_none_or(|wanted| same_role(wanted, decl.kind));

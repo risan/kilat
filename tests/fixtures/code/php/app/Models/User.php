@@ -13,5 +13,13 @@ class User extends Model
         return $this->name . $this->suffix() . self::ROLE;
     }
 
+    public function store(): void
+    {
+        parent::save();
+        $this->save();
+        $this->stamp();
+        throw new \Exception('x');
+    }
+
     private function suffix(): string { return ''; }
 }
