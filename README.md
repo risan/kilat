@@ -48,6 +48,7 @@ From WSL, `scripts/cargo-win.sh build --release` runs the cargo of Windows.
 
 ```
 cargo test                 # the core, on Linux or Windows
+cargo test --bin kilat     # drawing of tables and documents, on Windows
 scripts/ui-test.sh         # from WSL: keys and clicks in the real program, without a window
 ```
 

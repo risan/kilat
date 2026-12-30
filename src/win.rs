@@ -54,6 +54,8 @@ thread_local! {
 }
 
 impl Window {
+    /// For the script mode, which has no window.
+    #[cfg(feature = "script")]
     pub fn none() -> Self {
         Self { hwnd: 0 }
     }

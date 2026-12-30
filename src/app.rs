@@ -436,6 +436,7 @@ fn extension(path: &Path) -> String {
 /// How many background jobs run now.
 static WORKING: AtomicUsize = AtomicUsize::new(0);
 
+#[cfg(feature = "script")]
 pub fn is_working() -> bool {
     WORKING.load(Ordering::Acquire) > 0
 }
@@ -1705,6 +1706,8 @@ impl App {
     // ---- Commands
 
     pub fn run(&mut self, cmd: Cmd) {
+        self.definition_cancel.store(true, Ordering::Relaxed);
+
         match cmd {
             Cmd::NewFile => {
                 let editor = Editor::new(Buffer::new("", Lang::Plain), Lang::Plain, true);
@@ -2352,6 +2355,8 @@ impl App {
             return self.input_key(key, mods);
         }
 
+        // The user moved on, so a late answer must not take them elsewhere.
+        self.definition_cancel.store(true, Ordering::Relaxed);
         self.view_key(key, mods)
     }
 
