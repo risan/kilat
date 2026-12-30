@@ -471,7 +471,9 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn a_path_gets_the_case_of_the_disk() {
-        let dir = folder("case");
+        // The folder for temporary files can have a short name, such as `RUNNER~1`.
+        let dir = fs::canonicalize(folder("case")).unwrap();
+        let dir = PathBuf::from(dir.to_str().unwrap().trim_start_matches(r"\\?\"));
         let path = dir.join("One.TXT");
         fs::write(&path, "").unwrap();
         let wrong = path.to_str().unwrap().to_lowercase().replace('\\', "/");
