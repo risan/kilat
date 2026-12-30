@@ -1,13 +1,16 @@
 //! Looks for a name in all files of a folder. There is no index: most files are done after a
 //! search for the bytes of the name, and only the ones that have it are lexed.
 
+use super::parsed::Decl;
 use super::resolve::{Family, family};
-use super::source::{MAX_FILE, Source};
+use super::source::{MAX_FILE, Source, read};
 use super::{DefKind, Location};
+use crate::buffer::decode;
 use crate::search::{for_each_path, wsl_files_with};
 use crate::syntax::Lang;
 use ignore::{WalkBuilder, WalkState};
 use memchr::memmem;
+use std::cmp::Reverse;
 use std::path::Path;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -52,6 +55,10 @@ pub fn scan(folder: &Path, query: &Query, dependencies: bool, cancel: &AtomicBoo
             && let Ok(mut found) = found.lock()
         {
             found.extend(candidates);
+
+            if found.len() > 20 * MAX_RESULTS {
+                keep_best(&mut found);
+            }
         }
     };
 
@@ -101,6 +108,11 @@ pub fn scan(folder: &Path, query: &Query, dependencies: bool, cancel: &AtomicBoo
 }
 
 fn best(mut found: Vec<Candidate>) -> Vec<Location> {
+    keep_best(&mut found);
+    found.into_iter().map(|candidate| candidate.location).collect()
+}
+
+fn keep_best(found: &mut Vec<Candidate>) {
     let top = found.iter().map(|candidate| candidate.fit).max().unwrap_or(0);
     found.retain(|candidate| candidate.fit == top);
     // The path keeps the order stable, because the threads finish in any order.
@@ -113,7 +125,6 @@ fn best(mut found: Vec<Candidate>) -> Vec<Location> {
             .then_with(|| place(a).cmp(&place(b)))
     });
     found.truncate(MAX_RESULTS);
-    found.into_iter().map(|candidate| candidate.location).collect()
 }
 
 fn fits_language(query: &Query, lang: Lang) -> bool {
@@ -132,15 +143,10 @@ fn search_file(path: &Path, query: &Query, finder: &memmem::Finder) -> Vec<Candi
         return Vec::new();
     }
 
-    let Some(bytes) = std::fs::read(path)
-        .ok()
-        .filter(|bytes| finder.find(bytes).is_some())
-    else {
+    let Some(text) = read(path).and_then(|bytes| text_with(&bytes, finder)) else {
         return Vec::new();
     };
-    let Some(source) = Source::from_bytes(path, bytes) else {
-        return Vec::new();
-    };
+    let source = Source::from_text(path, text);
 
     let decls = source.parsed.decls.iter();
     let named =
@@ -149,22 +155,42 @@ fn search_file(path: &Path, query: &Query, finder: &memmem::Finder) -> Vec<Candi
     // In other languages `store.open` may well be a function of the module `store`.
     let strict = matches!(query.family, Family::Web | Family::Php);
 
-    named
+    let fit = |decl: &Decl| {
+        let owned = query.owner.is_some() && source.owner(decl) == query.owner;
+        let kind = query.wants.is_none_or(|wanted| same_role(wanted, decl.kind));
+        u8::from(owned) * 4 + u8::from(query.member == Some(decl.member)) * 2 + u8::from(kind)
+    };
+    let mut found: Vec<_> = named
         .filter(|decl| query.family != Family::Css || decl_is_style(decl.kind, source.lang))
         .filter(|decl| !strict || query.member.is_none_or(|member| member == decl.member))
         // The keys of plain objects are everywhere: `{ value: 1 }`.
         .filter(|decl| decl.listed || query.owner.is_some() && source.owner(decl) == query.owner)
-        .map(|decl| {
-            let owned = query.owner.is_some() && source.owner(decl) == query.owner;
-            let kind = query.wants.is_none_or(|wanted| same_role(wanted, decl.kind));
-            let fit = u8::from(owned) * 4 + u8::from(query.member == Some(decl.member)) * 2 + u8::from(kind);
-            Candidate {
-                location: source.location(decl),
-                fit,
-                order: (is_secondary(path), distance(path, query.from)),
-            }
+        .map(|decl| (fit(decl), decl))
+        .collect();
+    // A generated file may define a name thousands of times.
+    found.sort_by_key(|(fit, decl)| (Reverse(*fit), decl.name.start));
+    found.truncate(MAX_RESULTS);
+
+    found
+        .into_iter()
+        .map(|(fit, decl)| Candidate {
+            location: source.location(decl),
+            fit,
+            order: (is_secondary(path), distance(path, query.from)),
         })
         .collect()
+}
+
+/// The text of a file that has the name. Most files are done without decoding.
+fn text_with(bytes: &[u8], finder: &memmem::Finder) -> Option<String> {
+    let wide = bytes.starts_with(&[0xff, 0xfe]) || bytes.starts_with(&[0xfe, 0xff]);
+
+    if !wide && finder.needle().is_ascii() && finder.find(bytes).is_none() {
+        return None;
+    }
+
+    let (text, _, _) = decode(bytes)?;
+    finder.find(text.as_bytes()).is_some().then_some(text)
 }
 
 /// In a Vue file only the part in `<style>` counts for a selector.
@@ -213,4 +239,34 @@ fn distance(path: &Path, from: &Path) -> usize {
         .take_while(|(a, b)| a == b)
         .count();
     path.components().count() + from.components().count() - 2 * shared
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The list of files from WSL has no sizes.
+    #[test]
+    fn big_files_are_skipped_without_the_walker() {
+        let path = std::env::temp_dir().join(format!("kilat-scan-{}.ts", std::process::id()));
+        let query = Query {
+            name: "target",
+            family: Family::Web,
+            wants: None,
+            member: None,
+            owner: None,
+            from: &path,
+        };
+        let count = |text: &str| {
+            std::fs::write(&path, text).unwrap();
+            search_file(&path, &query, &memmem::Finder::new("target")).len()
+        };
+        let small = count("function target() {}");
+        let big = count(&format!(
+            "function target() {{}}\n{}",
+            " ".repeat(MAX_FILE as usize)
+        ));
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!((small, big), (1, 0));
+    }
 }

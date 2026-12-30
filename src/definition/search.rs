@@ -6,11 +6,38 @@ use super::scan::{Query, scan};
 use super::source::Source;
 use super::{DefKind, Location, word_at};
 use crate::syntax::{Kind, Lang};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// How many files a chain of re-exports may lead through.
 const MAX_HOPS: usize = 8;
+
+/// How many names or types one lookup may visit in all.
+const MAX_VISITS: usize = 1000;
+
+/// The names or types that a lookup went through already. Files that export or extend each other
+/// have far more ways through them than names.
+#[derive(Default)]
+struct Trail {
+    seen: HashSet<(PathBuf, String)>,
+    hops: usize,
+}
+
+impl Trail {
+    /// False when there is nothing new to find there. Otherwise `leave` has to follow.
+    fn enter(&mut self, path: &Path, name: &str) -> bool {
+        let new = self.hops < MAX_HOPS
+            && self.seen.len() < MAX_VISITS
+            && self.seen.insert((path.to_owned(), name.to_owned()));
+        self.hops += usize::from(new);
+        new
+    }
+
+    fn leave(&mut self) {
+        self.hops -= 1;
+    }
+}
 
 pub struct Search<'a> {
     pub root: Option<&'a Path>,
@@ -111,7 +138,7 @@ impl Search<'_> {
 
     /// Follows an import of this file, into the dependencies if need be.
     fn imported(&self, import: &Import) -> Vec<Location> {
-        if let Some(found) = self.follow(&self.source.path, self.source.lang, import, 0) {
+        if let Some(found) = self.follow(&self.source.path, self.source.lang, import, &mut Trail::default()) {
             return vec![found];
         }
 
@@ -148,11 +175,7 @@ impl Search<'_> {
     }
 
     /// The definition behind an import that is written in `file`.
-    fn follow(&self, file: &Path, lang: Lang, import: &Import, hops: usize) -> Option<Location> {
-        if hops > MAX_HOPS || self.cancelled() {
-            return None;
-        }
-
+    fn follow(&self, file: &Path, lang: Lang, import: &Import, trail: &mut Trail) -> Option<Location> {
         let name = import.name.as_deref();
 
         match family(lang) {
@@ -160,7 +183,7 @@ impl Search<'_> {
                 let target = resolve::web_module(self.root, file, &import.module)?;
 
                 match name {
-                    Some(name) => self.exported(&target, name, hops),
+                    Some(name) => self.exported(&target, name, trail),
                     None => Some(file_start(&target)),
                 }
             }
@@ -179,7 +202,7 @@ impl Search<'_> {
                     return module.map(|path| file_start(&path));
                 };
 
-                if let Some(found) = module.and_then(|path| self.exported(&path, name, hops)) {
+                if let Some(found) = module.and_then(|path| self.exported(&path, name, trail)) {
                     return Some(found);
                 }
 
@@ -193,7 +216,7 @@ impl Search<'_> {
 
                 match rest.as_slice() {
                     [] => Some(file_start(&target)),
-                    [name] => self.exported(&target, name, hops),
+                    [name] => self.exported(&target, name, trail),
                     [.., owner, name] => {
                         let target = Source::load(&target)?;
                         let found = target
@@ -213,11 +236,17 @@ impl Search<'_> {
     }
 
     /// A name that a file exports, through its re-exports.
-    fn exported(&self, path: &Path, name: &str, hops: usize) -> Option<Location> {
-        if hops > MAX_HOPS || self.cancelled() {
+    fn exported(&self, path: &Path, name: &str, trail: &mut Trail) -> Option<Location> {
+        if self.cancelled() || !trail.enter(path, name) {
             return None;
         }
 
+        let found = self.exported_new(path, name, trail);
+        trail.leave();
+        found
+    }
+
+    fn exported_new(&self, path: &Path, name: &str, trail: &mut Trail) -> Option<Location> {
         let target = if path == self.source.path {
             None
         } else {
@@ -226,24 +255,34 @@ impl Search<'_> {
         let target = target.as_ref().unwrap_or(self.source);
         let mut original = name;
         let exports = &target.parsed.exports;
+        let export = exports.iter().find(|export| export.name.as_deref() == Some(name));
 
-        if let Some(export) = exports.iter().find(|export| export.name.as_deref() == Some(name)) {
+        if let Some(export) = export {
             if let Some(module) = &export.module {
                 let name = (!export.original.is_empty()).then(|| export.original.clone());
                 let import = Import {
                     module: module.clone(),
                     name,
                 };
-                return self.follow(path, target.lang, &import, hops + 1);
+                return self.follow(path, target.lang, &import, trail);
             }
 
             original = &export.original;
         }
 
-        if let Some(decl) = target.exported(original) {
+        let mut all = exports
+            .iter()
+            .filter(|export| export.name.is_none())
+            .filter_map(|export| export.module.as_ref())
+            .peekable();
+        let own = target.exported(original);
+        // Next to an `export *` a name without `export` is another one that is private.
+        let public = own.filter(|decl| decl.exported || export.is_some() || all.peek().is_none());
+
+        if let Some(decl) = public {
             // A `mod name;` in Rust, or an import that is passed on.
             let passed = decl.import.as_ref().filter(|import| import.module != "self");
-            let further = passed.and_then(|import| self.follow(path, target.lang, import, hops + 1));
+            let further = passed.and_then(|import| self.follow(path, target.lang, import, trail));
             return Some(further.unwrap_or_else(|| target.location(decl)));
         }
 
@@ -257,24 +296,20 @@ impl Search<'_> {
             });
         }
 
-        let all = exports
-            .iter()
-            .filter(|export| export.name.is_none())
-            .filter_map(|export| export.module.as_ref());
-
         for module in all {
             let next = resolve::web_module(self.root, path, module);
 
-            if let Some(found) = next.and_then(|next| self.exported(&next, name, hops + 1)) {
+            if let Some(found) = next.and_then(|next| self.exported(&next, name, trail)) {
                 return Some(found);
             }
         }
 
-        self.globs(target, name, hops)
+        self.globs(target, name, trail)
+            .or_else(|| own.map(|decl| target.location(decl)))
     }
 
     /// `pub use module::*` in Rust and `from module import *` in Python.
-    fn globs(&self, source: &Source, name: &str, hops: usize) -> Option<Location> {
+    fn globs(&self, source: &Source, name: &str, trail: &mut Trail) -> Option<Location> {
         let imports = source.parsed.decls.iter().filter_map(|decl| decl.import.as_ref());
         let globs = imports.filter(|import| import.name.as_deref() == Some("*"));
 
@@ -289,7 +324,7 @@ impl Search<'_> {
                     name: Some(name.to_owned()),
                 },
             };
-            self.follow(&source.path, source.lang, &import, hops + 1)
+            self.follow(&source.path, source.lang, &import, trail)
         })
     }
 
@@ -561,12 +596,12 @@ impl Search<'_> {
                     module: self.php_name(name),
                     name: None,
                 };
-                self.follow(&source.path, source.lang, &import, 0)
+                self.follow(&source.path, source.lang, &import, &mut Trail::default())
             }
             Family::Go => self.in_go_package(source.path.parent()?, |file| {
                 file.exported(name.text).map(|decl| file.location(decl))
             }),
-            Family::Rust | Family::Python => self.globs(source, name.text, 0),
+            Family::Rust | Family::Python => self.globs(source, name.text, &mut Trail::default()),
             _ => None,
         }
     }
@@ -650,13 +685,16 @@ impl Search<'_> {
     fn member(&self, name: &Name, owner: usize) -> Vec<Location> {
         let source = self.source;
         let word = source.word(owner);
-        let this = matches!(word, "this" | "self" | "$this" | "static" | "cls" | "Self");
-        let parent = matches!(word, "parent" | "super");
+        // `self::name` and `super::name` in Rust are paths of modules.
+        let path = self.family() == Family::Rust && source.word(owner + 1) == ":" && word != "Self";
+        let this = !path && matches!(word, "this" | "self" | "$this" | "static" | "cls" | "Self");
+        let parent = !path && matches!(word, "parent" | "super");
         let mut known = None;
 
         if this || parent {
             let own = source.enclosing_type(name.offset);
-            let found = own.and_then(|own| self.inherited(source, own, name.text, parent, 0));
+            let found =
+                own.and_then(|own| self.inherited(source, own, name.text, parent, &mut Trail::default()));
 
             if let Some(found) = found {
                 return vec![found];
@@ -666,11 +704,15 @@ impl Search<'_> {
             .is_some_and(|kind| !matches!(kind, Kind::Punctuation | Kind::String))
         {
             // Rust paths may be long: `crate::store::Store::open`.
-            if self.family() == Family::Rust && source.word(owner + 1) == ":" {
+            if path {
                 let module = format!("{}::{}", self.rust_path(owner), name.text);
 
-                if let Some(found) = self.follow(&source.path, source.lang, &Import { module, name: None }, 0)
-                {
+                if let Some(found) = self.follow(
+                    &source.path,
+                    source.lang,
+                    &Import { module, name: None },
+                    &mut Trail::default(),
+                ) {
                     return vec![found];
                 }
             }
@@ -722,34 +764,40 @@ impl Search<'_> {
         owner: &str,
         member: &str,
         skip_own: bool,
-        depth: usize,
+        trail: &mut Trail,
     ) -> Option<Location> {
         if !skip_own && let Some(decl) = file.members(member, Some(owner)).next() {
             return Some(file.location(decl));
         }
 
-        if depth > MAX_HOPS || self.cancelled() {
+        if self.cancelled() || !trail.enter(&file.path, owner) {
             return None;
         }
 
-        file.parents(owner)
+        let found = file
+            .parents(owner)
             .into_iter()
             .filter(|parent| *parent != owner)
             .find_map(|parent| {
                 let decl = file.exported(parent);
 
                 let target = match decl.map(|decl| decl.import.as_ref()) {
-                    Some(None) => return self.inherited(file, parent, member, false, depth + 1),
-                    Some(Some(import)) => self.follow(&file.path, file.lang, import, 1)?,
+                    Some(None) => return self.inherited(file, parent, member, false, trail),
+                    Some(Some(import)) => {
+                        self.follow(&file.path, file.lang, import, &mut Trail::default())?
+                    }
                     None if file.lang == Lang::Php => {
                         let module = format!("{}\\{parent}", file.parsed.namespace);
-                        self.follow(&file.path, file.lang, &Import { module, name: None }, 1)?
+                        let import = Import { module, name: None };
+                        self.follow(&file.path, file.lang, &import, &mut Trail::default())?
                     }
                     None => return None,
                 };
                 let next = Source::load(&target.path)?;
-                self.inherited(&next, next.name_at(&target), member, false, depth + 1)
-            })
+                self.inherited(&next, next.name_at(&target), member, false, trail)
+            });
+        trail.leave();
+        found
     }
 
     /// The path before `::name`, with an import in place of its first part.
@@ -782,7 +830,7 @@ impl Search<'_> {
             return self.in_import(name, import);
         }
 
-        if let Some(found) = self.inherited(source, owner, name.text, false, 0) {
+        if let Some(found) = self.inherited(source, owner, name.text, false, &mut Trail::default()) {
             return Owned::Found(found);
         }
 
@@ -814,14 +862,22 @@ impl Search<'_> {
                 .map_or(Owned::Unknown, Owned::Found);
         }
 
-        let Some(target) = self.follow(&source.path, source.lang, import, 0) else {
+        let Some(target) = self.follow(&source.path, source.lang, import, &mut Trail::default()) else {
             return Owned::External;
         };
         let Some(file) = Source::load(&target.path) else {
             return Owned::Unknown;
         };
-        let exported = || self.exported(&target.path, name.text, 1);
-        let member = || self.inherited(&file, file.name_at(&target), name.text, false, 0);
+        let exported = || self.exported(&target.path, name.text, &mut Trail::default());
+        let member = || {
+            self.inherited(
+                &file,
+                file.name_at(&target),
+                name.text,
+                false,
+                &mut Trail::default(),
+            )
+        };
 
         let found = match import.name {
             None if self.family() != Family::Php => exported(),
@@ -858,8 +914,15 @@ impl Search<'_> {
                 _ => return Owned::Unknown,
             },
         };
-        let member = Source::load(&found.path)
-            .and_then(|file| self.inherited(&file, file.name_at(&found), name.text, false, 0));
+        let member = Source::load(&found.path).and_then(|file| {
+            self.inherited(
+                &file,
+                file.name_at(&found),
+                name.text,
+                false,
+                &mut Trail::default(),
+            )
+        });
         member.map_or(Owned::Unknown, Owned::Found)
     }
 }

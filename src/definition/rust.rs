@@ -1,7 +1,7 @@
 //! Rust.
 
 use super::DefKind;
-use super::parsed::{Place, Reader};
+use super::parsed::{MAX_MODULE, Place, Reader};
 use crate::syntax::Kind;
 use std::ops::Range;
 
@@ -125,7 +125,7 @@ fn use_tree(reader: &mut Reader, tokens: Range<usize>, prefix: &str, place: &Pla
     let mut index = tokens.start;
     let mut path = prefix.to_owned();
 
-    while index < tokens.end && depth < 20 {
+    while index < tokens.end && depth < 20 && path.len() <= MAX_MODULE {
         if reader.are(index, b"::") {
             index += 2;
         } else if reader.is(index, b'{') {
@@ -280,11 +280,19 @@ fn shape(reader: &mut Reader, keyword: usize, place: &Place) -> Option<(usize, P
             }
         }
         _ => {
-            for index in open + 1..close {
+            let mut index = open + 1;
+
+            while index < close {
                 if reader.is(index + 1, b':') && !reader.is(index + 2, b':') && reader.is_name(index) {
                     let hint = reader.type_after(index);
                     reader.add_member(index, DefKind::Variable, &inner).type_name = hint;
                 }
+
+                index = if matches!(reader.sign(index), b'(' | b'{' | b'[') {
+                    reader.close(index)
+                } else {
+                    index
+                } + 1;
             }
         }
     }

@@ -109,7 +109,14 @@ fn names(reader: &mut Reader, start: usize, kind: DefKind, place: &Place) {
 
 /// `Server`, `*Server` or `*http.Server`
 fn type_next(reader: &Reader, start: usize) -> Option<std::ops::Range<usize>> {
-    let mut index = start + usize::from(reader.is(start, b'*'));
+    let mut index = start;
+
+    // The type of `a` in `a, b Server`.
+    while reader.is(index, b',') && reader.is_name(index + 1) && index < start + 20 {
+        index += 2;
+    }
+
+    index += usize::from(reader.is(index, b'*'));
 
     if reader.is(index + 1, b'.') {
         index += 2;
@@ -147,7 +154,10 @@ fn type_name(reader: &mut Reader, name: usize, place: &Place) {
     let mut index = open + 1;
 
     while index < close {
-        let first = reader.line(index) > reader.line(index - 1) || index == open + 1;
+        // `a, b int; c string`
+        let first = reader.line(index) > reader.line(index - 1)
+            || index == open + 1
+            || matches!(reader.sign(index - 1), b';' | b',');
 
         // `sync.Mutex` on its own is a field with the name `Mutex`.
         if first && reader.is(index + 1, b'.') {

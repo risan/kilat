@@ -59,6 +59,312 @@ fn check(root: &str, file: &str, cases: &[(&str, &[&str])]) {
     assert!(wrong.is_empty(), "{file}\n{}", wrong.join("\n"));
 }
 
+/// Writes a project for one test. `check` takes its path like the name of a fixture.
+fn write_project(name: &str, files: &[(&str, &str)]) -> String {
+    let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+    let _ = std::fs::remove_dir_all(&root);
+
+    for (file, text) in files {
+        let path = root.join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+
+    root.to_str().unwrap().to_owned()
+}
+
+#[test]
+fn columns_are_those_of_the_editor() {
+    let root = write_project("encodings", &[]);
+    let root = Path::new(&root);
+    std::fs::create_dir_all(root).unwrap();
+    let line = "/* \u{e9} */ export function target() {}";
+    let wide: Vec<u8> = line.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let files = [
+        [&[0xef, 0xbb, 0xbf], line.as_bytes()].concat(),
+        line.chars().map(|c| c as u8).collect(),
+        [&[0xff, 0xfe][..], &wide].concat(),
+    ];
+
+    for (number, bytes) in files.iter().enumerate() {
+        std::fs::write(root.join("file.ts"), bytes).unwrap();
+        let text = "target()";
+        let from = root.join("new.ts");
+        let found = find(
+            Some(root),
+            &from,
+            Lang::TypeScript,
+            text,
+            0,
+            &AtomicBool::new(false),
+        );
+        assert_eq!(found.len(), 1, "file {number}");
+        assert_eq!(Some(found[0].column), line.find("target"), "file {number}");
+    }
+}
+
+#[test]
+fn never_leaves_the_project_by_an_absolute_path() {
+    let outside = write_project(
+        "outside",
+        &[
+            ("far.ts", "export const far = 1;"),
+            ("Far.php", "<?php\nnamespace Far;\nclass Far {}"),
+        ],
+    );
+    let config = format!(r#"{{ "compilerOptions": {{ "paths": {{ "far": ["{outside}/far"] }} }} }}"#);
+    let based = format!(r#"{{ "compilerOptions": {{ "baseUrl": "{outside}" }} }}"#);
+    let composer = format!(r#"{{ "autoload": {{ "psr-4": {{ "Far\\\\": "{outside}" }} }} }}"#);
+    let main = format!(
+        "import {{ far }} from \"/{outside}/far\";\nimport {{ far as near }} from \"../outside/far\";"
+    );
+    let root = write_project(
+        "inside",
+        &[
+            ("main.ts", &main),
+            ("paths/tsconfig.json", &config),
+            ("paths/main.ts", "import { far } from \"far\";"),
+            ("base/tsconfig.json", &based),
+            ("base/main.ts", "import { far } from \"far\";"),
+            ("composer.json", &composer),
+            ("main.php", "<?php\nuse Far\\Far;"),
+        ],
+    );
+    let own = |file: &str, offset: usize| {
+        let root = Path::new(&root);
+        let path = root.join(file);
+        let text = std::fs::read_to_string(&path).unwrap();
+        let lang = Lang::detect(&path, "");
+        let found = find(Some(root), &path, lang, &text, offset, &AtomicBool::new(false));
+        found.iter().all(|location| location.path == path)
+    };
+    assert!(own("main.ts", 10));
+    assert!(own("paths/main.ts", 10));
+    assert!(own("base/main.ts", 10));
+    assert!(own("main.php", 16));
+    // The next folder is fine: projects in one repository import each other.
+    assert!(!own("main.ts", main.rfind("near").unwrap()));
+}
+
+/// Stops the lookup after some seconds, so that a wrong one fails and does not hang.
+#[track_caller]
+fn check_fast(root: &str, file: &str, place: &str) -> usize {
+    let root = Path::new(root);
+    let path = root.join(file);
+    let text = std::fs::read_to_string(&path).unwrap();
+    let cancel = std::sync::Arc::new(AtomicBool::new(false));
+    let stop = cancel.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs(4));
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    });
+    let start = std::time::Instant::now();
+    let found = find(
+        Some(root),
+        &path,
+        Lang::detect(&path, ""),
+        &text,
+        text.find(place).unwrap(),
+        &cancel,
+    );
+    assert!(start.elapsed().as_secs() < 3, "{file} took {:?}", start.elapsed());
+    found.len()
+}
+
+#[test]
+fn circles_of_files_end() {
+    let names: Vec<String> = (0..15).map(|number| format!("a{number}")).collect();
+    let reexports: String = names
+        .iter()
+        .map(|name| format!("export * from \"./{name}\";\n"))
+        .collect();
+    let parents: Vec<String> = names.iter().map(|name| format!("\"./{name}.json\"")).collect();
+    let config = format!(r#"{{ "extends": [{}] }}"#, parents.join(", "));
+    let types: Vec<String> = (0..15).map(|number| format!("Type{number}")).collect();
+    let mut classes: String = types
+        .iter()
+        .map(|name| format!("class {name}({}):\n    pass\n", types.join(", ")))
+        .collect();
+    classes.push_str("Type1.missing()\n");
+    let mut files = vec![
+        (
+            "main.ts".to_owned(),
+            "import { missing } from \"./a0\";".to_owned(),
+        ),
+        (
+            "config/main.ts".to_owned(),
+            "import { missing } from \"nowhere\";".to_owned(),
+        ),
+        ("config/tsconfig.json".to_owned(), config.clone()),
+        ("classes.py".to_owned(), classes),
+    ];
+
+    for name in &names {
+        files.push((format!("{name}.ts"), reexports.clone()));
+        files.push((format!("config/{name}.json"), config.clone()));
+    }
+
+    let files: Vec<(&str, &str)> = files.iter().map(|(name, text)| (&**name, &**text)).collect();
+    let root = write_project("circles", &files);
+    check_fast(&root, "main.ts", "missing");
+    check_fast(&root, "config/main.ts", "missing");
+    check_fast(&root, "classes.py", "missing");
+}
+
+#[test]
+fn many_definitions_on_one_line_are_fast() {
+    let root = write_project(
+        "generated",
+        &[("big.ts", &"var twin=1;".repeat(150_000)), ("main.ts", "twin()")],
+    );
+    assert_eq!(check_fast(&root, "main.ts", "twin"), 50);
+}
+
+#[test]
+fn names_end_with_their_scope() {
+    let root = write_project(
+        "scopes",
+        &[
+            (
+                "local.py",
+                "def f():\n    value = 1\nvalue = value\nprint(value)\ndef g():\n    other = 1\nother()\n",
+            ),
+            (
+                "expressions.ts",
+                "const a = function inner() { inner(1); };\ninner(2);\nreturn new (class Hidden { x = Hidden; });\n\
+                 Hidden;\nfunction over(): void\nfunction next() {}\nnext();\n",
+            ),
+            (
+                "others.ts",
+                "export function inner() {}\nexport class Hidden {}\n",
+            ),
+            (
+                "List.vue",
+                "<script setup>\nconst item = 1;\nconst row = 2;\n</script>\n<template>\n\
+                 <li :key=\"item.id\" v-for=\"item in 3\"><br>{{ item }}</li>\n<p>{{ item + 1 }}</p>\n\
+                 <Table #cell=\"{ row }\" @click=\"() => row > 1\"/>\n<p>{{ row + 1 }}</p>\n\
+                 <img v-for=\"row in 3\"><p>{{ row + 2 }}</p>\n</template>\n",
+            ),
+            ("index.ts", "const helper = 1;\nexport * from \"./real\";\n"),
+            ("real.ts", "const unused = 1;\nexport const helper = 2;\n"),
+            ("alone.ts", "const helper = 1;\n"),
+            (
+                "main.ts",
+                "import { helper } from \"./index\";\nimport { helper as h } from \"./alone\";\n",
+            ),
+        ],
+    );
+    check(&root, "local.py", &[("\n|other()", &[])]);
+    check(
+        &root,
+        "expressions.ts",
+        &[
+            ("in|ner(1)", &["expressions.ts:1"]),
+            ("in|ner(2)", &["others.ts:1"]),
+            ("x = Hid|den", &["expressions.ts:3"]),
+            ("Hid|den;\nfunction", &["others.ts:2"]),
+            ("ne|xt();", &["expressions.ts:6"]),
+        ],
+    );
+    check(
+        &root,
+        "List.vue",
+        &[
+            ("\"it|em.id", &["List.vue:6"]),
+            ("{{ it|em }}", &["List.vue:6"]),
+            ("{{ it|em + 1", &["List.vue:2"]),
+            ("() => ro|w", &["List.vue:8"]),
+            ("{{ ro|w + 1", &["List.vue:3"]),
+            ("{{ ro|w + 2", &["List.vue:3"]),
+        ],
+    );
+    check(
+        &root,
+        "main.ts",
+        &[
+            ("{ hel|per }", &["real.ts:2"]),
+            // Better the private name than nothing.
+            ("helper as |h", &["alone.ts:1"]),
+        ],
+    );
+}
+
+#[test]
+fn finds_declarations_in_every_form() {
+    let root = write_project(
+        "forms",
+        &[
+            ("Cargo.toml", "[package]\nname = \"forms\"\n"),
+            ("src/lib.rs", "pub mod shared;\npub struct Config;\n"),
+            (
+                "src/main.rs",
+                "mod only;\nstruct Config;\nfn main() { let c: crate::Config; }\n",
+            ),
+            ("src/shared.rs", "fn f() -> crate::Config {}\n"),
+            (
+                "src/only.rs",
+                "fn f() -> crate::Config {}\nfn g() -> super::Config {}\n",
+            ),
+            (
+                "src/bin/tool.rs",
+                "mod part;\nstruct Config;\nfn main() { let c: crate::Config; }\n",
+            ),
+            ("src/bin/part.rs", ""),
+            ("tests/all.rs", "struct Config;\nfn f() -> crate::Config {}\n"),
+            (
+                "point.go",
+                "package p\n\ntype Point struct { X, Y int; Label string }\n\n\
+                 func f(p Point) {\n\tp.X()\n\tp.Y()\n\tp.Label()\n}\n",
+            ),
+            (
+                "old.html",
+                "<SCRIPT>\nfunction shout() {}\nshout(1);\n</SCRIPT>\n<STYLE>\n.loud { color: red }\n</STYLE>\n\
+                 <P CLASS=\"x\" class=\"loud\">\n",
+            ),
+            (
+                "notes.md",
+                "---\ntitle: x\n---\n[go](#under-dashes)\n\nUnder dashes\n---\n\n- item\n---\n\n```yaml\na: b\n---\n```\n",
+            ),
+        ],
+    );
+    check(&root, "src/main.rs", &[("crate::Con|fig", &["src/main.rs:2"])]);
+    check(&root, "src/shared.rs", &[("crate::Con|fig", &["src/lib.rs:2"])]);
+    check(
+        &root,
+        "src/only.rs",
+        &[
+            ("crate::Con|fig", &["src/main.rs:2"]),
+            ("super::Con|fig", &["src/main.rs:2"]),
+        ],
+    );
+    check(
+        &root,
+        "src/bin/tool.rs",
+        &[
+            ("crate::Con|fig", &["src/bin/tool.rs:2"]),
+            ("mod pa|rt", &["src/bin/part.rs:1"]),
+        ],
+    );
+    check(&root, "tests/all.rs", &[("crate::Con|fig", &["tests/all.rs:1"])]);
+    check(
+        &root,
+        "point.go",
+        &[
+            ("p.|X(", &["point.go:3"]),
+            ("p.|Y(", &["point.go:3"]),
+            ("p.La|bel(", &["point.go:3"]),
+        ],
+    );
+    check(
+        &root,
+        "old.html",
+        &[("sho|ut(1)", &["old.html:2"]), ("class=\"lo|ud", &["old.html:6"])],
+    );
+    check(&root, "notes.md", &[("#under-|dashes", &["notes.md:6"])]);
+    let notes = std::fs::read_to_string(Path::new(&root).join("notes.md")).unwrap();
+    check_outline(Lang::Markdown, &notes, &[("Under dashes", DefKind::Heading)]);
+}
+
 #[test]
 fn follows_scopes_and_imports_in_typescript() {
     check(
@@ -614,11 +920,25 @@ fn outlines_long_files_in_linear_time() {
         (Lang::Python, "[a for a in "),
         (Lang::Css, "a{b:c}.d,"),
         (Lang::Markdown, "# a\n"),
+        (Lang::Vue, "<a v-for=\"b in c\">"),
+        (Lang::Vue, "<a></b>"),
+        // One recursion for each would exhaust the stack.
+        (Lang::Python, "a="),
+        (Lang::Python, "a = b = \n"),
+        (Lang::Python, "def a"),
+        (Lang::Php, "const A = "),
+        (Lang::Php, "function a("),
+        (Lang::Rust, "struct A {"),
+        (Lang::TypeScript, "class A<"),
+        (Lang::TypeScript, "const a: b<"),
+        (Lang::TypeScript, "class A {static\n"),
+        (Lang::Go, "func f(a, b, "),
     ];
 
     for (lang, part) in cases {
         let before = start.elapsed();
-        outline(lang, &part.repeat((1 << 18) / part.len()));
+        let head = if lang == Lang::Php { "<?php " } else { "" };
+        outline(lang, &format!("{head}{}", part.repeat((1 << 19) / part.len())));
         let took = start.elapsed() - before;
         assert!(took.as_secs() < 5, "{part:?} took {took:?}");
     }

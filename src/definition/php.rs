@@ -4,6 +4,9 @@ use super::DefKind;
 use super::parsed::{Place, Reader};
 use crate::syntax::Kind;
 
+/// Longer lists of parameters or constants are broken code.
+const MAX_TOKENS: usize = 2000;
+
 struct Open {
     close: usize,
     /// The body of a class, an interface, a trait or an enum.
@@ -184,7 +187,7 @@ fn function(reader: &mut Reader, keyword: usize, place: &Place, class: bool) -> 
     };
     let inner = place.function(reader.span(index, end));
 
-    for at in index + 1..close {
+    for at in index + 1..close.min(index + MAX_TOKENS) {
         // Default values may hold closures, but no parameter follows a bracket directly.
         if reader.word(at).starts_with('$') && !reader.is(at + 1, b'-') {
             let hint = type_before(reader, at);
@@ -292,7 +295,7 @@ fn class_like(reader: &mut Reader, keyword: usize, place: &Place) -> Option<(usi
 fn constants(reader: &mut Reader, keyword: usize, place: &Place, class: bool) {
     let mut index = keyword + 1;
 
-    while index < reader.len() && !reader.is(index, b';') {
+    while index < reader.len().min(keyword + MAX_TOKENS) && !reader.is(index, b';') {
         if reader.is_name(index) && reader.is(index + 1, b'=') {
             if class {
                 reader.add_member(index, DefKind::Constant, place);

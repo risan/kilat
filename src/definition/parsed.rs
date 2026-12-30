@@ -3,6 +3,7 @@
 use super::tokens::Token;
 use super::{Def, DefKind};
 use crate::syntax::Kind;
+use std::cell::OnceCell;
 use std::collections::HashSet;
 use std::ops::Range;
 
@@ -14,6 +15,9 @@ pub struct Import {
     /// The name inside the module, `default` for a default export, None for the module itself.
     pub name: Option<String>,
 }
+
+/// No real path is longer. Lists of names repeat their module, so this also bounds the memory.
+pub const MAX_MODULE: usize = 500;
 
 #[derive(Clone, Debug)]
 pub struct Decl {
@@ -33,6 +37,8 @@ pub struct Decl {
     /// The type that is written next to a variable: `x: Type` or `x = new Type`.
     pub type_name: Option<Range<usize>>,
     pub import: Option<Import>,
+    /// Marked with `export` in JavaScript.
+    pub exported: bool,
 }
 
 /// `export { original as name } from 'module'`; no name means `export *`.
@@ -95,6 +101,8 @@ impl Place {
 pub struct Reader<'a> {
     pub text: &'a str,
     pub tokens: &'a [Token],
+    /// Only some languages ask for it.
+    line_starts: OnceCell<Vec<u32>>,
     /// For each opening bracket the index of its partner, or the count of tokens.
     pairs: Vec<u32>,
     pub out: Parsed,
@@ -107,6 +115,7 @@ impl<'a> Reader<'a> {
         let mut reader = Self {
             text,
             tokens,
+            line_starts: OnceCell::new(),
             pairs: vec![tokens.len() as u32; tokens.len()],
             out: Parsed::default(),
             first_values: HashSet::new(),
@@ -233,6 +242,15 @@ impl<'a> Reader<'a> {
         self.tokens.get(index).map_or(0, |token| token.line as usize)
     }
 
+    /// The byte where the line of this token starts.
+    pub fn line_start(&self, index: usize) -> usize {
+        let starts = self.line_starts.get_or_init(|| {
+            let ends = memchr::memchr_iter(b'\n', self.text.as_bytes());
+            std::iter::once(0).chain(ends.map(|at| at as u32 + 1)).collect()
+        });
+        starts[self.line(index)] as usize
+    }
+
     /// The index of the bracket that closes the one at `index`.
     pub fn close(&self, index: usize) -> usize {
         self.pairs.get(index).map_or(self.len(), |pair| *pair as usize)
@@ -310,6 +328,7 @@ impl<'a> Reader<'a> {
             owner: place.owner.clone(),
             type_name: None,
             import: None,
+            exported: false,
         });
         let last = self.out.decls.len() - 1;
         &mut self.out.decls[last]
@@ -322,6 +341,10 @@ impl<'a> Reader<'a> {
     }
 
     pub fn add_import(&mut self, index: usize, module: &str, name: Option<&str>, place: &Place) {
+        if module.len() > MAX_MODULE {
+            return;
+        }
+
         let import = Import {
             module: module.to_owned(),
             name: name.map(str::to_owned),
