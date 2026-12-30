@@ -1841,7 +1841,7 @@ mod tests {
         grid.start_sheet(0);
         workbook
             .load_sheet(0, &mut |event| {
-                grid.add(0, event);
+                grid.add(event);
                 true
             })
             .unwrap();
@@ -1937,7 +1937,7 @@ mod tests {
             frozen_cols: 16_000,
             ..Layout::default()
         };
-        grid.add(0, SheetEvent::Layout(frozen));
+        grid.add(SheetEvent::Layout(frozen));
         grid.draw(&mut ui, AREA, false);
         let (rows, columns) = grid.frozen();
         let height = rows as i32 * grid.row_height;
@@ -1957,7 +1957,7 @@ mod tests {
             frozen_rows: 10,
             ..Layout::default()
         };
-        grid.add(0, SheetEvent::Layout(layout));
+        grid.add(SheetEvent::Layout(layout));
         let at = |row, col| Anchor {
             row,
             col,
@@ -1967,7 +1967,7 @@ mod tests {
             column_chart(at(1, 1), ChartEnd::Cell(at(8, 5))),
             column_chart(at(100, 1), ChartEnd::Size(200.0, 100.0)),
         ];
-        grid.add(0, SheetEvent::Charts(charts));
+        grid.add(SheetEvent::Charts(charts));
         grid.draw(&mut ui, AREA, false);
         let place = Rect::new(
             grid.body.x + 70,
