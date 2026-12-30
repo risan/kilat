@@ -149,6 +149,18 @@ The second script overwrites the published files. Without a change in the code t
 of their bytes differ. `npm run render logo` draws only the firefly, to look at it. The names and the poses of
 all pictures are in `render.js`.
 
+The fonts of the homepage have only the weights that it uses. They come from the full ones in `art/fonts`, with
+[fonttools](https://github.com/fonttools/fonttools). The files are cached for a year, so a changed font needs a
+new name:
+
+```
+fonttools varLib.instancer -o site/public/fonts/bricolage-700-750.woff2 art/fonts/bricolage.woff2 wght=700:750
+fonttools varLib.instancer -o site/public/fonts/onest-400-700.woff2 art/fonts/onest.woff2 wght=400:700
+fonttools varLib.instancer -o code.woff2 art/fonts/cascadia.woff2 wght=400
+pyftsubset code.woff2 --unicodes=20-7E,A0,2013,2014,2018-201D,2026 --layout-features='*' --flavor=woff2 \
+  --output-file=site/public/fonts/cascadia-400.woff2
+```
+
 ## Licence
 
 [MIT](LICENSE)

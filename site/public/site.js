@@ -22,6 +22,25 @@ async function nextFrame() {
   await resumed();
 }
 
+/* A part of the page loads its moving pictures when it comes near, and moves only while you can see it. */
+
+const parts = [".hero", ".giga", "footer"].map((name) => $(name));
+const near = new IntersectionObserver((entries) => {
+  for (const { target, isIntersecting } of entries) {
+    if (isIntersecting) {
+      target.classList.add("near");
+      near.unobserve(target);
+    }
+  }
+}, { rootMargin: "500px" });
+const seen = new IntersectionObserver((entries) => {
+  entries.forEach(({ target, isIntersecting }) => target.classList.toggle("away", !isIntersecting));
+});
+parts.forEach((part) => {
+  near.observe(part);
+  seen.observe(part);
+});
+
 /* The rows of the made-up table. The same number always gives the same row. */
 
 const ROWS = 14_820_000;
@@ -56,13 +75,34 @@ function drawRows(cells, first, count) {
     lines.push(cellsOf(row));
   }
 
-  cells.replaceChildren(...lines.map((line, i) => {
-    const div = document.createElement("div");
-    div.className = i ? "" : "head";
-    div.append(...line.map((text) => Object.assign(document.createElement("span"), { textContent: text })));
+  while (cells.children.length > lines.length) {
+    cells.lastChild.remove();
+  }
 
-    return div;
-  }));
+  lines.forEach((line, i) => {
+    let div = cells.children[i];
+
+    if (!div) {
+      div = document.createElement("div");
+      div.className = i ? "" : "head";
+      div.append(...line.map(() => {
+        const span = document.createElement("span");
+        span.append("");
+
+        return span;
+      }));
+      cells.append(div);
+    }
+
+    // The table changes in every frame, so it keeps its elements.
+    line.forEach((text, k) => {
+      const node = div.children[k].firstChild;
+
+      if (node.data !== text) {
+        node.data = text;
+      }
+    });
+  });
 }
 
 /* The living copy of Kilat */
@@ -192,6 +232,7 @@ const steps = {
       thumb.style.transform = `translateY(${part * road}px)`;
       drawRows(cells, 1 + Math.round(part * (ROWS - fit)), fit + 1);
     };
+    $(".edit", cells)?.classList.remove("edit");
     jump(0);
     show("code", "storm.ts", "Ln 19, Col 1", "TypeScript");
 
@@ -222,10 +263,10 @@ const steps = {
     await go(cell, 0.6, 1.5);
     await click();
     cell.classList.add("edit");
-    cell.textContent = "";
+    cell.firstChild.data = "";
 
     for (const letter of "very loud") {
-      cell.textContent += letter;
+      cell.firstChild.data += letter;
       await wait(75);
     }
 
@@ -370,13 +411,11 @@ paint.fillRect(0, 0, 64, 64);
 
 const jars = all(".jar").map((li) => {
   const canvas = $("canvas", li);
-  canvas.width = 480;
-  canvas.height = 766;
   const flies = Array.from({ length: +li.dataset.flies }, (_, i) => ({
     x: random(i * 3 + 1), y: random(i * 3 + 2), turn: random(i * 3 + 3) * 7, pace: 0.4 + random(i + 900),
     away: [0, 0], speed: [0, 0], shy: random(i + 1700), side: random(i + 2600) * 2.4 - 1.2,
   }));
-  const jar = { li, flies, pointer: null, pen: canvas.getContext("2d"), label: $(".ms", li), text: $(".ms", li).innerHTML, light: 1 };
+  const jar = { li, canvas, flies, pointer: null, pen: canvas.getContext("2d"), label: $(".ms", li), text: $(".ms", li).innerHTML, light: 1 };
 
   li.addEventListener("pointermove", (event) => {
     const box = canvas.getBoundingClientRect();
@@ -411,6 +450,16 @@ function flee(fly, x, y, pointer) {
 
   // The glass stops it.
   return [Math.max(44, Math.min(436, x + away[0])), Math.max(222, Math.min(716, y + away[1]))];
+}
+
+/** Not more pixels than the screen shows. */
+function sizeJars() {
+  for (const { canvas, pen } of jars) {
+    const scale = Math.min(1, canvas.clientWidth * devicePixelRatio / 480);
+    canvas.width = Math.round(480 * scale);
+    canvas.height = Math.round(766 * scale);
+    pen.setTransform(scale, 0, 0, scale, 0, 0);
+  }
 }
 
 function drawJars() {
@@ -456,6 +505,7 @@ new IntersectionObserver(([entry]) => {
   lit = entry.isIntersecting;
 
   if (start) {
+    sizeJars();
     requestAnimationFrame(drawJars);
   }
 }).observe($(".jars"));
@@ -465,14 +515,17 @@ $("#start").addEventListener("click", () => {
   begin = clock();
 });
 
-/* The walk along one gigabyte of paper. The styles place everything from --at, the km of the walker. */
+/* The walk along one gigabyte of paper. The walker stays in place, and the world moves. --km is the length of 1 km. */
 
 const END = 74.1; // km: 14,820,000 rows of 5 mm
 const FINISH = 42.2;
 const REST = 43; // Just behind the ribbon.
 const PACE = 5; // km in an hour
 const scene = $(".scene");
-const world = $(".world");
+const worlds = all(".world");
+const hills = $(".hills");
+const swell = $(".swell");
+const clouds = all(".sky img").map((img, i) => [img, [48, 96, 74][i]]);
 const guide = $(".guide");
 const sun = $(".sun");
 const slider = $("#km");
@@ -481,6 +534,7 @@ const paperRows = $(".scene .cells");
 let at = 0;
 let walk = 0;
 let walking = false;
+let drawn = 0; // When the slow parts were drawn.
 
 // The hour, then the colours of the sky, the horizon, the sea, the deep sea and the far hills, and how dark it is.
 const COLOURS = ["--sky", "--low", "--sea", "--deep", "--hill"];
@@ -514,8 +568,7 @@ function setTime(hour) {
 
   // The sun goes down at 19:15.
   const way = (hour - 6.5) / 12.75;
-  sun.style.left = `${6 + way * 74}%`;
-  sun.style.top = `${17 - 15.5 * Math.sin(Math.min(1.1, way) * Math.PI)}rem`;
+  sun.style.translate = `${6 + way * 74}cqw ${17 - 15.5 * Math.sin(Math.min(1.1, way) * Math.PI)}rem`;
 }
 
 for (let i = 0; i < 34; i++) {
@@ -547,19 +600,30 @@ function setPlace(km) {
   const row = Math.min(ROWS, 1 + Math.round(km / END * ROWS));
   const minutes = Math.round((8 + km / PACE) * 60);
   const time = `${Math.floor(minutes / 60)}:${String(minutes % 60).padStart(2, "0")}`;
-  scene.style.setProperty("--at", km.toFixed(3));
-  setTime(8 + km / PACE);
+  worlds.forEach((world) => {
+    world.style.translate = `calc(${-km} * var(--km))`;
+  });
+  hills.style.translate = `calc(${(30 - km) * 0.35} * var(--km))`;
+  swell.style.translate = `calc(-1 * mod(${km * 0.6} * var(--km), 6rem))`;
+  clouds.forEach(([img, x]) => {
+    img.style.translate = `mod(${x - km * 1.1}rem, 100cqw + 9rem)`;
+  });
   sendGuide(km > 0);
 
-  if (world.classList.contains("torn") !== km >= FINISH) {
-    world.classList.toggle("torn", km >= FINISH);
-    world.classList.toggle("tears", km >= FINISH && !paused);
+  // The light and the table need more work, and change slowly enough for every third frame.
+  if (!walking || performance.now() - drawn > 45) {
+    drawn = performance.now();
+    setTime(8 + km / PACE);
+    drawRows(paperRows, Math.min(row, ROWS - 3), 4);
+  }
+
+  if (scene.classList.contains("torn") !== km >= FINISH) {
+    scene.classList.toggle("torn", km >= FINISH);
+    scene.classList.toggle("tears", km >= FINISH && !paused);
   }
 
   $(".clock").textContent = time;
   $(".where").textContent = `${km.toFixed(1)} km, row ${row.toLocaleString("en")}`;
-  drawRows(paperRows, Math.min(row, ROWS - 3), 4);
-  nameButton();
   slider.value = Math.round(km * 1000);
   slider.setAttribute("aria-valuetext", `${time}, ${km.toFixed(1)} km, row ${row.toLocaleString("en")}`);
 }
@@ -572,7 +636,8 @@ function nameButton() {
 function stand() {
   walk++;
   walking = false;
-  world.classList.remove("walks");
+  scene.classList.remove("walks");
+  setPlace(at);
   nameButton();
 }
 
@@ -580,18 +645,26 @@ async function walkTo(to) {
   stand();
   const mine = walk;
   walking = true;
-  world.classList.toggle("turned", to < at);
+  nameButton();
+  scene.classList.toggle("turned", to < at);
 
   // After the marathon, a short rest: time to see how the ribbon breaks.
   for (const stop of at < FINISH && to > REST ? [REST, to] : [to]) {
     const from = at;
     const time = 700 + Math.abs(stop - from) * 125;
-    const begun = clock();
+    let begun = clock();
     let part = 0;
-    world.classList.add("walks");
+    scene.classList.add("walks");
 
     while (part < 1) {
       await nextFrame();
+      const left = clock();
+
+      while ($(".giga.away") && !still) {
+        await sleep(200);
+      }
+
+      begun += clock() - left;
 
       if (mine !== walk) {
         return;
@@ -603,7 +676,7 @@ async function walkTo(to) {
     }
 
     if (stop !== to && !still) {
-      world.classList.remove("walks");
+      scene.classList.remove("walks");
       await sleep(1000);
 
       if (mine !== walk) {
@@ -618,8 +691,9 @@ async function walkTo(to) {
 slider.addEventListener("input", () => {
   const km = slider.value / 1000;
   stand();
-  world.classList.toggle("turned", km < at);
+  scene.classList.toggle("turned", km < at);
   setPlace(km);
+  nameButton();
 });
 
 walkButton.addEventListener("click", () => {
