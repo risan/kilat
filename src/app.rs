@@ -1,0 +1,2745 @@
+//! The state of the window: tabs, side bar, palette, and what every command does.
+
+use crate::settings::Settings;
+use crate::text::TextEngine;
+use crate::theme::{DARK, LIGHT};
+use crate::ui::chrome::{FindBar, Modal};
+use crate::ui::diff::DiffView;
+use crate::ui::doc::DocView;
+use crate::ui::editor::{Editor, Vertical};
+use crate::ui::grid::{Grid, GridMove};
+use crate::ui::palette::{Palette, PaletteKind};
+use crate::ui::sidebar::{Sidebar, SidebarMode};
+use crate::ui::{Cursor, EditKey, Input, Mods, Scroll, Ui};
+use crate::win::Window;
+use anyhow::{Context, Result};
+use kilat_core::buffer::{Buffer, Motion, Sel};
+use kilat_core::canvas::{Canvas, Rect};
+use kilat_core::definition::{self, Location};
+use kilat_core::git::{self, Hunk, RepoStatus};
+use kilat_core::office::sheet::{SheetEvent, Workbook};
+use kilat_core::office::word::{self, Document};
+use kilat_core::rows::{CellPos, Format, RowFile};
+use kilat_core::search::{self, FileMatches};
+use kilat_core::syntax::Lang;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::{Duration, Instant, SystemTime};
+use windows::Win32::UI::Input::KeyboardAndMouse::*;
+
+/// Larger text files open read-only, straight from the disk.
+const MAX_EDITABLE: u64 = 128 << 20;
+/// Smaller files load at once, larger ones in the background.
+const LOAD_NOW: u64 = 2 << 20;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Cmd {
+    NewFile,
+    OpenFile,
+    OpenFolder,
+    Save,
+    SaveAs,
+    CloseTab,
+    ReopenTab,
+    NextTab,
+    PreviousTab,
+    QuickOpen,
+    Commands,
+    GoToLine,
+    GoToSymbol,
+    Find,
+    Replace,
+    FindNext,
+    FindPrevious,
+    ProjectSearch,
+    ShowFiles,
+    ShowChanges,
+    ToggleSidebar,
+    GoToDefinition,
+    Back,
+    Forward,
+    NextChange,
+    PreviousChange,
+    ShowDiff,
+    ToggleComment,
+    SelectNext,
+    CaretAbove,
+    CaretBelow,
+    MoveLineUp,
+    MoveLineDown,
+    Duplicate,
+    DeleteLine,
+    Undo,
+    Redo,
+    Cut,
+    Copy,
+    Paste,
+    SelectAll,
+    ToggleWrap,
+    ToggleTheme,
+    ZoomIn,
+    ZoomOut,
+    ZoomReset,
+    OpenAsText,
+    ShowInExplorer,
+    Quit,
+}
+
+/// Every command with its name in the palette and its keys.
+pub const COMMANDS: &[(Cmd, &str, &str)] = &[
+    (Cmd::QuickOpen, "Go to file", "Ctrl+P"),
+    (Cmd::Commands, "Show all commands", "Ctrl+Shift+P"),
+    (Cmd::OpenFolder, "Open folder", "Ctrl+K"),
+    (Cmd::OpenFile, "Open file", "Ctrl+O"),
+    (Cmd::NewFile, "New file", "Ctrl+N"),
+    (Cmd::Save, "Save", "Ctrl+S"),
+    (Cmd::SaveAs, "Save as", "Ctrl+Shift+S"),
+    (Cmd::CloseTab, "Close tab", "Ctrl+W"),
+    (Cmd::ReopenTab, "Reopen closed tab", "Ctrl+Shift+T"),
+    (Cmd::NextTab, "Next tab", "Ctrl+Tab"),
+    (Cmd::PreviousTab, "Previous tab", "Ctrl+Shift+Tab"),
+    (Cmd::ProjectSearch, "Search in project", "Ctrl+Shift+F"),
+    (Cmd::Find, "Find", "Ctrl+F"),
+    (Cmd::Replace, "Replace", "Ctrl+H"),
+    (Cmd::FindNext, "Find next", "F3"),
+    (Cmd::FindPrevious, "Find previous", "Shift+F3"),
+    (Cmd::GoToDefinition, "Go to definition", "F12"),
+    (Cmd::GoToSymbol, "Go to symbol in file", "Ctrl+Shift+O"),
+    (Cmd::GoToLine, "Go to line", "Ctrl+G"),
+    (Cmd::Back, "Go back", "Alt+Left"),
+    (Cmd::Forward, "Go forward", "Alt+Right"),
+    (Cmd::ShowDiff, "Show changes of this file", "Alt+D"),
+    (Cmd::NextChange, "Next change", "F7"),
+    (Cmd::PreviousChange, "Previous change", "Shift+F7"),
+    (Cmd::ShowFiles, "Show files", "Ctrl+Shift+E"),
+    (Cmd::ShowChanges, "Show git changes", "Ctrl+Shift+G"),
+    (Cmd::ToggleSidebar, "Show or hide the side bar", "Ctrl+B"),
+    (Cmd::ToggleComment, "Toggle comment", "Ctrl+/"),
+    (Cmd::SelectNext, "Select next occurrence", "Ctrl+D"),
+    (Cmd::CaretAbove, "Add caret above", "Ctrl+Alt+Up"),
+    (Cmd::CaretBelow, "Add caret below", "Ctrl+Alt+Down"),
+    (Cmd::MoveLineUp, "Move line up", "Alt+Up"),
+    (Cmd::MoveLineDown, "Move line down", "Alt+Down"),
+    (Cmd::Duplicate, "Duplicate line", "Ctrl+Shift+D"),
+    (Cmd::DeleteLine, "Delete line", "Ctrl+Shift+K"),
+    (Cmd::Undo, "Undo", "Ctrl+Z"),
+    (Cmd::Redo, "Redo", "Ctrl+Y"),
+    (Cmd::Cut, "Cut", "Ctrl+X"),
+    (Cmd::Copy, "Copy", "Ctrl+C"),
+    (Cmd::Paste, "Paste", "Ctrl+V"),
+    (Cmd::SelectAll, "Select all", "Ctrl+A"),
+    (Cmd::ToggleWrap, "Wrap long lines", "Alt+Z"),
+    (Cmd::ToggleTheme, "Switch between light and dark", ""),
+    (Cmd::ZoomIn, "Larger text", "Ctrl+="),
+    (Cmd::ZoomOut, "Smaller text", "Ctrl+-"),
+    (Cmd::ZoomReset, "Normal text size", "Ctrl+0"),
+    (Cmd::OpenAsText, "Open this table as text", ""),
+    (Cmd::ShowInExplorer, "Show in Explorer", ""),
+    (Cmd::Quit, "Quit", "Alt+F4"),
+];
+
+fn shortcut(key: VIRTUAL_KEY, mods: Mods) -> Option<Cmd> {
+    let Mods { ctrl, shift, alt } = mods;
+
+    Some(match (ctrl, shift, alt, key) {
+        (true, false, false, VK_P) => Cmd::QuickOpen,
+        (true, true, false, VK_P) | (false, false, false, VK_F1) => Cmd::Commands,
+        (true, false, false, VK_K) => Cmd::OpenFolder,
+        (true, false, false, VK_O) => Cmd::OpenFile,
+        (true, false, false, VK_N) => Cmd::NewFile,
+        (true, false, false, VK_S) => Cmd::Save,
+        (true, true, false, VK_S) => Cmd::SaveAs,
+        (true, false, false, VK_W | VK_F4) => Cmd::CloseTab,
+        (true, true, false, VK_T) => Cmd::ReopenTab,
+        (true, false, false, VK_TAB | VK_NEXT) => Cmd::NextTab,
+        (true, true, false, VK_TAB) | (true, false, false, VK_PRIOR) => Cmd::PreviousTab,
+        (true, true, false, VK_F) => Cmd::ProjectSearch,
+        (true, false, false, VK_F) => Cmd::Find,
+        (true, false, false, VK_H) => Cmd::Replace,
+        (false, false, false, VK_F3) => Cmd::FindNext,
+        (false, true, false, VK_F3) => Cmd::FindPrevious,
+        (false, false, false, VK_F12) => Cmd::GoToDefinition,
+        (true, true, false, VK_O) => Cmd::GoToSymbol,
+        (true, false, false, VK_G) => Cmd::GoToLine,
+        (false, false, true, VK_LEFT) => Cmd::Back,
+        (false, false, true, VK_RIGHT) => Cmd::Forward,
+        (false, false, true, VK_D) => Cmd::ShowDiff,
+        (false, false, false, VK_F7) => Cmd::NextChange,
+        (false, true, false, VK_F7) => Cmd::PreviousChange,
+        (true, true, false, VK_E) => Cmd::ShowFiles,
+        (true, true, false, VK_G) => Cmd::ShowChanges,
+        (true, false, false, VK_B) => Cmd::ToggleSidebar,
+        (true, false, false, VK_OEM_2) => Cmd::ToggleComment,
+        (true, false, false, VK_D) => Cmd::SelectNext,
+        (true, false, true, VK_UP) => Cmd::CaretAbove,
+        (true, false, true, VK_DOWN) => Cmd::CaretBelow,
+        (false, false, true, VK_UP) => Cmd::MoveLineUp,
+        (false, false, true, VK_DOWN) => Cmd::MoveLineDown,
+        (true, true, false, VK_D) => Cmd::Duplicate,
+        (true, true, false, VK_K) => Cmd::DeleteLine,
+        (true, false, false, VK_Z) => Cmd::Undo,
+        (true, false, false, VK_Y) | (true, true, false, VK_Z) => Cmd::Redo,
+        (true, false, false, VK_X) => Cmd::Cut,
+        (true, false, false, VK_C | VK_INSERT) => Cmd::Copy,
+        (true, false, false, VK_V) | (false, true, false, VK_INSERT) => Cmd::Paste,
+        (true, false, false, VK_A) => Cmd::SelectAll,
+        (false, false, true, VK_Z) => Cmd::ToggleWrap,
+        (true, _, false, VK_OEM_PLUS | VK_ADD) => Cmd::ZoomIn,
+        (true, _, false, VK_OEM_MINUS | VK_SUBTRACT) => Cmd::ZoomOut,
+        (true, false, false, VK_0 | VK_NUMPAD0) => Cmd::ZoomReset,
+        _ => return None,
+    })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ScrollId {
+    View,
+    Sidebar,
+    Palette,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SearchOption {
+    Case,
+    Word,
+    Regex,
+}
+
+/// What a click does. Views register these while they draw.
+#[derive(Clone, PartialEq, Debug)]
+pub enum Action {
+    /// Swallows the click.
+    Nothing,
+    Cmd(Cmd),
+    /// The mouse belongs to the active view.
+    View,
+    SelectTab(usize),
+    CloseTab(usize),
+    Minimize,
+    Maximize,
+    Close,
+    Sidebar(SidebarMode),
+    SidebarRow(usize),
+    SidebarResize,
+    PaletteRow(usize),
+    ClosePalette,
+    ModalButton(usize),
+    Focus(Focus),
+    SearchOption(SearchOption),
+    FindOption(SearchOption),
+    ReplaceOne,
+    ReplaceAll,
+    CloseFind,
+    Scrollbar(ScrollId, bool),
+    Sheet(usize),
+    ColumnResize(usize),
+    OpenDiffFile,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Focus {
+    View,
+    Search,
+    Find,
+    Replace,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ModalAction {
+    Cancel,
+    Dismiss,
+    SaveAndClose(u64),
+    DiscardAndClose(u64),
+    Overwrite(u64),
+    Reload(u64),
+}
+
+enum Drag {
+    View,
+    Input(Focus, Rect),
+    Scrollbar(ScrollId, bool, (i32, i32)),
+    Sidebar,
+    Column(usize, i32),
+    Tab(usize),
+}
+
+pub enum View {
+    /// A tab from the last session that was not looked at yet.
+    Waiting,
+    Loading,
+    Editor(Box<Editor>),
+    Grid(Box<Grid>),
+    Doc(Box<DocView>),
+    Diff(Box<DiffView>),
+    Message(String),
+}
+
+pub struct Tab {
+    pub id: u64,
+    pub path: Option<PathBuf>,
+    pub title: String,
+    pub view: View,
+    /// Time and size of the file when it was read or written.
+    disk: Option<(SystemTime, u64)>,
+    /// The version of the text whose changed lines are being computed.
+    hunks_running: Option<u64>,
+    as_text: bool,
+}
+
+impl Tab {
+    pub fn is_dirty(&self) -> bool {
+        match &self.view {
+            View::Editor(e) => e.buffer.is_dirty(),
+            View::Grid(g) => g.is_dirty(),
+            _ => false,
+        }
+    }
+
+    pub fn is_diff(&self) -> bool {
+        matches!(self.view, View::Diff(_))
+    }
+
+    fn scroll(&mut self) -> Option<&mut Scroll> {
+        match &mut self.view {
+            View::Editor(e) => Some(&mut e.scroll),
+            View::Grid(g) => Some(&mut g.scroll),
+            View::Doc(d) => Some(&mut d.scroll),
+            View::Diff(d) => Some(&mut d.scroll),
+            _ => None,
+        }
+    }
+}
+
+pub enum Loaded {
+    Text(Box<Buffer>, Lang),
+    Rows(Arc<RowFile>),
+    Workbook(Arc<Workbook>),
+    Doc(Box<Document>),
+}
+
+/// Results of background work.
+pub enum Msg {
+    Loaded {
+        tab: u64,
+        result: Result<Loaded>,
+        go_to: Option<(usize, usize)>,
+    },
+    Files(PathBuf, Vec<String>),
+    Found(u64, FileMatches),
+    SearchDone(u64, Option<String>),
+    Status(PathBuf, Option<RepoStatus>),
+    Base(u64, Option<Arc<str>>),
+    Hunks(u64, u64, Vec<Hunk>),
+    Definitions(u64, String, Vec<Location>),
+    Sheet(u64, usize, SheetEvent),
+    SheetDone(u64, usize, Option<String>),
+    /// More rows were found.
+    Rows,
+    GridFound(u64, Option<CellPos>),
+    Diff(u64, Box<DiffView>),
+    Open(Vec<PathBuf>),
+}
+
+/// Sends messages to the window from any thread.
+#[derive(Clone)]
+pub struct Proxy {
+    sender: Sender<Msg>,
+    window: Window,
+}
+
+impl Proxy {
+    pub fn send(&self, msg: Msg) {
+        let _ = self.sender.send(msg);
+        self.window.wake();
+    }
+}
+
+pub struct App {
+    pub ui: Ui,
+    pub window: Window,
+    pub settings: Settings,
+    pub proxy: Proxy,
+    inbox: Receiver<Msg>,
+    pub tabs: Vec<Tab>,
+    pub active: usize,
+    next_id: u64,
+    closed: Vec<PathBuf>,
+    pub root: Option<PathBuf>,
+    pub sidebar: Sidebar,
+    pub palette: Option<Palette>,
+    pub modal: Option<Modal>,
+    pub find: Option<FindBar>,
+    pub focus: Focus,
+    files: Arc<Vec<String>>,
+    files_cancel: Arc<AtomicBool>,
+    pub status: Option<RepoStatus>,
+    status_running: bool,
+    status_again: bool,
+    definition_job: (u64, Arc<AtomicBool>),
+    find_cancel: Arc<AtomicBool>,
+    back: Vec<(PathBuf, usize, usize)>,
+    forward: Vec<(PathBuf, usize, usize)>,
+    drag: Option<Drag>,
+    /// The rect of the hovered thing, to redraw only when it changes.
+    hovered: Option<Rect>,
+    pub toast: Option<(String, Instant)>,
+    quitting: bool,
+    /// Set when everything is saved or given up; the window then closes.
+    pub quit: bool,
+    pub maximized: bool,
+    pub tab_scroll: i32,
+}
+
+fn stamp(path: &Path) -> Option<(SystemTime, u64)> {
+    let meta = std::fs::metadata(path).ok()?;
+
+    Some((meta.modified().ok()?, meta.len()))
+}
+
+fn extension(path: &Path) -> String {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase()
+}
+
+fn spawn(name: &str, work: impl FnOnce() + Send + 'static) {
+    // Word and HTML files may nest deeply, so the stack is larger than the default.
+    let thread = std::thread::Builder::new()
+        .name(name.to_owned())
+        .stack_size(8 << 20)
+        .spawn(work);
+    drop(thread);
+}
+
+/// Reads a file in the way that fits its type. Runs on any thread.
+fn load(path: &Path, as_text: bool) -> Result<Loaded> {
+    let kind = extension(path);
+
+    if !as_text {
+        match kind.as_str() {
+            "csv" | "tsv" => return Ok(Loaded::Rows(Arc::new(RowFile::open(path, None)?))),
+            "xlsx" | "xlsm" | "xltx" | "xls" => return Ok(Loaded::Workbook(Arc::new(Workbook::open(path)?))),
+            "docx" | "docm" | "dotx" | "doc" => return Ok(Loaded::Doc(Box::new(word::open(path)?))),
+            _ => {}
+        }
+    }
+
+    if std::fs::metadata(path)?.len() > MAX_EDITABLE {
+        return Ok(Loaded::Rows(Arc::new(RowFile::open(path, Some(Format::Lines))?)));
+    }
+
+    let bytes = std::fs::read(path)?;
+    let (buffer, lang) =
+        Buffer::from_bytes(&bytes, path).context("This is not a text file, so Kilat cannot show it.")?;
+
+    Ok(Loaded::Text(Box::new(buffer), lang))
+}
+
+impl App {
+    pub fn new(window: Window, settings: Settings, scale: f32) -> Result<Self> {
+        let (sender, inbox) = channel();
+        let mut text = TextEngine::new()?;
+        text.mono_family = settings.font.clone();
+        let theme = if settings.is_dark() { &DARK } else { &LIGHT };
+        let ui = Ui {
+            canvas: Canvas::default(),
+            text,
+            theme,
+            scale,
+            code_size: settings.font_size,
+            hits: Vec::new(),
+            mouse: (-1, -1),
+            hover: true,
+            caret_on: true,
+            focused: true,
+            caret_rect: Rect::default(),
+            animating: false,
+        };
+        window.set_dark(theme.dark);
+
+        Ok(Self {
+            ui,
+            window,
+            sidebar: Sidebar::new(settings.sidebar_width),
+            settings,
+            proxy: Proxy { sender, window },
+            inbox,
+            tabs: Vec::new(),
+            active: 0,
+            next_id: 1,
+            closed: Vec::new(),
+            root: None,
+            palette: None,
+            modal: None,
+            find: None,
+            focus: Focus::View,
+            files: Arc::default(),
+            files_cancel: Arc::default(),
+            status: None,
+            status_running: false,
+            status_again: false,
+            definition_job: (0, Arc::default()),
+            find_cancel: Arc::default(),
+            back: Vec::new(),
+            forward: Vec::new(),
+            drag: None,
+            hovered: None,
+            toast: None,
+            quitting: false,
+            quit: false,
+            maximized: false,
+            tab_scroll: 0,
+        })
+    }
+
+    // ---- Tabs and files
+
+    pub fn tab(&self) -> Option<&Tab> {
+        self.tabs.get(self.active)
+    }
+
+    fn tab_mut(&mut self) -> Option<&mut Tab> {
+        self.tabs.get_mut(self.active)
+    }
+
+    fn tab_by_id(&mut self, id: u64) -> Option<&mut Tab> {
+        self.tabs.iter_mut().find(|t| t.id == id)
+    }
+
+    pub fn editor(&mut self) -> Option<&mut Editor> {
+        match self.tabs.get_mut(self.active).map(|t| &mut t.view) {
+            Some(View::Editor(editor)) => Some(editor),
+            _ => None,
+        }
+    }
+
+    fn add_tab(&mut self, path: Option<PathBuf>, title: String, view: View) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        let at = if self.tabs.is_empty() { 0 } else { self.active + 1 };
+        let disk = path.as_deref().and_then(stamp);
+        self.tabs.insert(
+            at,
+            Tab {
+                id,
+                path,
+                title,
+                view,
+                disk,
+                hunks_running: None,
+                as_text: false,
+            },
+        );
+        self.select_tab(at);
+
+        id
+    }
+
+    /// Adds a tab that loads its file when the user looks at it.
+    pub fn add_waiting_tab(&mut self, path: PathBuf) {
+        let title = file_title(&path);
+        let id = self.next_id;
+        self.next_id += 1;
+        let tab = Tab {
+            id,
+            path: Some(path),
+            title,
+            view: View::Waiting,
+            disk: None,
+            hunks_running: None,
+            as_text: false,
+        };
+        self.tabs.push(tab);
+    }
+
+    pub fn select_tab(&mut self, index: usize) {
+        self.active = index.min(self.tabs.len().saturating_sub(1));
+        self.focus = Focus::View;
+
+        if let Some(tab) = self.tabs.get(self.active)
+            && matches!(tab.view, View::Waiting)
+        {
+            self.load_tab(self.active, None);
+        }
+
+        let title = self.tab().map(|t| t.title.clone());
+        self.window.set_title(title.as_deref());
+        self.sidebar.follow(
+            self.tabs.get(self.active).and_then(|t| t.path.as_deref()),
+            self.root.as_deref(),
+        );
+        self.redraw();
+    }
+
+    /// Opens a file, or shows its tab when it is already open. `go_to` is a line and a byte column.
+    pub fn open(&mut self, path: &Path, go_to: Option<(usize, usize)>) {
+        if path.is_dir() {
+            self.open_folder(path);
+            return;
+        }
+
+        if let Some(index) = self
+            .tabs
+            .iter()
+            .position(|t| t.path.as_deref() == Some(path) && !t.is_diff())
+        {
+            self.select_tab(index);
+
+            if let (Some((line, column)), Some(editor)) = (go_to, self.editor()) {
+                editor.go_to(line, column);
+            }
+
+            return;
+        }
+
+        // An untouched empty tab makes place for the file.
+        if let Some(tab) = self.tab()
+            && tab.path.is_none()
+            && matches!(&tab.view, View::Editor(e) if e.buffer.is_empty() && !e.buffer.is_dirty())
+        {
+            self.tabs.remove(self.active);
+        }
+
+        self.add_tab(Some(path.to_owned()), file_title(path), View::Loading);
+        self.load_tab(self.active, go_to);
+    }
+
+    fn load_tab(&mut self, index: usize, go_to: Option<(usize, usize)>) {
+        let tab = &mut self.tabs[index];
+        let Some(path) = tab.path.clone() else {
+            return;
+        };
+
+        let (id, as_text) = (tab.id, tab.as_text);
+        tab.view = View::Loading;
+        tab.disk = stamp(&path);
+        let table = !as_text
+            && matches!(
+                extension(&path).as_str(),
+                "xlsx" | "xlsm" | "xltx" | "xls" | "docx" | "doc"
+            );
+
+        if tab.disk.is_none_or(|(_, size)| size <= LOAD_NOW) && !table {
+            let result = load(&path, as_text);
+            self.loaded(id, result, go_to);
+            return;
+        }
+
+        let proxy = self.proxy.clone();
+        spawn("load", move || {
+            let result = load(&path, as_text);
+            proxy.send(Msg::Loaded {
+                tab: id,
+                result,
+                go_to,
+            });
+        });
+    }
+
+    fn loaded(&mut self, id: u64, result: Result<Loaded>, go_to: Option<(usize, usize)>) {
+        let wrap_all = self.settings.wrap;
+        let proxy = self.proxy.clone();
+        let Some(tab) = self.tab_by_id(id) else {
+            return;
+        };
+
+        match result {
+            Ok(Loaded::Text(buffer, lang)) => {
+                let wrap = wrap_all || matches!(lang, Lang::Markdown | Lang::Plain);
+                let mut editor = Editor::new(*buffer, lang, wrap);
+
+                if let Some((line, column)) = go_to {
+                    editor.go_to(line, column);
+                }
+
+                tab.view = View::Editor(Box::new(editor));
+                self.load_base(id);
+            }
+            Ok(Loaded::Rows(rows)) => {
+                tab.view = View::Grid(Box::new(Grid::rows(rows.clone())));
+                spawn("scan", move || {
+                    let _ = rows.scan(|| proxy.send(Msg::Rows));
+                });
+            }
+            Ok(Loaded::Workbook(book)) => {
+                let grid = Grid::workbook(book);
+                let sheet = grid.sheet();
+                tab.view = View::Grid(Box::new(grid));
+                self.load_sheet(id, sheet);
+            }
+            Ok(Loaded::Doc(doc)) => {
+                tab.view = View::Doc(Box::new(DocView::new(*doc)));
+            }
+            Err(error) => {
+                tab.view = View::Message(format!("{error:#}"));
+            }
+        }
+
+        self.redraw();
+    }
+
+    fn load_sheet(&mut self, id: u64, sheet: usize) {
+        let proxy = self.proxy.clone();
+        let Some(Tab {
+            view: View::Grid(grid),
+            ..
+        }) = self.tab_by_id(id)
+        else {
+            return;
+        };
+
+        let Some((book, cancel)) = grid.start_sheet(sheet) else {
+            return;
+        };
+
+        spawn("sheet", move || {
+            let result = book.load_sheet(sheet, &mut |event| {
+                proxy.send(Msg::Sheet(id, sheet, event));
+                !cancel.load(Ordering::Relaxed)
+            });
+            proxy.send(Msg::SheetDone(id, sheet, result.err().map(|e| format!("{e:#}"))));
+        });
+    }
+
+    /// Reads the committed version of a file, for the marks of changed lines.
+    fn load_base(&mut self, id: u64) {
+        let proxy = self.proxy.clone();
+        let Some(path) = self.tab_by_id(id).and_then(|t| t.path.clone()) else {
+            return;
+        };
+
+        spawn("base", move || {
+            let base = (|| {
+                let root = git::find_root(&path)?;
+                let bytes = git::head_file(&root, &git::relative(&root, &path)?)?;
+                let (text, _, _) = kilat_core::buffer::decode(&bytes)?;
+
+                Some(Arc::from(text))
+            })();
+            proxy.send(Msg::Base(id, base));
+        });
+    }
+
+    /// Compares the active text with the committed one again when it changed.
+    fn update_hunks(&mut self) {
+        let proxy = self.proxy.clone();
+        let Some(tab) = self.tab_mut() else {
+            return;
+        };
+
+        let View::Editor(editor) = &tab.view else {
+            return;
+        };
+
+        let version = editor.buffer.version();
+        let Some(base) = editor
+            .base
+            .clone()
+            .filter(|_| editor.hunks_version != Some(version))
+        else {
+            return;
+        };
+
+        if tab.hunks_running.is_some() {
+            return;
+        }
+
+        tab.hunks_running = Some(version);
+        let (id, rope) = (tab.id, editor.buffer.rope().clone());
+        spawn("hunks", move || {
+            let hunks = git::diff(&base, &rope.to_string());
+            proxy.send(Msg::Hunks(id, version, hunks));
+        });
+    }
+
+    pub fn close_tab(&mut self, index: usize) {
+        let Some(tab) = self.tabs.get(index) else {
+            return;
+        };
+
+        if tab.is_dirty() {
+            let (id, title) = (tab.id, tab.title.clone());
+            self.select_tab(index);
+            self.ask(
+                &format!("Save the changes to {title}?"),
+                "They are lost if you don't save them.",
+                vec![
+                    ("Save", ModalAction::SaveAndClose(id)),
+                    ("Don't save", ModalAction::DiscardAndClose(id)),
+                    ("Cancel", ModalAction::Cancel),
+                ],
+            );
+            return;
+        }
+
+        self.remove_tab(index);
+    }
+
+    fn remove_tab(&mut self, index: usize) {
+        let tab = self.tabs.remove(index);
+
+        if let View::Grid(grid) = &tab.view {
+            grid.cancel();
+        }
+
+        if let Some(path) = tab.path.filter(|_| !matches!(tab.view, View::Diff(_))) {
+            self.closed.push(path);
+        }
+
+        if self.tabs.is_empty() {
+            self.find = None;
+        }
+
+        let next = if index < self.active {
+            self.active - 1
+        } else {
+            self.active
+        };
+        self.select_tab(next.min(self.tabs.len().saturating_sub(1)));
+    }
+
+    fn ask(&mut self, title: &str, text: &str, buttons: Vec<(&'static str, ModalAction)>) {
+        self.modal = Some(Modal {
+            title: title.to_owned(),
+            text: text.to_owned(),
+            buttons,
+        });
+        self.redraw();
+    }
+
+    fn show_error(&mut self, title: &str, error: &str) {
+        self.ask(title, error, vec![("OK", ModalAction::Dismiss)]);
+    }
+
+    /// Saves a tab. False when it was not saved (yet).
+    fn save_tab(&mut self, index: usize, ask_name: bool, overwrite: bool) -> bool {
+        let Some(tab) = self.tabs.get(index) else {
+            return false;
+        };
+
+        if !matches!(&tab.view, View::Editor(_)) && !matches!(&tab.view, View::Grid(g) if g.is_editable()) {
+            self.say("This file is read-only in Kilat.");
+            return false;
+        }
+
+        let id = tab.id;
+        let old = tab.path.clone();
+        let path = match &old {
+            Some(path) if !ask_name => path.clone(),
+            _ => {
+                let folder = old
+                    .as_deref()
+                    .and_then(Path::parent)
+                    .or(self.root.as_deref())
+                    .map(Path::to_owned);
+                let name = tab.title.clone();
+                let Some(path) = self.window.save_dialog(folder.as_deref(), &name) else {
+                    return false;
+                };
+
+                path
+            }
+        };
+        let same_file = old.as_ref() == Some(&path);
+
+        if same_file && !overwrite && stamp(&path) != self.tabs[index].disk && path.exists() {
+            self.ask(
+                "The file changed on the disk",
+                "Another program changed it after you opened it here.",
+                vec![
+                    ("Overwrite", ModalAction::Overwrite(id)),
+                    ("Load the new version", ModalAction::Reload(id)),
+                    ("Cancel", ModalAction::Cancel),
+                ],
+            );
+            return false;
+        }
+
+        let history = match &mut self.tabs[index].view {
+            View::Grid(grid) => Some(grid.take_history()),
+            _ => None,
+        };
+        let result = match &mut self.tabs[index].view {
+            View::Editor(editor) => editor.buffer.save(&path).map(|changed| {
+                changed.then_some("Saved as UTF-8, because the old encoding has no code for some characters.")
+            }),
+            View::Grid(grid) => grid.save(&path).map(|_| None),
+            _ => return false,
+        };
+
+        let saved = match result {
+            Ok(note) => {
+                let is_grid = matches!(self.tabs[index].view, View::Grid(_));
+                let tab = &mut self.tabs[index];
+                tab.disk = stamp(&path);
+                tab.title = file_title(&path);
+                tab.path = Some(path.clone());
+
+                if is_grid {
+                    // The rows moved, so the file is indexed again.
+                    self.reload_grid(index);
+                } else if !same_file {
+                    let lang = Lang::detect(&path, &self.first_line(index));
+
+                    if let View::Editor(editor) = &mut self.tabs[index].view {
+                        editor.set_lang(lang);
+                    }
+
+                    self.load_base(id);
+                }
+
+                if let Some(note) = note {
+                    self.say(note);
+                }
+
+                self.sidebar.refresh(self.root.as_deref());
+                self.refresh_status();
+                self.redraw();
+
+                true
+            }
+            Err(error) => {
+                self.show_error("The file was not saved", &error.to_string());
+                false
+            }
+        };
+
+        if let (Some(history), View::Grid(grid)) = (history, &mut self.tabs[index].view) {
+            grid.set_history(history);
+        }
+
+        saved
+    }
+
+    fn first_line(&self, index: usize) -> String {
+        let mut line = String::new();
+
+        if let View::Editor(editor) = &self.tabs[index].view {
+            editor.buffer.read_line(0, &mut line);
+        }
+
+        line
+    }
+
+    fn reload_grid(&mut self, index: usize) {
+        let place = match &self.tabs[index].view {
+            View::Grid(grid) => grid.place(),
+            _ => return,
+        };
+        self.load_tab(index, None);
+
+        if let View::Grid(grid) = &mut self.tabs[index].view {
+            grid.restore_place(place);
+        }
+    }
+
+    /// Reads a file again after another program changed it. Undo brings the old text back.
+    fn reload(&mut self, index: usize) {
+        let Some(path) = self.tabs[index].path.clone() else {
+            return;
+        };
+
+        let tab = &mut self.tabs[index];
+
+        if let View::Editor(editor) = &mut tab.view {
+            tab.disk = stamp(&path);
+
+            if let Some((text, encoding, bom)) = std::fs::read(&path)
+                .ok()
+                .and_then(|b| kilat_core::buffer::decode(&b))
+            {
+                editor.buffer.reload(&text);
+                editor.buffer.encoding = encoding;
+                editor.buffer.bom = bom;
+            }
+
+            let id = tab.id;
+            self.load_base(id);
+        } else if matches!(tab.view, View::Grid(_)) {
+            self.reload_grid(index);
+        } else {
+            self.load_tab(index, None);
+        }
+    }
+
+    /// After a switch back to Kilat: files, folders and git may have changed.
+    pub fn check_disk(&mut self) {
+        for index in 0..self.tabs.len() {
+            let tab = &self.tabs[index];
+
+            if matches!(tab.view, View::Waiting | View::Loading | View::Diff(_)) {
+                continue;
+            }
+
+            let Some(now) = tab.path.as_deref().and_then(stamp) else {
+                continue;
+            };
+
+            if tab.disk != Some(now) && !tab.is_dirty() {
+                self.reload(index);
+            }
+        }
+
+        self.sidebar.refresh(self.root.as_deref());
+        self.refresh_status();
+        self.redraw();
+    }
+
+    pub fn open_folder(&mut self, path: &Path) {
+        self.root = Some(path.to_owned());
+        self.files = Arc::default();
+        self.status = None;
+        self.sidebar.open_root(path);
+        self.settings.sidebar = true;
+        self.refresh_status();
+        self.redraw();
+    }
+
+    fn refresh_status(&mut self) {
+        let Some(folder) = self.root.clone() else {
+            return;
+        };
+
+        if self.status_running {
+            self.status_again = true;
+            return;
+        }
+
+        self.status_running = true;
+        let proxy = self.proxy.clone();
+        spawn("status", move || {
+            let status = git::find_root(&folder).and_then(|root| git::status(&root));
+            proxy.send(Msg::Status(folder, status));
+        });
+    }
+
+    // ---- Messages
+
+    /// Handles finished background work.
+    pub fn receive(&mut self) {
+        while let Ok(msg) = self.inbox.try_recv() {
+            self.handle(msg);
+        }
+    }
+
+    fn handle(&mut self, msg: Msg) {
+        match msg {
+            Msg::Loaded { tab, result, go_to } => self.loaded(tab, result, go_to),
+            Msg::Files(root, files) => {
+                if self.root.as_ref() == Some(&root) {
+                    self.files = Arc::new(files);
+
+                    if let Some(palette) = self.palette.as_mut().filter(|p| p.kind == PaletteKind::Files) {
+                        palette.set_files(self.files.clone());
+                    }
+                }
+            }
+            Msg::Found(job, matches) => self.sidebar.add_found(job, matches),
+            Msg::SearchDone(job, error) => self.sidebar.search_done(job, error),
+            Msg::Status(folder, status) => {
+                self.status_running = false;
+
+                if self.root.as_ref() == Some(&folder) {
+                    self.status = status;
+                }
+
+                if std::mem::take(&mut self.status_again) {
+                    self.refresh_status();
+                }
+            }
+            Msg::Base(id, base) => {
+                if let Some(Tab {
+                    view: View::Editor(editor),
+                    ..
+                }) = self.tab_by_id(id)
+                {
+                    editor.base = base;
+                    editor.hunks_version = None;
+                    editor.hunks.clear();
+                }
+            }
+            Msg::Hunks(id, version, hunks) => {
+                if let Some(tab) = self.tab_by_id(id) {
+                    tab.hunks_running = None;
+
+                    if let View::Editor(editor) = &mut tab.view {
+                        editor.hunks = hunks;
+                        editor.hunks_version = Some(version);
+                    }
+                }
+            }
+            Msg::Definitions(job, name, places) => {
+                if job == self.definition_job.0 {
+                    self.show_definitions(&name, places);
+                }
+            }
+            Msg::Sheet(id, sheet, event) => {
+                if let Some(Tab {
+                    view: View::Grid(grid),
+                    ..
+                }) = self.tab_by_id(id)
+                {
+                    grid.add(sheet, event);
+                }
+            }
+            Msg::SheetDone(id, sheet, error) => {
+                if let Some(Tab {
+                    view: View::Grid(grid),
+                    ..
+                }) = self.tab_by_id(id)
+                {
+                    grid.sheet_done(sheet);
+                }
+
+                if let Some(error) = error {
+                    self.say(&format!("Part of this sheet could not be read: {error}"));
+                }
+            }
+            Msg::Rows => {}
+            Msg::GridFound(id, place) => {
+                match place {
+                    Some(place) => {
+                        if let Some(Tab {
+                            view: View::Grid(grid),
+                            ..
+                        }) = self.tab_by_id(id)
+                        {
+                            grid.select(place.row, place.column);
+                        }
+                    }
+                    None => self.say("Nothing found."),
+                };
+            }
+            Msg::Diff(id, view) => {
+                if let Some(tab) = self.tab_by_id(id) {
+                    tab.view = View::Diff(view);
+                }
+            }
+            Msg::Open(paths) => {
+                for path in paths {
+                    self.open(&path, None);
+                }
+
+                self.window.to_front();
+            }
+        }
+
+        self.redraw();
+    }
+
+    pub fn say(&mut self, text: &str) {
+        self.toast = Some((text.to_owned(), Instant::now()));
+        self.window.set_toast_timer();
+        self.redraw();
+    }
+
+    pub fn toast_timeout(&mut self) {
+        if self
+            .toast
+            .as_ref()
+            .is_some_and(|t| t.1.elapsed() > Duration::from_millis(3500))
+        {
+            self.toast = None;
+            self.redraw();
+        }
+    }
+
+    // ---- Navigation
+
+    fn place(&self) -> Option<(PathBuf, usize, usize)> {
+        let tab = self.tab()?;
+        let View::Editor(editor) = &tab.view else {
+            return Some((tab.path.clone()?, 0, 0));
+        };
+
+        let head = editor.buffer.primary().head;
+        let line = editor.buffer.line_of(head);
+
+        Some((tab.path.clone()?, line, head - editor.buffer.line_start(line)))
+    }
+
+    /// Opens a place and remembers the current one for "Go back".
+    pub fn jump(&mut self, path: &Path, line: usize, column: usize) {
+        if let Some(place) = self.place() {
+            self.back.push(place);
+            self.forward.clear();
+        }
+
+        self.open(path, Some((line, column)));
+    }
+
+    fn go_back(&mut self, forward: bool) {
+        let from = if forward {
+            &mut self.forward
+        } else {
+            &mut self.back
+        };
+        let Some((path, line, column)) = from.pop() else {
+            return;
+        };
+
+        if let Some(place) = self.place() {
+            let to = if forward {
+                &mut self.back
+            } else {
+                &mut self.forward
+            };
+            to.push(place);
+        }
+
+        self.open(&path, Some((line, column)));
+    }
+
+    fn go_to_definition(&mut self, at: Option<usize>) {
+        let root = self.root.clone();
+        let proxy = self.proxy.clone();
+        self.definition_job.1.store(true, Ordering::Relaxed);
+        self.definition_job = (self.definition_job.0 + 1, Arc::default());
+        let (job, cancel) = self.definition_job.clone();
+        let Some(tab) = self.tabs.get(self.active) else {
+            return;
+        };
+
+        let View::Editor(editor) = &tab.view else {
+            return;
+        };
+
+        let offset = at.unwrap_or(editor.buffer.primary().head);
+        let text = editor.buffer.text();
+        let lang = editor.lang();
+        let path = tab.path.clone().unwrap_or_default();
+        let Some(range) = definition::word_at(lang, &text, offset) else {
+            return;
+        };
+
+        let name = text[range].to_owned();
+        let root = root.or_else(|| git::find_root(&path));
+        spawn("definition", move || {
+            let places = definition::find(root.as_deref(), &path, lang, &text, offset, &cancel);
+
+            if !cancel.load(Ordering::Relaxed) {
+                proxy.send(Msg::Definitions(job, name, places));
+            }
+        });
+    }
+
+    fn show_definitions(&mut self, name: &str, places: Vec<Location>) {
+        match places.as_slice() {
+            [] => self.say(&format!("No definition found for \"{name}\".")),
+            [place] => self.jump(&place.path.clone(), place.line, place.column),
+            _ => {
+                let root = self.root.clone();
+                self.palette = Some(Palette::definitions(places, root.as_deref()));
+            }
+        }
+    }
+
+    fn show_palette(&mut self, kind: PaletteKind) {
+        let palette = match kind {
+            PaletteKind::Files => {
+                self.refresh_files();
+                Palette::files(self.files.clone())
+            }
+            PaletteKind::Commands => Palette::commands(),
+            PaletteKind::Symbols => {
+                let Some(editor) = self.editor() else {
+                    return;
+                };
+
+                Palette::symbols(editor.lang(), &editor.buffer.text())
+            }
+            PaletteKind::Line => Palette::line(),
+            PaletteKind::Definitions => return,
+        };
+        self.palette = Some(palette);
+        self.redraw();
+    }
+
+    fn refresh_files(&mut self) {
+        let Some(root) = self.root.clone() else {
+            return;
+        };
+
+        self.files_cancel.store(true, Ordering::Relaxed);
+        self.files_cancel = Arc::default();
+        let (cancel, proxy) = (self.files_cancel.clone(), self.proxy.clone());
+        spawn("files", move || {
+            let files = search::list_files(&root, &cancel);
+
+            if !cancel.load(Ordering::Relaxed) {
+                proxy.send(Msg::Files(root, files));
+            }
+        });
+    }
+
+    fn accept_palette(&mut self, index: usize) {
+        let Some(palette) = self.palette.take() else {
+            return;
+        };
+
+        self.redraw();
+
+        match palette.kind {
+            PaletteKind::Files => {
+                if let (Some(root), Some(file)) = (self.root.clone(), palette.file(index)) {
+                    let mut path = root;
+                    path.extend(file.split('/'));
+                    self.jump_if_file(&path);
+                }
+            }
+            PaletteKind::Commands => {
+                if let Some(cmd) = palette.command(index) {
+                    self.run(cmd);
+                }
+            }
+            PaletteKind::Definitions => {
+                if let Some(place) = palette.place(index) {
+                    self.jump(&place.path, place.line, place.column);
+                }
+            }
+            PaletteKind::Symbols => {
+                if let (Some((line, column)), Some((path, ..))) = (palette.symbol(index), self.place()) {
+                    self.jump(&path, line, column);
+                } else if let (Some((line, column)), Some(editor)) = (palette.symbol(index), self.editor()) {
+                    editor.go_to(line, column);
+                }
+            }
+            PaletteKind::Line => {
+                let line = palette.input.text.trim().parse::<usize>().unwrap_or(0);
+
+                if line == 0 {
+                    return;
+                }
+
+                match self.tabs.get_mut(self.active).map(|t| &mut t.view) {
+                    Some(View::Editor(editor)) => editor.go_to(line - 1, 0),
+                    Some(View::Grid(grid)) => grid.select(line as u64 - 1, 0),
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    fn jump_if_file(&mut self, path: &Path) {
+        if let Some(place) = self.place() {
+            self.back.push(place);
+            self.forward.clear();
+        }
+
+        self.open(path, None);
+    }
+
+    pub fn start_search(&mut self) {
+        let Some(root) = self.root.clone() else {
+            self.say("Open a folder first (Ctrl+K).");
+            return;
+        };
+
+        let Some((job, query, cancel)) = self.sidebar.start_search() else {
+            return;
+        };
+
+        let proxy = self.proxy.clone();
+        spawn("search", move || {
+            let result = search::search(&root, &query, &cancel, &|found| {
+                proxy.send(Msg::Found(job, found))
+            });
+            proxy.send(Msg::SearchDone(job, result.err()));
+        });
+    }
+
+    fn show_diff(&mut self, path: &Path, old: Option<String>) {
+        let title = format!("{} (changes)", file_title(path));
+
+        if let Some(index) = self
+            .tabs
+            .iter()
+            .position(|t| t.is_diff() && t.path.as_deref() == Some(path))
+        {
+            self.remove_tab(index);
+        }
+
+        // Unsaved text counts too.
+        let open = self.tabs.iter().find_map(|t| match &t.view {
+            View::Editor(e) if t.path.as_deref() == Some(path) => Some(e.buffer.text()),
+            _ => None,
+        });
+        let id = self.add_tab(Some(path.to_owned()), title, View::Loading);
+        let (path, proxy) = (path.to_owned(), self.proxy.clone());
+        spawn("diff", move || {
+            let decode = |bytes: Option<Vec<u8>>| match bytes {
+                Some(bytes) => kilat_core::buffer::decode(&bytes).map(|d| d.0),
+                None => Some(String::new()),
+            };
+            let head = git::find_root(&path).and_then(|root| {
+                let relative = old.or_else(|| git::relative(&root, &path))?;
+                git::head_file(&root, &relative)
+            });
+            let new = open.or_else(|| decode(std::fs::read(&path).ok()));
+            proxy.send(Msg::Diff(id, Box::new(DiffView::new(&path, decode(head), new))));
+        });
+    }
+
+    // ---- Commands
+
+    pub fn run(&mut self, cmd: Cmd) {
+        match cmd {
+            Cmd::NewFile => {
+                let editor = Editor::new(Buffer::new("", Lang::Plain), Lang::Plain, true);
+                self.add_tab(None, "Untitled".into(), View::Editor(Box::new(editor)));
+            }
+            Cmd::OpenFile => {
+                for path in self.window.open_dialog(self.root.as_deref()) {
+                    self.open(&path, None);
+                }
+            }
+            Cmd::OpenFolder => {
+                if let Some(path) = self.window.folder_dialog(self.root.as_deref()) {
+                    self.open_folder(&path);
+                }
+            }
+            Cmd::Save => {
+                self.save_tab(self.active, false, false);
+            }
+            Cmd::SaveAs => {
+                self.save_tab(self.active, true, false);
+            }
+            Cmd::CloseTab => self.close_tab(self.active),
+            Cmd::ReopenTab => {
+                if let Some(path) = self.closed.pop() {
+                    self.open(&path, None);
+                }
+            }
+            Cmd::NextTab | Cmd::PreviousTab => {
+                let count = self.tabs.len();
+
+                if count > 1 {
+                    let step = if cmd == Cmd::NextTab { 1 } else { count - 1 };
+                    self.select_tab((self.active + step) % count);
+                }
+            }
+            Cmd::QuickOpen if self.root.is_none() => self.run(Cmd::OpenFile),
+            Cmd::QuickOpen => self.show_palette(PaletteKind::Files),
+            Cmd::Commands => self.show_palette(PaletteKind::Commands),
+            Cmd::GoToLine => self.show_palette(PaletteKind::Line),
+            Cmd::GoToSymbol => self.show_palette(PaletteKind::Symbols),
+            Cmd::Find | Cmd::Replace => self.show_find(cmd == Cmd::Replace),
+            Cmd::FindNext | Cmd::FindPrevious => self.find_next(cmd == Cmd::FindNext, false),
+            Cmd::ProjectSearch => {
+                let selected = self.selected_text();
+                self.settings.sidebar = true;
+                self.sidebar.show_search(selected.as_deref());
+                self.focus = Focus::Search;
+
+                if selected.is_some() {
+                    self.start_search();
+                }
+            }
+            Cmd::ShowFiles => self.show_sidebar(SidebarMode::Files),
+            Cmd::ShowChanges => {
+                self.refresh_status();
+                self.show_sidebar(SidebarMode::Changes);
+            }
+            Cmd::ToggleSidebar => self.settings.sidebar = !self.settings.sidebar,
+            Cmd::GoToDefinition => self.go_to_definition(None),
+            Cmd::Back => self.go_back(false),
+            Cmd::Forward => self.go_back(true),
+            Cmd::NextChange | Cmd::PreviousChange => {
+                let forward = cmd == Cmd::NextChange;
+
+                match self.tab_mut().map(|t| &mut t.view) {
+                    Some(View::Diff(diff)) => diff.go_to_change(forward),
+                    Some(View::Editor(editor)) => {
+                        if !editor.go_to_change(forward) {
+                            self.say("This file has no changes.");
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Cmd::ShowDiff => {
+                if let Some(path) = self.tab().filter(|t| !t.is_diff()).and_then(|t| t.path.clone()) {
+                    self.show_diff(&path, None);
+                }
+            }
+            Cmd::ToggleTheme => {
+                let dark = !self.ui.theme.dark;
+                self.settings.theme = if dark { "dark" } else { "light" }.into();
+                self.apply_theme();
+            }
+            Cmd::ZoomIn => self.zoom(self.ui.code_size + 1.0),
+            Cmd::ZoomOut => self.zoom(self.ui.code_size - 1.0),
+            Cmd::ZoomReset => self.zoom(crate::settings::FONT_SIZE),
+            Cmd::OpenAsText => {
+                let active = self.active;
+
+                if let Some(tab) = self
+                    .tab_mut()
+                    .filter(|t| matches!(t.view, View::Grid(_)) && !t.is_dirty())
+                {
+                    tab.as_text = true;
+                    self.load_tab(active, None);
+                }
+            }
+            Cmd::ShowInExplorer => {
+                if let Some(path) = self.tab().and_then(|t| t.path.clone()).or(self.root.clone()) {
+                    self.window.show_in_explorer(&path);
+                }
+            }
+            Cmd::Quit => self.try_quit(),
+            _ => self.run_in_view(cmd),
+        }
+
+        self.redraw();
+    }
+
+    fn show_sidebar(&mut self, mode: SidebarMode) {
+        // A second press hides it again.
+        let shown = self.settings.sidebar && self.sidebar.mode == mode;
+        self.settings.sidebar = !shown;
+        self.sidebar.mode = mode;
+    }
+
+    pub fn apply_theme(&mut self) {
+        self.ui.theme = if self.settings.is_dark() { &DARK } else { &LIGHT };
+        self.window.set_dark(self.ui.theme.dark);
+        self.redraw();
+    }
+
+    fn zoom(&mut self, size: f32) {
+        self.ui.code_size = size.clamp(7.0, 40.0);
+        self.settings.font_size = self.ui.code_size;
+        self.ui.text.clear();
+
+        for tab in &mut self.tabs {
+            if let View::Editor(editor) = &mut tab.view {
+                editor.set_wrap(editor.wraps());
+            }
+        }
+    }
+
+    fn run_in_view(&mut self, cmd: Cmd) {
+        let window = self.window;
+
+        // The clipboard keys belong to a text field while it has the focus.
+        if let Some(input) = self.focused_input() {
+            let mut changed = false;
+
+            match cmd {
+                Cmd::Copy => window.set_clipboard(input.selected()),
+                Cmd::Cut => {
+                    window.set_clipboard(input.selected());
+                    changed = !input.selected().is_empty();
+                    input.insert("");
+                }
+                Cmd::Paste => {
+                    input.insert(&window.clipboard().unwrap_or_default());
+                    changed = true;
+                }
+                Cmd::SelectAll => input.select_all(),
+                _ => {}
+            }
+
+            if changed {
+                self.input_changed();
+            }
+
+            return;
+        }
+
+        let ui = &mut self.ui;
+        let Some(tab) = self.tabs.get_mut(self.active) else {
+            return;
+        };
+
+        let editor = match &mut tab.view {
+            View::Editor(editor) => editor,
+            View::Grid(grid) => {
+                match cmd {
+                    Cmd::Copy => window.set_clipboard(&grid.copy()),
+                    Cmd::Paste => {
+                        grid.paste(&window.clipboard().unwrap_or_default());
+                    }
+                    Cmd::Undo => grid.undo(),
+                    Cmd::Redo => grid.redo(),
+                    Cmd::SelectAll => grid.select_all(),
+                    _ => {}
+                }
+
+                return;
+            }
+            View::Doc(doc) => {
+                match cmd {
+                    Cmd::Copy => window.set_clipboard(&doc.copy()),
+                    Cmd::SelectAll => doc.select_all(),
+                    _ => {}
+                }
+
+                return;
+            }
+            _ => return,
+        };
+        let lang = editor.lang();
+        let buffer = &mut editor.buffer;
+
+        match cmd {
+            Cmd::ToggleComment => buffer.toggle_comment(lang),
+            Cmd::SelectNext => buffer.select_next_occurrence(),
+            Cmd::CaretAbove => editor.add_caret(ui, false),
+            Cmd::CaretBelow => editor.add_caret(ui, true),
+            Cmd::MoveLineUp => buffer.move_lines(false),
+            Cmd::MoveLineDown => buffer.move_lines(true),
+            Cmd::Duplicate => buffer.duplicate(),
+            Cmd::DeleteLine => buffer.delete_lines(),
+            Cmd::Undo => {
+                buffer.undo();
+            }
+            Cmd::Redo => {
+                buffer.redo();
+            }
+            Cmd::Cut => window.set_clipboard(&buffer.cut()),
+            Cmd::Copy => {
+                window.set_clipboard(&buffer.copy_text());
+                return;
+            }
+            Cmd::Paste => buffer.insert(&window.clipboard().unwrap_or_default()),
+            Cmd::SelectAll => {
+                let end = buffer.len();
+                buffer.set_sels(vec![Sel::new(0, end)]);
+                return;
+            }
+            Cmd::ToggleWrap => {
+                let wrap = !editor.wraps();
+                editor.set_wrap(wrap);
+                self.settings.wrap = wrap;
+                return;
+            }
+            _ => return,
+        }
+
+        editor.reveal_caret();
+    }
+
+    // ---- Find
+
+    fn selected_text(&self) -> Option<String> {
+        let View::Editor(editor) = &self.tab()?.view else {
+            return None;
+        };
+
+        let range = editor.buffer.primary().range();
+
+        if range.is_empty() || range.len() > 200 {
+            return None;
+        }
+
+        Some(editor.buffer.slice(range)).filter(|t| !t.contains('\n'))
+    }
+
+    fn show_find(&mut self, replace: bool) {
+        if !matches!(
+            self.tab().map(|t| &t.view),
+            Some(View::Editor(_) | View::Grid(_) | View::Doc(_))
+        ) {
+            return;
+        }
+
+        let selected = self.selected_text();
+        let is_editor = self.editor().is_some();
+        let bar = self.find.get_or_insert_default();
+        bar.show_replace = replace && is_editor;
+
+        if let Some(text) = selected {
+            bar.query.set(&text);
+        }
+
+        bar.query.select_all();
+        self.focus = Focus::Find;
+        self.update_find();
+    }
+
+    fn close_find(&mut self) {
+        self.find = None;
+        self.focus = Focus::View;
+
+        for tab in &mut self.tabs {
+            if let View::Editor(editor) = &mut tab.view {
+                editor.update_found(None);
+            }
+        }
+    }
+
+    fn update_find(&mut self) {
+        if let Some(bar) = &mut self.find {
+            bar.compile();
+        }
+
+        self.redraw();
+    }
+
+    fn find_next(&mut self, forward: bool, stay: bool) {
+        let Some(pattern) = self.find.as_ref().and_then(|f| f.pattern.clone()) else {
+            if self.find.is_none() {
+                self.show_find(false);
+            }
+
+            return;
+        };
+
+        let proxy = self.proxy.clone();
+        let ui = &mut self.ui;
+        let Some(tab) = self.tabs.get_mut(self.active) else {
+            return;
+        };
+
+        match &mut tab.view {
+            View::Editor(editor) => {
+                editor.update_found(Some(&pattern));
+                editor.find_next(forward, stay);
+            }
+            View::Doc(doc) => {
+                if !doc.find(ui, &pattern, forward, stay) {
+                    self.say("Nothing found.");
+                }
+            }
+            View::Grid(grid) => {
+                self.find_cancel.store(true, Ordering::Relaxed);
+                self.find_cancel = Arc::default();
+                let (cancel, id) = (self.find_cancel.clone(), tab.id);
+
+                if let Some(search) = grid.finder(pattern, forward) {
+                    spawn("find", move || {
+                        let place = search(&cancel);
+
+                        if !cancel.load(Ordering::Relaxed) {
+                            proxy.send(Msg::GridFound(id, place));
+                        }
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn replace(&mut self, all: bool) {
+        let Some(bar) = &self.find else {
+            return;
+        };
+
+        let (Some(pattern), with, expand) = (
+            bar.pattern.clone(),
+            bar.replace.text.clone(),
+            bar.query_options.regex,
+        ) else {
+            return;
+        };
+
+        let Some(editor) = self.editor() else {
+            return;
+        };
+
+        editor.update_found(Some(&pattern));
+        let count = editor.replace(&pattern, &with, expand, all);
+        editor.update_found(Some(&pattern));
+
+        if all {
+            self.say(&format!(
+                "Replaced {count} {}.",
+                if count == 1 { "match" } else { "matches" }
+            ));
+        } else if let Some(editor) = self.editor() {
+            editor.find_next(true, count > 0);
+        }
+    }
+
+    // ---- Dialogs and quitting
+
+    fn modal_button(&mut self, index: usize) {
+        let Some(modal) = self.modal.take() else {
+            return;
+        };
+
+        self.redraw();
+        let Some(&(_, action)) = modal.buttons.get(index) else {
+            return;
+        };
+
+        let find = |app: &Self, id| app.tabs.iter().position(|t| t.id == id);
+
+        match action {
+            ModalAction::Cancel => self.quitting = false,
+            ModalAction::Dismiss => {}
+            ModalAction::SaveAndClose(id) => {
+                let saved = find(self, id).is_some_and(|i| self.save_tab(i, false, false));
+
+                match find(self, id) {
+                    Some(index) if saved => self.remove_tab(index),
+                    _ => self.quitting = false,
+                }
+            }
+            ModalAction::DiscardAndClose(id) => {
+                if let Some(index) = find(self, id) {
+                    self.remove_tab(index);
+                }
+            }
+            ModalAction::Overwrite(id) => {
+                if let Some(index) = find(self, id) {
+                    self.save_tab(index, false, true);
+                }
+            }
+            ModalAction::Reload(id) => {
+                if let Some(index) = find(self, id) {
+                    self.reload(index);
+                }
+            }
+        }
+
+        if self.quitting && self.modal.is_none() {
+            self.try_quit();
+        }
+    }
+
+    /// Asks about each unsaved file, then closes the window.
+    pub fn try_quit(&mut self) {
+        if !self.quitting {
+            // Remember the tabs before the questions close some of them.
+            self.remember_tabs();
+        }
+
+        self.quitting = true;
+
+        if self.modal.is_some() {
+            return;
+        }
+
+        match self.tabs.iter().position(Tab::is_dirty) {
+            Some(index) => self.close_tab(index),
+            None => {
+                self.quit = true;
+                self.window.close();
+            }
+        }
+    }
+
+    fn remember_tabs(&mut self) {
+        self.settings.folder = self.root.clone();
+        self.settings.files = self
+            .tabs
+            .iter()
+            .filter(|t| !t.is_diff())
+            .filter_map(|t| t.path.clone())
+            .collect();
+        self.settings.active = self
+            .tab()
+            .and_then(|t| t.path.as_ref())
+            .and_then(|p| self.settings.files.iter().position(|f| f == p))
+            .unwrap_or(0);
+    }
+
+    /// Writes unsaved text to a folder, after a crash. Returns the files.
+    pub fn rescue(&self, folder: &Path) -> Vec<PathBuf> {
+        let mut saved = Vec::new();
+
+        for tab in self.tabs.iter().filter(|t| t.is_dirty()) {
+            let path = folder.join(format!("{}-{}", tab.id, tab.title));
+
+            let written = match &tab.view {
+                View::Editor(editor) => std::fs::write(&path, editor.buffer.text()).is_ok(),
+                View::Grid(grid) => grid.save(&path).is_ok(),
+                _ => false,
+            };
+
+            if written {
+                saved.push(path);
+            }
+        }
+
+        saved
+    }
+
+    // ---- Input
+
+    fn focused_input(&mut self) -> Option<&mut Input> {
+        if let Some(palette) = &mut self.palette {
+            return Some(&mut palette.input);
+        }
+
+        match self.focus {
+            Focus::Search => Some(&mut self.sidebar.query),
+            Focus::Find => self.find.as_mut().map(|f| &mut f.query),
+            Focus::Replace => self.find.as_mut().map(|f| &mut f.replace),
+            Focus::View => match self.tabs.get_mut(self.active).map(|t| &mut t.view) {
+                Some(View::Grid(grid)) => grid.input(),
+                _ => None,
+            },
+        }
+    }
+
+    fn input_changed(&mut self) {
+        if let Some(palette) = &mut self.palette {
+            palette.update();
+        } else if self.focus == Focus::Search {
+            self.start_search();
+        } else if self.focus == Focus::Find {
+            self.update_find();
+
+            if self.editor().is_some() {
+                self.find_next(true, true);
+            }
+        }
+
+        self.redraw();
+    }
+
+    pub fn redraw(&self) {
+        self.window.redraw(None);
+    }
+
+    fn show_caret(&mut self) {
+        self.ui.caret_on = true;
+        self.window.restart_blink();
+    }
+
+    pub fn blink(&mut self) {
+        self.ui.caret_on = !self.ui.caret_on;
+        self.window.redraw(Some(self.ui.caret_rect));
+    }
+
+    /// Handles a key. False when Windows should turn it into a character.
+    pub fn key(&mut self, key: VIRTUAL_KEY, mods: Mods) -> bool {
+        self.show_caret();
+
+        if let Some(modal) = &self.modal {
+            match key {
+                VK_ESCAPE => {
+                    let last = modal.buttons.len() - 1;
+                    self.modal_button(last);
+                }
+                VK_RETURN => self.modal_button(0),
+                _ => {}
+            }
+
+            return true;
+        }
+
+        if self.palette.is_some() && self.palette_key(key) {
+            return true;
+        }
+
+        if key == VK_CONTROL {
+            self.update_link(true);
+            return false;
+        }
+
+        if let Some(cmd) = shortcut(key, mods) {
+            // Undo and the other editing keys never reach the text behind an open palette.
+            let own = matches!(cmd, Cmd::Copy | Cmd::Cut | Cmd::Paste | Cmd::SelectAll);
+
+            if self.focused_input().is_some() && !own && self.is_view_command(cmd) {
+                return true;
+            }
+
+            if self.palette.is_some() && !own {
+                self.palette = None;
+            }
+
+            self.run(cmd);
+            return true;
+        }
+
+        if key == VK_ESCAPE {
+            self.escape();
+            return true;
+        }
+
+        if self.focused_input().is_some() {
+            return self.input_key(key, mods);
+        }
+
+        self.view_key(key, mods)
+    }
+
+    fn is_view_command(&self, cmd: Cmd) -> bool {
+        use Cmd::*;
+
+        matches!(
+            cmd,
+            Undo | Redo
+                | ToggleComment
+                | SelectNext
+                | MoveLineUp
+                | MoveLineDown
+                | Duplicate
+                | DeleteLine
+                | CaretAbove
+                | CaretBelow
+        )
+    }
+
+    fn palette_key(&mut self, key: VIRTUAL_KEY) -> bool {
+        let Some(palette) = &mut self.palette else {
+            return false;
+        };
+
+        match key {
+            VK_ESCAPE => self.palette = None,
+            VK_UP => palette.step(-1),
+            VK_DOWN => palette.step(1),
+            VK_PRIOR => palette.step(-10),
+            VK_NEXT => palette.step(10),
+            VK_RETURN => {
+                let selected = palette.selected;
+                self.accept_palette(selected);
+            }
+            _ => return false,
+        }
+
+        self.redraw();
+
+        true
+    }
+
+    fn escape(&mut self) {
+        if let Some(Tab {
+            view: View::Grid(grid),
+            ..
+        }) = self.tabs.get_mut(self.active)
+            && self.focus == Focus::View
+            && grid.input().is_some()
+        {
+            grid.cancel_edit();
+        } else if self.find.is_some() {
+            self.close_find();
+        } else if self.focus != Focus::View {
+            self.focus = Focus::View;
+        } else if let Some(editor) = self.editor() {
+            let head = editor.buffer.primary();
+            let keep = if editor.buffer.sels().len() > 1 {
+                head
+            } else {
+                Sel::caret(head.head)
+            };
+            editor.buffer.set_sels(vec![keep]);
+        }
+
+        self.redraw();
+    }
+
+    fn input_key(&mut self, key: VIRTUAL_KEY, mods: Mods) -> bool {
+        let in_cell = self.focus == Focus::View && self.palette.is_none();
+
+        if in_cell && matches!(key, VK_RETURN | VK_TAB | VK_UP | VK_DOWN) {
+            return self.view_key(key, mods);
+        }
+
+        match key {
+            VK_RETURN => {
+                match self.focus {
+                    Focus::Find => self.find_next(!mods.shift, false),
+                    Focus::Replace => self.replace(mods.ctrl),
+                    Focus::Search => self.start_search(),
+                    Focus::View => {}
+                }
+
+                self.redraw();
+                return true;
+            }
+            VK_TAB => {
+                if self.find.as_ref().is_some_and(|f| f.show_replace) {
+                    self.focus = if self.focus == Focus::Find {
+                        Focus::Replace
+                    } else {
+                        Focus::Find
+                    };
+                    self.redraw();
+                }
+
+                return true;
+            }
+            VK_DOWN if self.focus == Focus::Search => {
+                self.focus = Focus::View;
+                self.redraw();
+                return true;
+            }
+            _ => {}
+        }
+
+        let edit = match (key, mods.ctrl) {
+            (VK_LEFT, false) => EditKey::Left,
+            (VK_RIGHT, false) => EditKey::Right,
+            (VK_LEFT, true) => EditKey::WordLeft,
+            (VK_RIGHT, true) => EditKey::WordRight,
+            (VK_HOME, _) => EditKey::Home,
+            (VK_END, _) => EditKey::End,
+            (VK_BACK, false) => EditKey::Backspace,
+            (VK_BACK, true) => EditKey::WordBackspace,
+            (VK_DELETE, _) => EditKey::Delete,
+            _ => return false,
+        };
+        let changed = self.focused_input().is_some_and(|i| i.key(edit, mods.shift));
+
+        if changed {
+            self.input_changed();
+        }
+
+        self.redraw();
+
+        true
+    }
+
+    fn view_key(&mut self, key: VIRTUAL_KEY, mods: Mods) -> bool {
+        let ui = &mut self.ui;
+        let Some(tab) = self.tabs.get_mut(self.active) else {
+            return false;
+        };
+
+        let used = match &mut tab.view {
+            View::Editor(editor) => editor_key(ui, editor, key, mods),
+            View::Grid(grid) => grid_key(grid, key, mods),
+            View::Doc(_) | View::Diff(_) => {
+                let page = ui.canvas.bounds().h as f64 * 0.8;
+                let step = match key {
+                    VK_UP => -ui.px(48.0) as f64,
+                    VK_DOWN => ui.px(48.0) as f64,
+                    VK_PRIOR => -page,
+                    VK_NEXT | VK_SPACE => page,
+                    VK_HOME => -1e12,
+                    VK_END => 1e12,
+                    _ => return false,
+                };
+
+                if let Some(scroll) = tab.scroll() {
+                    scroll.wheel(0.0, step, step.abs() < 1e9);
+                }
+
+                true
+            }
+            _ => false,
+        };
+
+        if used {
+            self.redraw();
+        }
+
+        used
+    }
+
+    /// Text from the keyboard or the IME.
+    pub fn text_input(&mut self, text: &str) {
+        if self.modal.is_some() || text.chars().all(char::is_control) {
+            return;
+        }
+
+        self.show_caret();
+
+        if let Some(input) = self.focused_input() {
+            input.insert(text);
+            self.input_changed();
+            return;
+        }
+
+        match self.tabs.get_mut(self.active).map(|t| &mut t.view) {
+            Some(View::Editor(editor)) => {
+                editor.buffer.type_text(text);
+                editor.reveal_caret();
+            }
+            Some(View::Grid(grid)) => grid.start_edit(Some(text)),
+            _ => {}
+        }
+
+        self.redraw();
+    }
+
+    // ---- Mouse
+
+    fn hit_at(&self, x: i32, y: i32) -> Option<&crate::ui::Hit> {
+        self.ui.hits.iter().rev().find(|h| h.rect.contains(x, y))
+    }
+
+    pub fn cursor(&self) -> Cursor {
+        match &self.drag {
+            Some(Drag::Sidebar | Drag::Column(..)) => return Cursor::SizeH,
+            Some(_) => return Cursor::Arrow,
+            None => {}
+        }
+
+        let link = matches!(self.tab().map(|t| &t.view), Some(View::Editor(e)) if e.link.is_some());
+
+        match self.hit_at(self.ui.mouse.0, self.ui.mouse.1) {
+            Some(hit) if hit.action == Action::View && link => Cursor::Hand,
+            Some(hit) => hit.cursor,
+            None => Cursor::Arrow,
+        }
+    }
+
+    /// True for the empty part of the title bar, which moves the window.
+    pub fn is_caption(&self, x: i32, y: i32) -> bool {
+        y < self.title_height() && self.modal.is_none() && self.hit_at(x, y).is_none()
+    }
+
+    pub fn is_maximize_button(&self, x: i32, y: i32) -> bool {
+        self.hit_at(x, y).is_some_and(|h| h.action == Action::Maximize)
+    }
+
+    pub fn mouse_move(&mut self, x: i32, y: i32, mods: Mods) {
+        let old = self.ui.mouse;
+        self.ui.mouse = (x, y);
+
+        match &mut self.drag {
+            Some(Drag::View) => {
+                let ui = &mut self.ui;
+
+                match self.tabs.get_mut(self.active).map(|t| &mut t.view) {
+                    Some(View::Editor(editor)) => editor.mouse_drag(ui, x, y),
+                    Some(View::Grid(grid)) => grid.mouse_drag(ui, x, y),
+                    Some(View::Doc(doc)) => doc.mouse_drag(ui, x, y),
+                    _ => {}
+                }
+
+                self.redraw();
+                return;
+            }
+            Some(Drag::Input(focus, rect)) => {
+                let (focus, rect) = (*focus, *rect);
+                self.click_input(focus, rect, x, true);
+                self.redraw();
+                return;
+            }
+            Some(Drag::Scrollbar(id, vertical, from)) => {
+                let (id, vertical) = (*id, *vertical);
+                let delta = if vertical { y - from.1 } else { x - from.0 };
+                *from = (x, y);
+                let min = self.ui.px(28.0);
+
+                if let Some(scroll) = self.scroll(id) {
+                    scroll.drag(vertical, delta, min);
+                }
+
+                self.redraw();
+                return;
+            }
+            Some(Drag::Sidebar) => {
+                let width = (x as f32 / self.ui.scale).clamp(160.0, 700.0);
+                self.sidebar.width = width;
+                self.settings.sidebar_width = width;
+                self.redraw();
+                return;
+            }
+            Some(Drag::Column(column, from)) => {
+                let delta = x - *from;
+                let column = *column;
+                *from = x;
+
+                if let Some(Tab {
+                    view: View::Grid(grid),
+                    ..
+                }) = self.tabs.get_mut(self.active)
+                {
+                    grid.resize_column(&self.ui, column, delta);
+                }
+
+                self.redraw();
+                return;
+            }
+            Some(Drag::Tab(from)) => {
+                let from = *from;
+                let over = self.ui.hits.iter().rev().find_map(|h| match h.action {
+                    Action::SelectTab(i) if h.rect.contains(x, h.rect.y) => Some((i, h.rect)),
+                    _ => None,
+                });
+
+                if let Some((to, rect)) = over
+                    && to != from
+                    && ((to > from) == (x > rect.x + rect.w / 2))
+                {
+                    let tab = self.tabs.remove(from);
+                    self.tabs.insert(to, tab);
+                    self.active = to;
+                    self.drag = Some(Drag::Tab(to));
+                    self.redraw();
+                }
+
+                return;
+            }
+            None => {}
+        }
+
+        self.update_link(mods.ctrl);
+        let hovered = self.hit_at(x, y).map(|h| h.rect);
+
+        if hovered != self.hovered || (old.0 < 0 && hovered.is_some()) {
+            self.hovered = hovered;
+            self.redraw();
+        }
+    }
+
+    pub fn mouse_leave(&mut self) {
+        self.ui.mouse = (-1, -1);
+        self.hovered = None;
+        self.redraw();
+    }
+
+    /// Underlines the name under the mouse while Ctrl is down.
+    pub fn update_link(&mut self, ctrl: bool) {
+        let (x, y) = self.ui.mouse;
+        let over = ctrl && self.hit_at(x, y).is_some_and(|h| h.action == Action::View);
+        let ui = &mut self.ui;
+        let Some(Tab {
+            view: View::Editor(editor),
+            ..
+        }) = self.tabs.get_mut(self.active)
+        else {
+            return;
+        };
+
+        let link = over.then(|| editor.offset_at(ui, x, y)).and_then(|at| {
+            let mut text = String::new();
+            let start = editor.buffer.line_start(editor.buffer.line_of(at));
+            editor.buffer.read_line(editor.buffer.line_of(at), &mut text);
+            let word = definition::word_at(editor.lang(), &text, at - start)?;
+
+            Some(word.start + start..word.end + start)
+        });
+
+        if editor.link != link {
+            editor.link = link;
+            self.redraw();
+        }
+    }
+
+    fn click_input(&mut self, focus: Focus, rect: Rect, x: i32, extend: bool) {
+        let input = match (&mut self.palette, focus) {
+            (Some(palette), _) => &mut palette.input,
+            (_, Focus::Search) => &mut self.sidebar.query,
+            (_, Focus::Find | Focus::Replace) => {
+                let Some(bar) = &mut self.find else {
+                    return;
+                };
+
+                if focus == Focus::Find {
+                    &mut bar.query
+                } else {
+                    &mut bar.replace
+                }
+            }
+            _ => return,
+        };
+        input.click(&mut self.ui, rect, x, extend);
+    }
+
+    pub fn mouse_down(&mut self, x: i32, y: i32, clicks: u32, mods: Mods) {
+        self.ui.mouse = (x, y);
+        self.show_caret();
+        let Some((rect, action)) = self.hit_at(x, y).map(|h| (h.rect, h.action.clone())) else {
+            return;
+        };
+
+        match action {
+            Action::View => {
+                self.focus = Focus::View;
+                let ui = &mut self.ui;
+
+                match self.tabs.get_mut(self.active).map(|t| &mut t.view) {
+                    Some(View::Editor(editor)) => {
+                        if mods.ctrl && !mods.alt {
+                            let at = editor.offset_at(ui, x, y);
+                            editor.buffer.set_caret(at);
+                            editor.link = None;
+                            self.go_to_definition(Some(at));
+                            return;
+                        }
+
+                        editor.mouse_down(ui, x, y, clicks, mods);
+                    }
+                    Some(View::Grid(grid)) => grid.mouse_down(ui, x, y, clicks, mods),
+                    Some(View::Doc(doc)) => {
+                        if let Some(link) = doc.mouse_down(ui, x, y, clicks, mods) {
+                            self.window.open_link(&link);
+                            return;
+                        }
+                    }
+                    _ => {}
+                }
+
+                self.drag = Some(Drag::View);
+            }
+            Action::Focus(focus) => {
+                if self.palette.is_none() {
+                    self.focus = focus;
+                }
+
+                self.click_input(focus, rect, x, mods.shift);
+                self.drag = Some(Drag::Input(focus, rect));
+            }
+            Action::Scrollbar(id, vertical) => self.drag = Some(Drag::Scrollbar(id, vertical, (x, y))),
+            Action::SidebarResize => self.drag = Some(Drag::Sidebar),
+            Action::ColumnResize(column) => self.drag = Some(Drag::Column(column, x)),
+            Action::SelectTab(index) => {
+                self.select_tab(index);
+                self.drag = Some(Drag::Tab(index));
+            }
+            // The window buttons act when the mouse goes up, as in every other program.
+            Action::Minimize | Action::Maximize | Action::Close => {}
+            action => self.act(action),
+        }
+
+        self.redraw();
+    }
+
+    fn act(&mut self, action: Action) {
+        match action {
+            Action::Cmd(cmd) => self.run(cmd),
+            Action::CloseTab(index) => self.close_tab(index),
+            Action::Sidebar(mode) => self.sidebar.mode = mode,
+            Action::SidebarRow(row) => self.sidebar_row(row),
+            Action::PaletteRow(row) => self.accept_palette(row),
+            Action::ClosePalette => self.palette = None,
+            Action::ModalButton(index) => self.modal_button(index),
+            Action::SearchOption(option) => {
+                self.sidebar.toggle(option);
+                self.start_search();
+            }
+            Action::FindOption(option) => {
+                if let Some(bar) = &mut self.find {
+                    bar.toggle(option);
+                }
+
+                self.update_find();
+            }
+            Action::ReplaceOne => self.replace(false),
+            Action::ReplaceAll => self.replace(true),
+            Action::CloseFind => self.close_find(),
+            Action::Sheet(sheet) => {
+                if let Some(id) = self.tab().map(|t| t.id) {
+                    self.load_sheet(id, sheet);
+                }
+            }
+            Action::OpenDiffFile => {
+                if let Some(path) = self.tab().and_then(|t| t.path.clone()) {
+                    self.open(&path, None);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn sidebar_row(&mut self, row: usize) {
+        match self.sidebar.mode {
+            SidebarMode::Files => {
+                if let Some(path) = self.sidebar.click_file(row) {
+                    self.jump_if_file(&path);
+                }
+            }
+            SidebarMode::Search => {
+                if let Some((path, line, range)) = self.sidebar.click_match(row) {
+                    self.jump(&path, line, range.start);
+
+                    if let Some(editor) = self.editor() {
+                        let start = editor.buffer.primary().head;
+                        editor.select(start..start + range.len());
+                    }
+                }
+            }
+            SidebarMode::Changes => {
+                let change = self.status.as_ref().and_then(|s| s.changes.get(row)).cloned();
+
+                if let Some(change) = change {
+                    self.show_diff(&change.path, Some(change.old));
+                }
+            }
+        }
+    }
+
+    pub fn mouse_up(&mut self, x: i32, y: i32) {
+        let Some(drag) = self.drag.take() else {
+            let action = self.hit_at(x, y).map(|h| h.action.clone());
+
+            match action {
+                Some(Action::Minimize) => self.window.minimize(),
+                Some(Action::Maximize) => self.window.toggle_maximize(),
+                Some(Action::Close) => self.try_quit(),
+                _ => {}
+            }
+
+            return;
+        };
+
+        if let Drag::View = drag {
+            match self.tab_mut().map(|t| &mut t.view) {
+                Some(View::Editor(editor)) => editor.mouse_up(),
+                Some(View::Doc(doc)) => doc.mouse_up(),
+                Some(View::Grid(grid)) => grid.mouse_up(),
+                _ => {}
+            }
+        }
+
+        self.redraw();
+    }
+
+    /// The middle button closes a tab.
+    pub fn middle_click(&mut self, x: i32, y: i32) {
+        if let Some(Action::SelectTab(index) | Action::CloseTab(index)) =
+            self.hit_at(x, y).map(|h| h.action.clone())
+        {
+            self.close_tab(index);
+        }
+    }
+
+    pub fn is_dragging(&self) -> bool {
+        self.drag.is_some()
+    }
+
+    fn scroll(&mut self, id: ScrollId) -> Option<&mut Scroll> {
+        match id {
+            ScrollId::View => self.tab_mut()?.scroll(),
+            ScrollId::Sidebar => Some(&mut self.sidebar.scroll),
+            ScrollId::Palette => self.palette.as_mut().map(|p| &mut p.scroll),
+        }
+    }
+
+    /// `lines` is in wheel lines; `smooth` is false for touch pads, which send small steps themselves.
+    pub fn wheel(&mut self, dx: f64, dy: f64, mods: Mods, smooth: bool) {
+        if mods.ctrl && self.palette.is_none() {
+            self.zoom(self.ui.code_size + dy.signum() as f32 * -1.0);
+            self.redraw();
+            return;
+        }
+
+        let (x, y) = self.ui.mouse;
+        let step = self.ui.row_height() as f64;
+        let (dx, dy) = if mods.shift { (dy, 0.0) } else { (dx, dy) };
+
+        if y < self.title_height() && self.palette.is_none() {
+            self.tab_scroll += ((dx + dy) * 30.0) as i32;
+            self.redraw();
+            return;
+        }
+
+        let over_sidebar = self.settings.sidebar && x < self.ui.px(self.sidebar.width);
+        let id = if self.palette.is_some() {
+            ScrollId::Palette
+        } else if over_sidebar {
+            ScrollId::Sidebar
+        } else {
+            ScrollId::View
+        };
+
+        if let Some(scroll) = self.scroll(id) {
+            scroll.wheel(dx * step, dy * step, smooth);
+        }
+
+        self.redraw();
+    }
+
+    // ---- Drawing
+
+    pub fn title_height(&self) -> i32 {
+        self.ui.px(38.0)
+    }
+
+    pub fn resize(&mut self, width: i32, height: i32) {
+        self.ui.canvas.resize(width, height);
+        self.redraw();
+    }
+
+    pub fn set_scale(&mut self, scale: f32) {
+        self.ui.scale = scale;
+        self.ui.text.clear();
+        self.redraw();
+    }
+
+    /// Draws everything inside `clip`.
+    pub fn draw(&mut self, clip: Rect) {
+        self.update_hunks();
+        let bounds = self.ui.canvas.bounds();
+        self.ui.canvas.set_clip(clip);
+        self.ui.hits.clear();
+        self.ui.animating = false;
+        self.ui.hover = self.palette.is_none() && self.modal.is_none();
+        let mut area = bounds;
+        let title = area.cut_top(self.title_height());
+        let status = area.cut_bottom(self.ui.px(26.0));
+
+        if self.settings.sidebar {
+            let side = area.cut_left(self.ui.px(self.sidebar.width).min(bounds.w * 2 / 3));
+            self.draw_sidebar(side);
+        }
+
+        self.draw_view(area);
+        self.draw_status(status);
+        self.draw_title(title);
+
+        if let Some(mut bar) = self.find.take() {
+            bar.draw(self, area);
+            self.find = Some(bar);
+        }
+
+        self.draw_toast(area);
+
+        if let Some(mut palette) = self.palette.take() {
+            self.ui.hover = self.modal.is_none();
+            self.ui.hits.push(crate::ui::Hit {
+                rect: bounds,
+                action: Action::ClosePalette,
+                cursor: Cursor::Arrow,
+            });
+            palette.draw(&mut self.ui, bounds);
+            self.palette = Some(palette);
+        }
+
+        if let Some(modal) = self.modal.take() {
+            self.ui.hover = true;
+            self.ui.hits.push(crate::ui::Hit {
+                rect: bounds,
+                action: Action::Nothing,
+                cursor: Cursor::Arrow,
+            });
+            modal.draw(&mut self.ui, bounds);
+            self.modal = Some(modal);
+        }
+    }
+
+    fn draw_view(&mut self, area: Rect) {
+        let focused = self.focus == Focus::View && self.palette.is_none() && self.modal.is_none();
+        let pattern = self.find.as_ref().and_then(|f| f.pattern.clone());
+        let ui = &mut self.ui;
+        let old = ui.canvas.push_clip(area);
+        ui.canvas.fill(area, ui.theme.editor);
+
+        match self.tabs.get_mut(self.active).map(|t| &mut t.view) {
+            Some(View::Editor(editor)) => {
+                editor.update_found(pattern.as_ref());
+                editor.draw(ui, area, focused);
+            }
+            Some(View::Grid(grid)) => grid.draw(ui, area, focused),
+            Some(View::Doc(doc)) => doc.draw(ui, area),
+            Some(View::Diff(diff)) => diff.draw(ui, area),
+            Some(View::Message(text)) => {
+                let font = ui.font();
+                let color = ui.theme.muted;
+                let row = Rect::new(
+                    area.x + ui.px(24.0),
+                    area.y + area.h / 2 - ui.px(20.0),
+                    area.w - ui.px(48.0),
+                    ui.px(24.0),
+                );
+                ui.label_centered(font, row, &text.clone(), color);
+            }
+            Some(View::Waiting | View::Loading) => {}
+            None => crate::ui::chrome::draw_welcome(ui, area),
+        }
+
+        self.ui.canvas.set_clip(old);
+    }
+}
+
+fn editor_key(ui: &mut Ui, editor: &mut Editor, key: VIRTUAL_KEY, mods: Mods) -> bool {
+    let shift = mods.shift;
+
+    if mods.alt {
+        return false;
+    }
+
+    match (key, mods.ctrl) {
+        (VK_LEFT, false) => editor.motion(Motion::Left, shift),
+        (VK_RIGHT, false) => editor.motion(Motion::Right, shift),
+        (VK_LEFT, true) => editor.motion(Motion::WordLeft, shift),
+        (VK_RIGHT, true) => editor.motion(Motion::WordRight, shift),
+        (VK_HOME, false) => editor.motion(Motion::LineStart, shift),
+        (VK_END, false) => editor.motion(Motion::LineEnd, shift),
+        (VK_HOME, true) => editor.motion(Motion::Start, shift),
+        (VK_END, true) => editor.motion(Motion::End, shift),
+        (VK_UP, false) => editor.move_vertical(ui, Vertical::Up, shift),
+        (VK_DOWN, false) => editor.move_vertical(ui, Vertical::Down, shift),
+        (VK_UP | VK_DOWN, true) => {
+            let step = ui.row_height() as f64;
+            editor
+                .scroll
+                .wheel(0.0, if key == VK_UP { -step } else { step }, false);
+        }
+        (VK_PRIOR, false) => editor.move_vertical(ui, Vertical::PageUp, shift),
+        (VK_NEXT, false) => editor.move_vertical(ui, Vertical::PageDown, shift),
+        (VK_BACK, ctrl) => {
+            editor
+                .buffer
+                .delete(if ctrl { Motion::WordLeft } else { Motion::Left });
+            editor.reveal_caret();
+        }
+        (VK_DELETE, ctrl) => {
+            editor
+                .buffer
+                .delete(if ctrl { Motion::WordRight } else { Motion::Right });
+            editor.reveal_caret();
+        }
+        (VK_RETURN, _) => {
+            editor.buffer.newline();
+            editor.reveal_caret();
+        }
+        (VK_TAB, false) => {
+            if shift {
+                editor.buffer.outdent();
+            } else {
+                editor.buffer.tab();
+            }
+
+            editor.reveal_caret();
+        }
+        _ => return false,
+    }
+
+    true
+}
+
+fn grid_key(grid: &mut Grid, key: VIRTUAL_KEY, mods: Mods) -> bool {
+    let motion = match (key, mods.ctrl) {
+        (VK_LEFT, false) => GridMove::Left,
+        (VK_RIGHT, false) => GridMove::Right,
+        (VK_UP, false) => GridMove::Up,
+        (VK_DOWN, false) => GridMove::Down,
+        (VK_LEFT, true) | (VK_HOME, false) => GridMove::RowStart,
+        (VK_RIGHT, true) | (VK_END, false) => GridMove::RowEnd,
+        (VK_UP, true) | (VK_HOME, true) => GridMove::First,
+        (VK_DOWN, true) | (VK_END, true) => GridMove::Last,
+        (VK_PRIOR, false) => GridMove::PageUp,
+        (VK_NEXT, false) => GridMove::PageDown,
+        (VK_RETURN, _) => {
+            grid.enter(mods.shift);
+            return true;
+        }
+        (VK_TAB, false) => {
+            grid.accept_edit();
+            grid.step(
+                if mods.shift {
+                    GridMove::Left
+                } else {
+                    GridMove::Right
+                },
+                false,
+            );
+            return true;
+        }
+        (VK_F2, _) => {
+            grid.start_edit(None);
+            return true;
+        }
+        (VK_DELETE, _) => {
+            grid.clear_cells();
+            return true;
+        }
+        _ => return false,
+    };
+    grid.accept_edit();
+    grid.step(motion, mods.shift);
+
+    true
+}
+
+pub fn file_title(path: &Path) -> String {
+    path.file_name().map_or_else(
+        || path.display().to_string(),
+        |n| n.to_string_lossy().into_owned(),
+    )
+}

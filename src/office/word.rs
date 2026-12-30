@@ -1,6 +1,9 @@
 //! Word documents as a flat list of paragraphs and tables, with all styles already applied.
 
-use anyhow::Result;
+use super::file::SharedFile;
+use super::{cfb, doc, docx};
+use anyhow::{Result, bail};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -53,10 +56,18 @@ pub struct Paragraph {
 
 #[derive(Clone, Debug)]
 pub enum Inline {
-    Text { text: String, style: TextStyle, link: Option<Arc<str>> },
+    Text {
+        text: String,
+        style: TextStyle,
+        link: Option<Arc<str>>,
+    },
     Tab,
     LineBreak,
-    Image { image: usize, width: f32, height: f32 },
+    Image {
+        image: usize,
+        width: f32,
+        height: f32,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -110,6 +121,23 @@ pub struct TableCell {
 }
 
 /// Reads .docx and, as plain paragraphs, the older .doc. The file type comes from the content.
-pub fn open(_path: &Path) -> Result<Document> {
-    todo!()
+pub fn open(path: &Path) -> Result<Document> {
+    let mut file = SharedFile::open(path)?;
+    let mut start = Vec::new();
+    file.by_ref().take(8).read_to_end(&mut start)?;
+    file.seek(SeekFrom::Start(0))?;
+
+    if start.starts_with(b"PK") {
+        return docx::open(file);
+    }
+
+    if start == cfb::SIGNATURE {
+        return doc::open(file);
+    }
+
+    if start.starts_with(b"{\\rtf") {
+        bail!("This is an RTF file, not a Word document. Save it as .docx in Word first.");
+    }
+
+    bail!("This is not a Word document.");
 }

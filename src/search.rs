@@ -1,0 +1,470 @@
+//! Project-wide search, the file list and fuzzy matching.
+
+use ignore::{WalkBuilder, WalkState};
+use regex::bytes::{Regex, RegexBuilder};
+use std::fs::File;
+use std::io::Read;
+use std::ops::Range;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+const MAX_FILE: u64 = 20 << 20;
+pub const MAX_MATCHES: usize = 20_000;
+pub const MAX_FILES: usize = 500_000;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Query {
+    pub text: String,
+    pub case: bool,
+    pub word: bool,
+    pub regex: bool,
+}
+
+impl Query {
+    pub fn pattern(&self) -> String {
+        let text = if self.regex {
+            self.text.clone()
+        } else {
+            regex::escape(&self.text)
+        };
+        let text = if self.word {
+            format!(r"\b(?:{text})\b")
+        } else {
+            text
+        };
+
+        format!("(?m){}{text}", if self.case { "" } else { "(?i)" })
+    }
+
+    fn compile(&self) -> Result<Regex, regex::Error> {
+        RegexBuilder::new(&self.pattern()).size_limit(20 << 20).build()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Match {
+    /// Zero-based line and the byte range in that line.
+    pub line: usize,
+    pub range: Range<usize>,
+    /// Part of the line, and where the match is in it.
+    pub preview: String,
+    pub in_preview: Range<usize>,
+}
+
+#[derive(Clone, Debug)]
+pub struct FileMatches {
+    pub path: PathBuf,
+    pub matches: Vec<Match>,
+}
+
+fn walker(root: &Path) -> WalkBuilder {
+    let mut builder = WalkBuilder::new(root);
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
+    builder
+        .hidden(false)
+        .require_git(false)
+        .filter_entry(|e| e.file_name() != ".git")
+        .threads(threads.clamp(2, 12));
+
+    builder
+}
+
+/// All files below `root` that git does not ignore, relative to it and sorted.
+pub fn list_files(root: &Path, cancel: &AtomicBool) -> Vec<String> {
+    let files = Mutex::new(Vec::new());
+
+    walker(root).build_parallel().run(|| {
+        let files = &files;
+        let mut batch = Batch {
+            items: Vec::new(),
+            into: files,
+        };
+
+        Box::new(move |entry| {
+            if cancel.load(Ordering::Relaxed) || batch.is_full() {
+                return WalkState::Quit;
+            }
+
+            if let Ok(entry) = entry
+                && entry.file_type().is_some_and(|t| t.is_file())
+                && let Some(path) = entry.path().strip_prefix(root).ok().and_then(Path::to_str)
+            {
+                batch.push(path.replace('\\', "/"));
+            }
+
+            WalkState::Continue
+        })
+    });
+
+    let mut files = files.into_inner().unwrap();
+    files.sort_unstable();
+    files.shrink_to_fit();
+
+    files
+}
+
+/// Collects names per thread, so that the threads rarely wait for each other.
+struct Batch<'a> {
+    items: Vec<String>,
+    into: &'a Mutex<Vec<String>>,
+}
+
+impl Batch<'_> {
+    fn push(&mut self, item: String) {
+        self.items.push(item);
+
+        if self.items.len() >= 256 {
+            self.flush();
+        }
+    }
+
+    fn flush(&mut self) {
+        self.into.lock().unwrap().append(&mut self.items);
+    }
+
+    fn is_full(&self) -> bool {
+        self.items.is_empty() && self.into.lock().unwrap().len() > MAX_FILES
+    }
+}
+
+impl Drop for Batch<'_> {
+    fn drop(&mut self) {
+        self.flush();
+    }
+}
+
+/// Searches all files below `root`. `found` gets each file with its matches, from several threads.
+/// Returns an error text for a wrong regular expression.
+pub fn search(
+    root: &Path,
+    query: &Query,
+    cancel: &AtomicBool,
+    found: &(dyn Fn(FileMatches) + Sync),
+) -> Result<(), String> {
+    let pattern = query.compile().map_err(|e| e.to_string())?;
+    let total = AtomicUsize::new(0);
+
+    walker(root).build_parallel().run(|| {
+        let pattern = pattern.clone();
+        let total = &total;
+        let mut bytes = Vec::new();
+
+        Box::new(move |entry| {
+            if cancel.load(Ordering::Relaxed) || total.load(Ordering::Relaxed) >= MAX_MATCHES {
+                return WalkState::Quit;
+            }
+
+            if let Ok(entry) = entry
+                && entry.file_type().is_some_and(|t| t.is_file())
+                && read(entry.path(), &mut bytes)
+            {
+                let matches = search_bytes(&pattern, &bytes);
+
+                if !matches.is_empty() {
+                    total.fetch_add(matches.len(), Ordering::Relaxed);
+                    found(FileMatches {
+                        path: entry.into_path(),
+                        matches,
+                    });
+                }
+            }
+
+            WalkState::Continue
+        })
+    });
+
+    Ok(())
+}
+
+/// Reads a text file into `bytes`. False for binary files and files that are too large.
+fn read(path: &Path, bytes: &mut Vec<u8>) -> bool {
+    bytes.clear();
+
+    let Ok(mut file) = File::open(path) else {
+        return false;
+    };
+
+    // The first part tells whether the rest is worth reading.
+    if (&mut file).take(8192).read_to_end(bytes).is_err() || memchr::memchr(0, bytes).is_some() {
+        return false;
+    }
+
+    if bytes.len() < 8192 {
+        return true;
+    }
+
+    file.metadata().is_ok_and(|m| m.len() <= MAX_FILE) && file.read_to_end(bytes).is_ok()
+}
+
+fn search_bytes(pattern: &Regex, bytes: &[u8]) -> Vec<Match> {
+    let mut matches = Vec::new();
+    let mut line = 0;
+    let mut counted = 0;
+
+    for found in pattern.find_iter(bytes) {
+        if found.is_empty() {
+            continue;
+        }
+
+        line += memchr::memchr_iter(b'\n', &bytes[counted..found.start()]).count();
+        counted = found.start();
+        let start = memchr::memrchr(b'\n', &bytes[..found.start()]).map_or(0, |i| i + 1);
+        let end = memchr::memchr(b'\n', &bytes[start..]).map_or(bytes.len(), |i| start + i);
+        let range = found.start() - start..found.end().min(end) - start;
+        let (preview, in_preview) = preview(&bytes[start..end], range.clone());
+        matches.push(Match {
+            line,
+            range,
+            preview,
+            in_preview,
+        });
+
+        if matches.len() >= 1000 {
+            break;
+        }
+    }
+
+    matches
+}
+
+/// Cuts a line to the part around the match, without the indentation.
+fn preview(line: &[u8], range: Range<usize>) -> (String, Range<usize>) {
+    let indent = line
+        .iter()
+        .take_while(|b| b.is_ascii_whitespace())
+        .count()
+        .min(range.start);
+    let mut from = if range.start - indent > 60 {
+        range.start - 40
+    } else {
+        indent
+    };
+
+    while from > 0 && line[from] & 0xC0 == 0x80 {
+        from -= 1;
+    }
+
+    let to = line.len().min(from + 300).max(range.end.min(from + 400));
+    let before = String::from_utf8_lossy(&line[from..range.start]);
+    let hit = String::from_utf8_lossy(&line[range.start..range.end.min(to)]);
+    let after = String::from_utf8_lossy(&line[range.end.min(to)..to]);
+    let at = before.len()..before.len() + hit.len();
+
+    (format!("{before}{hit}{after}").trim_end().to_owned(), at)
+}
+
+/// Scores how well `query` fits `text`, where the letters must appear in order. Higher is better.
+/// `query` must be lowercase. `positions` receives the matched bytes.
+pub fn fuzzy(query: &str, text: &str, positions: &mut Vec<u32>) -> Option<i32> {
+    positions.clear();
+    let name = text.rfind('/').map_or(0, |i| i + 1);
+    let fold = |c: char| c.to_lowercase().next().unwrap_or(c);
+
+    // A plain hit in the file name beats everything else.
+    if text.is_ascii()
+        && let Some(at) = find_ignore_case(&text.as_bytes()[name..], query.as_bytes())
+    {
+        let at = name + at;
+        positions.extend((at..at + query.len()).map(|i| i as u32));
+        let start = at == name;
+        let whole = start && matches!(text.as_bytes().get(at + query.len()), None | Some(b'.'));
+
+        return Some(2000 + start as i32 * 500 + whole as i32 * 500 - text.len() as i32);
+    }
+
+    // Match from the end, so that the file name counts first.
+    let mut wanted = query.chars().rev().filter(|c| !c.is_whitespace()).peekable();
+    let mut score = 0;
+    let mut last = usize::MAX;
+    let mut chars = text.char_indices().rev().peekable();
+
+    while let Some((at, c)) = chars.next() {
+        let Some(&w) = wanted.peek() else {
+            break;
+        };
+
+        let hit = fold(c) == w || (c == '/' && w == '\\');
+
+        if hit {
+            wanted.next();
+            positions.push(at as u32);
+            let previous = chars.peek().map(|(_, p)| *p);
+            let boundary =
+                previous.is_none_or(|p| !p.is_alphanumeric() || (p.is_lowercase() && c.is_uppercase()));
+            score += 10 + boundary as i32 * 15 + (at >= name) as i32 * 10;
+
+            if last != usize::MAX && at + c.len_utf8() == last {
+                score += 15;
+            }
+
+            last = at;
+        }
+    }
+
+    if wanted.peek().is_some() {
+        return None;
+    }
+
+    positions.reverse();
+
+    Some(score - text.len() as i32 / 4)
+}
+
+fn find_ignore_case(text: &[u8], query: &[u8]) -> Option<usize> {
+    text.windows(query.len().max(1))
+        .position(|w| w.eq_ignore_ascii_case(query))
+}
+
+/// The best `limit` items for the query, best first, with the matched bytes of each.
+pub fn rank<'a>(query: &str, items: impl Iterator<Item = &'a str>, limit: usize) -> Vec<(usize, Vec<u32>)> {
+    let query = query.trim().to_lowercase();
+    let mut positions = Vec::new();
+
+    if query.is_empty() {
+        return items
+            .enumerate()
+            .take(limit)
+            .map(|(i, _)| (i, Vec::new()))
+            .collect();
+    }
+
+    let mut hits: Vec<(i32, usize)> = Vec::new();
+    let mut texts = Vec::new();
+
+    for (i, item) in items.enumerate() {
+        if let Some(score) = fuzzy(&query, item, &mut positions) {
+            hits.push((-score, i));
+            texts.push((i, item));
+        }
+    }
+
+    if hits.len() > limit {
+        hits.select_nth_unstable(limit);
+        hits.truncate(limit);
+    }
+
+    hits.sort_unstable();
+
+    hits.into_iter()
+        .map(|(_, i)| {
+            let at = texts.binary_search_by_key(&i, |t| t.0).unwrap();
+            fuzzy(&query, texts[at].1, &mut positions);
+
+            (i, positions.clone())
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn project(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("kilat-search-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src/deep")).unwrap();
+        std::fs::create_dir_all(dir.join("node_modules")).unwrap();
+        std::fs::write(dir.join(".gitignore"), "node_modules\n").unwrap();
+        std::fs::write(dir.join("node_modules/x.js"), "needle").unwrap();
+        std::fs::write(dir.join("src/a.js"), "one\n  const Needle = 'needle';\n").unwrap();
+        std::fs::write(dir.join("src/deep/b.js"), "needles").unwrap();
+        std::fs::write(dir.join("src/image.bin"), b"needle\0").unwrap();
+
+        dir
+    }
+
+    fn run(dir: &Path, query: Query) -> Vec<(String, usize, Range<usize>)> {
+        let found = Mutex::new(Vec::new());
+        search(dir, &query, &AtomicBool::new(false), &|file| {
+            let name = file.path.file_name().unwrap().to_str().unwrap().to_owned();
+            found
+                .lock()
+                .unwrap()
+                .extend(file.matches.into_iter().map(|m| (name.clone(), m.line, m.range)));
+        })
+        .unwrap();
+        let mut found = found.into_inner().unwrap();
+        found.sort_by_key(|f| (f.0.clone(), f.1, f.2.start));
+
+        found
+    }
+
+    #[test]
+    fn search_skips_ignored_and_binary_files() {
+        let dir = project("text");
+        let query = Query {
+            text: "needle".into(),
+            ..Default::default()
+        };
+        let a = "a.js".to_owned();
+        assert_eq!(
+            run(&dir, query.clone()),
+            [
+                (a.clone(), 1, 8..14),
+                (a.clone(), 1, 18..24),
+                ("b.js".into(), 0, 0..6)
+            ]
+        );
+        assert_eq!(
+            run(
+                &dir,
+                Query {
+                    case: true,
+                    word: true,
+                    ..query
+                }
+            ),
+            [(a, 1, 18..24)]
+        );
+        let regex = Query {
+            text: r"^one$".into(),
+            regex: true,
+            ..Default::default()
+        };
+        assert_eq!(run(&dir, regex).len(), 1);
+        assert_eq!(
+            list_files(&dir, &AtomicBool::new(false)),
+            [".gitignore", "src/a.js", "src/deep/b.js", "src/image.bin"]
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_wrong_regex_is_an_error() {
+        let query = Query {
+            text: "(".into(),
+            regex: true,
+            ..Default::default()
+        };
+        assert!(search(Path::new("."), &query, &AtomicBool::new(false), &|_| ()).is_err());
+    }
+
+    #[test]
+    fn previews_are_cut_around_the_match() {
+        let line = format!("{}needle{}", "é".repeat(500), "x".repeat(5000));
+        let (text, at) = preview(line.as_bytes(), 1000..1006);
+        assert_eq!(&text[at], "needle");
+        assert!(text.len() < 500 && text.starts_with('é'));
+    }
+
+    #[test]
+    fn file_names_rank_above_folders() {
+        let files = [
+            "app/user/index.ts",
+            "lib/abuser.ts",
+            "app/user.ts",
+            "docs/up/see/readme.md",
+        ];
+        let order: Vec<usize> = rank("user", files.iter().copied(), 10)
+            .into_iter()
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(order, [2, 1, 0, 3]);
+        assert_eq!(
+            rank("apidx", files.iter().copied(), 10)[0],
+            (0, vec![0, 2, 9, 11, 13])
+        );
+        assert!(rank("zzz", files.iter().copied(), 10).is_empty());
+    }
+}
