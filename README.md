@@ -121,3 +121,7 @@ scripts/ui-test.sh         # from WSL: keys and clicks in the real program, with
   band. There is no GPU device, so it starts fast and needs little memory.
 - `src/update.rs`: the check for a new version and the update.
 - `src/script.rs`: the script mode for the tests, only in builds with `--features script`.
+
+## Licence
+
+[MIT](LICENSE)
