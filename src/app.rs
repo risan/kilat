@@ -810,7 +810,7 @@ impl App {
             loaded
         });
         let old = match &tab.view {
-            View::Grid(grid) => {
+            View::Grid(grid) if result.is_ok() => {
                 grid.cancel();
                 Some((grid.place(), grid.sheet()))
             }
@@ -852,7 +852,7 @@ impl App {
                     self.say(&warning);
                 }
             }
-            Err(error) if matches!(tab.view, View::Loading) => {
+            Err(error) if matches!(tab.view, View::Loading | View::Message(_)) => {
                 tab.view = View::Message(format!("{error:#}"));
             }
             // The old version is still there, and the next check tries it again.
