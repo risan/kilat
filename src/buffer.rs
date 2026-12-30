@@ -426,7 +426,9 @@ impl Buffer {
 
     /// Whether the encoding of the file has codes for all characters.
     pub fn fits_encoding(&self) -> bool {
-        self.encode().is_some()
+        let is_unicode = [UTF_8, UTF_16LE, UTF_16BE].contains(&self.encoding);
+
+        is_unicode || self.encode().is_some()
     }
 
     fn splice(&mut self, range: Range<usize>, text: &str) -> String {
