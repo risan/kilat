@@ -10,6 +10,7 @@ use kilat_core::office::sheet::{
 };
 use kilat_core::rows::{self, CellPos, Format, Row, RowFile};
 use regex::Regex;
+use std::cell::RefCell;
 use std::io;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -81,8 +82,14 @@ pub struct Place {
     widths: Vec<f32>,
 }
 
+/// The first and last row, and the first and last column.
+type Selection = (u64, u64, usize, usize);
+
 pub struct Grid {
     source: Source,
+    /// The sum of the numbers in the selected cells. The window asks for it with every band, and
+    /// adding up reads the rows from the disk.
+    sum: RefCell<Option<(Selection, Option<String>)>>,
     pub scroll: Scroll,
     /// Column widths at 100% scale.
     widths: Vec<f32>,
@@ -160,6 +167,7 @@ impl Grid {
     fn new(source: Source, default_width: f32) -> Self {
         Self {
             source,
+            sum: RefCell::default(),
             scroll: Scroll::default(),
             widths: Vec::new(),
             default_width,
@@ -228,6 +236,7 @@ impl Grid {
             return None;
         };
 
+        self.sum.take();
         book.cancel.store(true, Ordering::Relaxed);
         book.cancel = Arc::default();
         book.sheet = sheet;
@@ -252,6 +261,7 @@ impl Grid {
 
     /// Takes a loaded part of the current sheet.
     pub fn add(&mut self, event: SheetEvent) {
+        self.sum.take();
         let Source::Book(book) = &mut self.source else {
             return;
         };
@@ -265,13 +275,8 @@ impl Grid {
                 self.leave_hidden();
             }
             SheetEvent::Rows(block) => {
-                let (first, last) = block.rows();
-                let mut columns = book.columns;
-
-                for row in first..=last {
-                    book.workbook
-                        .for_each_cell(&block, row, &mut |c, _| columns = columns.max(c as usize + 1));
-                }
+                let (_, last) = block.rows();
+                let columns = book.columns.max(block.columns());
 
                 if columns != book.columns {
                     book.columns = columns;
@@ -541,7 +546,7 @@ impl Grid {
         parts
     }
 
-    fn selection(&self) -> (u64, u64, usize, usize) {
+    fn selection(&self) -> Selection {
         let (a, b) = (self.anchor, self.caret);
 
         (a.0.min(b.0), a.0.max(b.0), a.1.min(b.1), a.1.max(b.1))
@@ -549,7 +554,19 @@ impl Grid {
 
     /// Sum and count of the selected numbers.
     fn selection_sum(&self) -> Option<String> {
-        let (top, bottom, left, right) = self.selection();
+        let selection = self.selection();
+
+        if let Some((_, sum)) = self.sum.borrow().as_ref().filter(|s| s.0 == selection) {
+            return sum.clone();
+        }
+
+        let sum = self.add_up(selection);
+        *self.sum.borrow_mut() = Some((selection, sum.clone()));
+
+        sum
+    }
+
+    fn add_up(&self, (top, bottom, left, right): Selection) -> Option<String> {
         let cells = (bottom - top + 1) * (right - left + 1) as u64;
 
         if !(2..=20_000).contains(&cells) {
@@ -794,33 +811,27 @@ impl Grid {
         let mut cells = Vec::new();
         // Many cells of a workbook can share one long text.
         let mut size = 0;
-        self.for_each_text(row, |column, text| {
-            size += text.len();
 
-            if size <= MAX_CLIPBOARD {
-                cells.resize(cells.len().max(column + 1), String::new());
-                cells[column] = text;
-            }
-        });
+        if let Source::Book(book) = &self.source
+            && let Some(block) = book.block(row)
+        {
+            book.workbook
+                .for_each_cell(block, row as u32, &mut |column, cell| {
+                    let text = book.workbook.format(&cell);
+                    size += text.len();
+
+                    if size <= MAX_CLIPBOARD {
+                        cells.resize(cells.len().max(column as usize + 1), String::new());
+                        cells[column as usize] = text;
+                    }
+                });
+        }
 
         if size > MAX_CLIPBOARD {
             return Err(io::Error::other("A row has too much text."));
         }
 
         Ok(cells)
-    }
-
-    fn for_each_text(&self, row: u64, mut f: impl FnMut(usize, String)) {
-        match &self.source {
-            Source::Rows(rows) => rows.for_each_cell(row, |c, text| f(c, text.to_owned())),
-            Source::Book(book) => {
-                if let Some(block) = book.block(row) {
-                    book.workbook.for_each_cell(block, row as u32, &mut |c, cell| {
-                        f(c as usize, book.workbook.format(&cell))
-                    });
-                }
-            }
-        }
     }
 
     pub fn input(&mut self) -> Option<&mut Input> {
@@ -899,6 +910,7 @@ impl Grid {
 
         match rows.set_cells(cells) {
             Ok(old) => {
+                self.sum.take();
                 self.undo.push(old);
                 self.redo.clear();
                 true
@@ -1006,6 +1018,7 @@ impl Grid {
 
         match rows.set_rows(group.to_vec()) {
             Ok(old) => {
+                self.sum.take();
                 self.caret.0 = group.first()?.0;
                 self.anchor = self.caret;
                 self.reveal = true;
@@ -1670,8 +1683,14 @@ impl Grid {
             .max(1)
             - 1;
 
+        // Only up to the right edge: a CSV row can have millions of columns.
+        let to = self
+            .edges
+            .partition_point(|e| *e < self.scroll.x + self.body.w as f64 + 1.0)
+            .min(self.column_count());
+
         // The moving columns first, so that the frozen ones cover them.
-        for column in (from..self.column_count()).chain(0..frozen_columns) {
+        for column in (from..to).chain(0..frozen_columns) {
             let shift = if column < frozen_columns {
                 0.0
             } else {
@@ -1679,10 +1698,6 @@ impl Grid {
             };
             let x = self.body.x + (self.edge(column) - shift) as i32;
             let width = (self.edge(column + 1) - self.edge(column)) as i32;
-
-            if x > self.body.right() {
-                continue;
-            }
 
             let rect = Rect::new(x, top.y, width, top.h);
             let selected = (sel_left..=sel_right).contains(&column);
@@ -1772,8 +1787,10 @@ impl Grid {
         );
         inner.cut_left(ui.px(12.0));
         inner.cut_right(ui.px(12.0));
-        let text = self.cell_text(row, column).replace(['\r', '\n'], " ");
-        ui.label(font, inner, &text[..text.floor_char_boundary(2000)], theme.text);
+        // A cell can have 1 MB of text, and this runs with every band.
+        let text = self.cell_text(row, column);
+        let start = text[..text.floor_char_boundary(2000)].replace(['\r', '\n'], " ");
+        ui.label(font, inner, &start, theme.text);
     }
 
     /// Shows other names of sheets, a part of the bar at a time.
@@ -2391,6 +2408,27 @@ mod tests {
             style: 0,
         };
         assert_eq!(book.shown(0, &cell).text.len(), 4096);
+    }
+
+    #[test]
+    fn the_sum_follows_the_edits() {
+        let path = std::env::temp_dir().join(format!("kilat-grid-sum-{}.csv", std::process::id()));
+        std::fs::write(&path, "1,2\n3,4\n").unwrap();
+        let rows = Arc::new(RowFile::open(&path, None).unwrap());
+        rows.scan(|| ());
+        // The number of columns is known once a row was read.
+        rows.cell(0, 0);
+        let mut grid = Grid::rows(rows);
+        grid.select_all();
+        let sum = |grid: &Grid| grid.status().pop().unwrap();
+        assert_eq!(sum(&grid), "Sum 10   Count 4");
+        grid.paste("5");
+        grid.select_all();
+        assert_eq!(sum(&grid), "Sum 14   Count 4");
+        grid.undo();
+        grid.select_all();
+        assert_eq!(sum(&grid), "Sum 10   Count 4");
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]

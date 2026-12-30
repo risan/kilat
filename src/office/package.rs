@@ -15,6 +15,8 @@ const MAX_RELATION_BYTES: usize = 16 << 20;
 
 pub struct Package {
     archive: ZipArchive<SharedFile>,
+    /// Of the whole file.
+    size: u64,
     incomplete: AtomicBool,
 }
 
@@ -50,10 +52,12 @@ impl<R: Read> Read for Budget<R> {
 
 impl Package {
     pub fn open(file: SharedFile) -> Result<Package> {
+        let size = file.len();
         let archive = ZipArchive::new(file).context("the file is damaged or incomplete")?;
 
         Ok(Package {
             archive,
+            size,
             incomplete: AtomicBool::new(false),
         })
     }
@@ -95,7 +99,8 @@ impl Package {
             .ok_or_else(|| anyhow!("the file has no part {part:?}"))?;
         let mut archive = self.archive.clone();
         let file = archive.by_index(index)?;
-        let left = (64 << 20) + file.compressed_size().saturating_mul(100);
+        // The packed size is only what the file says, and no part is larger than the file.
+        let left = (64 << 20) + file.compressed_size().min(self.size).saturating_mul(100);
 
         read(BufReader::with_capacity(64 << 10, Budget { inner: file, left }))
     }

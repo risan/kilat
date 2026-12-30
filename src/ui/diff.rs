@@ -218,9 +218,21 @@ impl DiffView {
         let first = (self.scroll.y / height as f64) as usize;
         let last = (first + (body.h / height) as usize + 2).min(self.rows.len());
 
+        // The pass without pixels measures all lines, so that all bands have the same scroll bar.
+        let measuring = ui.canvas.band().is_empty();
+
         for index in first..last {
             let row = self.rows[index];
             let y = body.y + (index as f64 * height as f64 - self.scroll.y).round() as i32;
+
+            if !measuring
+                && Rect::new(body.x, y, body.w, height)
+                    .intersect(ui.canvas.clip())
+                    .is_empty()
+            {
+                continue;
+            }
+
             let Some(sides) = &mut self.sides else {
                 break;
             };
