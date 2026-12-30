@@ -37,10 +37,13 @@ fn temp_path(target: &Path) -> PathBuf {
     target.with_file_name(format!(".{name}.{:x}-{stamp:x}.tmp", std::process::id()))
 }
 
-/// Moves the finished file in place. Nothing changed when it fails, so the temporary file goes.
+/// Moves the finished file in place. When it fails, the temporary file goes, unless it is the only
+/// one with the content.
 fn rename(temp: &Path, target: &Path) -> io::Result<()> {
     fs::rename(temp, target).inspect_err(|_| {
-        let _ = fs::remove_file(temp);
+        if target.exists() {
+            let _ = fs::remove_file(temp);
+        }
     })
 }
 

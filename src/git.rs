@@ -217,6 +217,7 @@ pub fn diff_words(before: &str, after: &str) -> (Vec<Range<usize>>, Vec<Range<us
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::single_range_in_vec_init)]
     use super::*;
 
     #[test]

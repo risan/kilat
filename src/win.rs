@@ -236,7 +236,10 @@ impl Window {
                     .and_then(|i: IShellItem| dialog.SetFolder(&i));
             }
 
-            dialog.Show(Some(hwnd))?;
+            let shown = dialog.Show(Some(hwnd));
+            // While the dialog was open, messages about finished work had no effect.
+            self.wake();
+            shown?;
             let items = dialog.GetResults()?;
 
             (0..items.GetCount()?)
@@ -263,7 +266,9 @@ impl Window {
                     .and_then(|i: IShellItem| dialog.SetFolder(&i));
             }
 
-            dialog.Show(Some(hwnd)).ok()?;
+            let shown = dialog.Show(Some(hwnd));
+            self.wake();
+            shown.ok()?;
 
             item_path(&dialog.GetResult().ok()?).ok()
         }
@@ -906,6 +911,8 @@ fn handle(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
 
             default()
         }
+        // Alt alone would open the hidden window menu, which then swallows the next key.
+        WM_SYSCOMMAND if wparam.0 & 0xFFF0 == SC_KEYMENU as usize && lparam.0 == 0 => done,
         WM_KEYUP => {
             if wparam.0 == VK_CONTROL.0 as usize {
                 with_app(|app| app.update_link(false));
