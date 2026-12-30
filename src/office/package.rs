@@ -1,0 +1,163 @@
+//! The zip container of .xlsx and .docx files: parts and the relationships between them.
+
+use super::file::SharedFile;
+use super::xml::Tree;
+use anyhow::{Context, Result, anyhow};
+use std::collections::HashMap;
+use std::io::{self, BufReader, Read};
+use zip::ZipArchive;
+use zip::read::{ZipFile, ZipReadOptions};
+
+pub struct Package {
+    archive: ZipArchive<SharedFile>,
+}
+
+pub struct Relation {
+    /// The last segment of the relationship type, such as `worksheet`.
+    pub kind: String,
+    /// Full name of the part, or the address when `external`.
+    pub target: String,
+    pub external: bool,
+}
+
+pub type Relations = HashMap<String, Relation>;
+
+pub type PartReader<'a> = BufReader<Budget<ZipFile<'a, SharedFile>>>;
+
+/// Stops a zip bomb: a part may not unpack to much more than its packed size.
+pub struct Budget<R> {
+    inner: R,
+    left: u64,
+}
+
+impl<R: Read> Read for Budget<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let read = self.inner.read(buf)?;
+        self.left = self
+            .left
+            .checked_sub(read as u64)
+            .ok_or_else(|| io::Error::other("a part of the file unpacks to a suspicious size"))?;
+
+        Ok(read)
+    }
+}
+
+impl Package {
+    pub fn open(file: SharedFile) -> Result<Package> {
+        let archive = ZipArchive::new(file).context("the file is damaged or incomplete")?;
+
+        Ok(Package { archive })
+    }
+
+    fn index(&self, part: &str) -> Option<usize> {
+        let part = part.trim_start_matches('/');
+        self.archive.index_for_name_raw(part.as_bytes()).or_else(|| {
+            let mut names = self.archive.file_names_raw();
+            names.position(|name| name.eq_ignore_ascii_case(part.as_bytes()))
+        })
+    }
+
+    pub fn has(&self, part: &str) -> bool {
+        self.index(part).is_some()
+    }
+
+    pub fn read<T>(&self, part: &str, read: impl FnOnce(PartReader) -> Result<T>) -> Result<T> {
+        let index = self
+            .index(part)
+            .ok_or_else(|| anyhow!("the file has no part {part:?}"))?;
+        let mut archive = self.archive.clone();
+        // The checksum is ignored: what can be read of a damaged file is better than nothing.
+        let options = ZipReadOptions::new().ignore_crc32(true);
+        let file = archive.by_index_with_options(index, options)?;
+        let left = (64 << 20) + file.compressed_size().saturating_mul(100);
+
+        read(BufReader::with_capacity(64 << 10, Budget { inner: file, left }))
+    }
+
+    pub fn bytes(&self, part: &str) -> Result<Vec<u8>> {
+        self.read(part, |mut input| {
+            let mut bytes = Vec::new();
+            input.read_to_end(&mut bytes)?;
+
+            Ok(bytes)
+        })
+    }
+
+    pub fn tree(&self, part: &str) -> Result<Tree> {
+        self.read(part, |input| Tree::read(input))
+    }
+
+    /// The relationships of a part, by id. Empty when it has none. `""` is the package itself.
+    pub fn relations(&self, part: &str) -> Relations {
+        let (folder, name) = part.rsplit_once('/').unwrap_or(("", part));
+        let path = resolve(folder, &format!("_rels/{name}.rels"));
+        let mut relations = Relations::new();
+        let Ok(tree) = self.tree(&path) else {
+            return relations;
+        };
+
+        let Some(root) = tree.root() else {
+            return relations;
+        };
+
+        for node in root.children() {
+            let (Some(id), Some(target)) = (node.attr("Id"), node.attr("Target")) else {
+                continue;
+            };
+
+            let external = node.attr("TargetMode") == Some("External");
+            let kind = node.attr("Type").unwrap_or("").rsplit('/').next().unwrap_or("");
+            relations.insert(
+                id.to_string(),
+                Relation {
+                    kind: kind.to_string(),
+                    target: if external {
+                        target.to_string()
+                    } else {
+                        resolve(folder, target)
+                    },
+                    external,
+                },
+            );
+        }
+
+        relations
+    }
+
+    /// The part that holds the workbook or the document.
+    pub fn main_part(&self, fallback: &str) -> String {
+        let relations = self.relations("");
+        let main = relations
+            .into_values()
+            .find(|relation| relation.kind == "officeDocument");
+
+        main.map_or_else(|| fallback.to_string(), |relation| relation.target)
+    }
+}
+
+pub fn first_of_kind<'a>(relations: &'a Relations, kind: &str) -> Option<&'a str> {
+    let mut of_kind = relations
+        .values()
+        .filter(|relation| relation.kind == kind && !relation.external);
+    of_kind.next().map(|relation| relation.target.as_str())
+}
+
+fn resolve(folder: &str, target: &str) -> String {
+    let target = target.replace('\\', "/");
+    let mut path: Vec<&str> = Vec::new();
+    if !target.starts_with('/') {
+        path.extend(folder.split('/').filter(|segment| !segment.is_empty()));
+    }
+
+    for segment in target.split('/') {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                path.pop();
+            }
+            _ => path.push(segment),
+        }
+    }
+
+    path.join("/")
+}
