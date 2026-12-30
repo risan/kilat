@@ -2192,8 +2192,7 @@ impl App {
                 self.find_later = None;
                 let (cancel, id) = (self.find_cancel.clone(), tab.id);
 
-                // A CSV file waits for its rows by itself.
-                if !grid.is_editable() && grid.is_loading() {
+                if grid.is_sheet_loading() {
                     self.find_later = Some((id, forward));
                     self.say("The search starts when the sheet is loaded.");
                     return;

@@ -402,6 +402,11 @@ impl Grid {
         matches!(&self.source, Source::Rows(r) if r.format == Format::Lines)
     }
 
+    /// A search has to wait for the rest of the sheet. In a CSV or text file, it waits by itself.
+    pub fn is_sheet_loading(&self) -> bool {
+        matches!(self.source, Source::Book(_)) && self.is_loading()
+    }
+
     pub fn is_editable(&self) -> bool {
         matches!(&self.source, Source::Rows(r) if r.format != Format::Lines)
     }
