@@ -410,7 +410,8 @@ fn assignment_target(reader: &mut Reader, start: usize, place: &Place, class: bo
         .take_while(|at| {
             reader.line(*at) == line && !matches!(reader.sign(*at), b'.' | b'(' | b'{' | b'[' | b':')
         })
-        .find(|at| reader.is(*at, b'='));
+        .find(|at| reader.is(*at, b'='))
+        .filter(|at| *at > start);
 
     let end = match equals {
         Some(at) if !reader.is(at + 1, b'=') && (at == start + 1 || reader.sign(at - 1) == 0) => at,

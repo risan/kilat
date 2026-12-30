@@ -1,0 +1,2 @@
+# The tests compare bytes, so a checkout on Windows must not change line endings.
+* -text

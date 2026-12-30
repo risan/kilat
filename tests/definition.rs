@@ -1261,17 +1261,19 @@ fn never_panics_on_broken_code() {
 
     for entry in std::fs::read_dir(&folder).unwrap() {
         let path = entry.unwrap().path();
-        let text = std::fs::read_to_string(&path).unwrap();
+        let lines = std::fs::read_to_string(&path).unwrap();
         let lang = Lang::detect(&path, "");
 
-        for cut in (0..text.len()).step_by(97) {
-            let cut = text.floor_char_boundary(cut);
-            let broken = format!("{}é]}})({}", &text[cut..], &text[..cut]);
-            outline(lang, &broken);
+        for text in [lines.replace('\n', "\r\n"), lines] {
+            for cut in (0..text.len()).step_by(97) {
+                let cut = text.floor_char_boundary(cut);
+                let broken = format!("{}é]}})({}", &text[cut..], &text[..cut]);
+                outline(lang, &broken);
 
-            for offset in [0, cut, cut + 1, broken.len() - cut, broken.len() + 5] {
-                word_at(lang, &broken, offset);
-                find(None, &path, lang, &broken, offset, &cancel);
+                for offset in [0, cut, cut + 1, broken.len() - cut, broken.len() + 5] {
+                    word_at(lang, &broken, offset);
+                    find(None, &path, lang, &broken, offset, &cancel);
+                }
             }
         }
     }
