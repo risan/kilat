@@ -424,18 +424,31 @@ impl DocView {
             self.selection.0.min(self.selection.1),
             self.selection.0.max(self.selection.1),
         );
-        let found: Vec<Range<usize>> = pattern
-            .find_iter(&self.text)
-            .filter(|m| !m.is_empty())
-            .map(|m| m.range())
-            .collect();
+        // A long document can have millions of matches, so they are looked at one at a time.
+        let mut found = pattern.find_iter(&self.text).filter(|m| !m.is_empty());
         let hit = if forward {
             let from = if stay { a } else { b };
-            found.iter().find(|m| m.start >= from).or(found.first())
+            let first = found.next();
+            let next = first
+                .filter(|m| m.start() >= from)
+                .or_else(|| found.find(|m| m.start() >= from));
+            next.or(first)
         } else {
-            found.iter().rfind(|m| m.end <= a).or(found.last())
+            let (mut before, mut last) = (None, None);
+
+            for m in found {
+                if m.end() <= a {
+                    before = Some(m);
+                } else if before.is_some() {
+                    break;
+                }
+
+                last = Some(m);
+            }
+
+            before.or(last)
         };
-        let Some(hit) = hit else {
+        let Some(hit) = hit.map(|m| m.range()) else {
             return false;
         };
 
@@ -1038,6 +1051,26 @@ pub mod tests {
         );
         assert!(view.lines.len() > 10);
         assert!(view.text.starts_with(&long) && view.text.contains(&ideographs));
+    }
+
+    #[test]
+    fn find_goes_round_the_document() {
+        let mut ui = ui(800, 600);
+        let mut view = view(vec![text("ab ab ab")], Vec::new());
+        view.draw(&mut ui, Rect::new(0, 0, 800, 600));
+        let pattern = Regex::new("ab").unwrap();
+        let mut next = |view: &mut DocView, forward, stay| {
+            assert!(view.find(&mut ui, &pattern, forward, stay));
+            view.selection.0
+        };
+        assert_eq!(next(&mut view, true, true), 0);
+        assert_eq!(next(&mut view, true, true), 0);
+        assert_eq!(next(&mut view, true, false), 3);
+        assert_eq!(next(&mut view, true, false), 6);
+        assert_eq!(next(&mut view, true, false), 0);
+        assert_eq!(next(&mut view, false, false), 6);
+        assert_eq!(next(&mut view, false, false), 3);
+        assert_eq!(next(&mut view, false, false), 0);
     }
 
     #[test]
