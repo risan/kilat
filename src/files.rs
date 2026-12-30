@@ -234,7 +234,7 @@ const CONFLICT: i32 = 75;
 
 #[cfg(windows)]
 fn in_wsl(target: &Path, script: &str) -> Result<(), Failure> {
-    // Also starts the shell. After this, a missing answer means that the script may have run.
+    // Starts the shell when there is none. After this, a missing answer means that the script may have run.
     if wsl::run(target, "/", "true").is_none() {
         return Err(Failure::Untouched(io::Error::other(
             "WSL does not answer. Save the file again.",

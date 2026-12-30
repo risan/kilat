@@ -28,7 +28,10 @@ pub fn run(script: &Path) -> Result<()> {
         .lines()
         .filter(|l| !l.trim().is_empty() && !l.starts_with('#'))
     {
-        step(&mut app, line, folder).with_context(|| format!("in the step: {line}"))?;
+        let done = step(&mut app, line, folder);
+        let dialog = app.modal.as_ref().map(|m| format!("{}: {}", m.title, m.text));
+        let toast = app.toast.as_ref().map(|t| &t.0);
+        done.with_context(|| format!("in the step: {line}\ndialog: {dialog:?}, message: {toast:?}"))?;
     }
 
     Ok(())

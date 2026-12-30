@@ -150,12 +150,16 @@ pub fn stream(
     found: impl FnMut(&[u8]),
 ) -> Option<i32> {
     let (distro, _) = wsl_path(place).filter(|_| cfg!(windows))?;
-    let idle = {
+    let answers = |shell: &mut Shell| shell.run("true", START_PATIENCE, &|| false, |_| ()).is_some();
+    let idle = || {
         let mut shells = IDLE.lock().unwrap();
-        let at = shells.iter().position(|s| s.0 == distro);
-        at.map(|at| shells.swap_remove(at).1)
+        let at = shells.iter().position(|s| s.0 == distro)?;
+
+        Some(shells.swap_remove(at).1)
     };
-    let mut shell = match idle {
+    // WSL may have ended since a shell was used, so each one has to answer first.
+    let old = std::iter::from_fn(idle).find_map(|mut shell| answers(&mut shell).then_some(shell));
+    let mut shell = match old {
         Some(shell) => shell,
         None => (0..START_TRIES).find_map(|i| {
             std::thread::sleep(START_PAUSE * i);
@@ -163,9 +167,7 @@ pub fn stream(
             command.args(["-d", &distro, "--exec", "sh"]);
             let mut shell = Shell::start(command)?;
 
-            shell
-                .run("true", START_PATIENCE, &|| false, |_| ())
-                .map(|_| shell)
+            answers(&mut shell).then_some(shell)
         })?,
     };
     let code = shell.run(
