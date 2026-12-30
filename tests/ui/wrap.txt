@@ -1,0 +1,25 @@
+# Edits on several lines at once while long lines are wrapped.
+write long.md one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one\ntwo\nthree\nfour\n
+size 600 400
+open long.md
+settle
+key ctrl+a
+key ctrl+alt+down
+key ctrl+end
+key ctrl+alt+up
+key ctrl+alt+up
+key enter
+key tab
+type x
+key ctrl+z
+key ctrl+z
+key ctrl+z
+key ctrl+a
+key ctrl+shift+d
+key ctrl+z
+key ctrl+z
+settle
+key alt+z
+settle
+key alt+z
+settle

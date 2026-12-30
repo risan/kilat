@@ -1,0 +1,65 @@
+# A cell that is still open counts as a change.
+write open.csv a,b\n1,2\n
+open open.csv
+settle
+key down
+type typed
+key ctrl+w
+expect-question Save the changes to open.csv?
+key enter
+settle
+expect-tabs 0
+expect-file open.csv a,b\ntyped,2\n
+
+# Another program changed the file: nobody's work is lost without a question.
+open open.csv
+settle
+key down
+type mine
+write open.csv x,y\nother program,2\n
+check-disk
+settle
+key ctrl+s
+settle
+expect-question The file changed on the disk
+key esc
+expect-file open.csv x,y\nother program,2\n
+# Without own changes the new version appears, at the same place.
+key ctrl+z
+check-disk
+settle
+type mine
+key enter
+key ctrl+s
+settle
+expect-question 
+expect-file open.csv x,y\nmine,2\n
+
+# The same for text.
+write text.txt one\n
+open text.txt
+settle
+type my\s
+write text.txt other program\n
+key ctrl+s
+expect-question The file changed on the disk
+key esc
+expect-file text.txt other program\n
+expect my one\n
+
+# An old encoding only changes when the user says so.
+write old.txt caf\xE9\n
+open old.txt
+settle
+type ☂
+key ctrl+s
+expect-question Save this file as UTF-8?
+key esc
+expect ☂café\n
+key ctrl+w
+key enter
+expect-question Save this file as UTF-8?
+key enter
+settle
+expect-file old.txt ☂café\n
+expect-tabs 2

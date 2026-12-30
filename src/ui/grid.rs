@@ -393,6 +393,11 @@ impl Grid {
         self.saving
     }
 
+    /// False when the unchanged rows are lost, so that no complete table can be written.
+    pub fn is_intact(&self) -> bool {
+        matches!(&self.source, Source::Rows(r) if r.is_intact())
+    }
+
     /// The rows to save. Until `saved`, nothing can change them.
     pub fn start_save(&mut self) -> Option<Arc<RowFile>> {
         let Source::Rows(rows) = &self.source else {

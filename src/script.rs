@@ -83,8 +83,8 @@ fn step(app: &mut App, line: &str, folder: &Path) -> Result<()> {
             }
         }
         "wheel" => app.wheel(0.0, rest.parse()?, Mods::default(), false),
-        "wait" => settle(app, Duration::from_millis(rest.parse()?)),
-        "settle" => settle(app, Duration::from_millis(250)),
+        "wait" => settle(app, Duration::from_millis(rest.parse()?))?,
+        "settle" => settle(app, Duration::ZERO)?,
         "expect" => {
             let editor = app.editor().context("no editor is open")?;
             let text = editor.buffer.text().replace("\r\n", "\n");
@@ -96,7 +96,9 @@ fn step(app: &mut App, line: &str, folder: &Path) -> Result<()> {
         }
         "write" => {
             let (name, text) = rest.split_once(' ').context("write needs a name and a text")?;
-            std::fs::write(folder.join(name), text.replace("\\r", "\r").replace("\\n", "\n"))?;
+            let path = folder.join(name);
+            std::fs::create_dir_all(path.parent().context("no folder")?)?;
+            std::fs::write(path, bytes_of(text)?)?;
         }
         "expect-file" => {
             let (name, wanted) = rest
@@ -163,6 +165,14 @@ fn step(app: &mut App, line: &str, folder: &Path) -> Result<()> {
                 bail!("the clipboard has {text:?}");
             }
         }
+        // The title of the dialog that is open, or nothing.
+        "expect-question" => {
+            let title = app.modal.as_ref().map(|m| m.title.clone()).unwrap_or_default();
+
+            if title != rest {
+                bail!("the dialog is {title:?}");
+            }
+        }
         "expect-toast" => {
             let text = app.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
 
@@ -186,7 +196,7 @@ fn step(app: &mut App, line: &str, folder: &Path) -> Result<()> {
             );
         }
         "shot" => {
-            settle(app, Duration::from_millis(0));
+            settle(app, Duration::ZERO)?;
             write_bitmap(app, &folder.join(rest))?;
         }
         _ => bail!("unknown step"),
@@ -199,19 +209,42 @@ fn step(app: &mut App, line: &str, folder: &Path) -> Result<()> {
 }
 
 /// Lets background work and animations finish.
-fn settle(app: &mut App, time: Duration) {
+fn settle(app: &mut App, time: Duration) -> Result<()> {
     let end = Instant::now() + time;
+    let limit = end + Duration::from_secs(30);
 
     loop {
+        // Before the messages are handled: finished work has sent its messages.
+        let working = crate::app::is_working();
         app.receive();
         app.render(app.ui.canvas.bounds(), |_, _| {});
+        let now = Instant::now();
 
-        if Instant::now() >= end && !app.ui.animating {
-            return;
+        if now >= end && !working && !app.ui.animating && !crate::app::is_working() {
+            return Ok(());
+        }
+
+        if now >= limit {
+            bail!("still busy after 30 seconds (background work: {working})");
         }
 
         std::thread::sleep(Duration::from_millis(5));
     }
+}
+
+/// The bytes of a text with \\r, \\n and \\xE9.
+fn bytes_of(text: &str) -> Result<Vec<u8>> {
+    let text = text.replace("\\r", "\r").replace("\\n", "\n");
+    let mut parts = text.split("\\x");
+    let mut bytes = parts.next().unwrap_or("").as_bytes().to_vec();
+
+    for part in parts {
+        let (code, rest) = part.split_at_checked(2).context("a code has two digits")?;
+        bytes.push(u8::from_str_radix(code, 16)?);
+        bytes.extend_from_slice(rest.as_bytes());
+    }
+
+    Ok(bytes)
 }
 
 fn pair(text: &str) -> Result<(i32, i32)> {

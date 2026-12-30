@@ -963,8 +963,16 @@ impl RowFile {
         Ok(row)
     }
 
+    /// Whether the bytes that were read first are still there. A program that replaces the file as a
+    /// whole leaves them alone, one that writes into it does not.
+    pub fn is_intact(&self) -> bool {
+        let meta = self.file.metadata();
+
+        meta.is_ok_and(|m| Stamp::from_metadata(&m) == self.stamp)
+    }
+
     fn check_version(&self) -> io::Result<()> {
-        if Stamp::from_metadata(&self.file.metadata()?) == self.stamp {
+        if self.is_intact() {
             return Ok(());
         }
 

@@ -1,6 +1,6 @@
 //! The Windows side: the window with its messages, the clipboard, dialogs and image decoding.
 
-use crate::app::{App, Msg};
+use crate::app::{App, Msg, Proxy};
 use crate::settings::{self, Settings};
 use crate::ui::{Cursor, Mods};
 use kilat_core::canvas::{Image, Rect};
@@ -46,6 +46,8 @@ thread_local! {
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
     /// The clipboard of scripts, so that tests never touch the real one.
     static SCRIPT_CLIPBOARD: RefCell<String> = const { RefCell::new(String::new()) };
+    /// For messages that arrive while the state is in use.
+    static PROXY: RefCell<Option<Proxy>> = const { RefCell::new(None) };
     static CLICKS: Cell<(u32, u32, i32, i32)> = const { Cell::new((0, 0, 0, 0)) };
     static HIGH_SURROGATE: Cell<Option<u16>> = const { Cell::new(None) };
     static BLINKS: Cell<u32> = const { Cell::new(0) };
@@ -151,24 +153,26 @@ impl Window {
         }
     }
 
-    pub fn set_clipboard(&self, text: &str) {
+    /// False when the text did not get there, mostly because another program uses the clipboard.
+    pub fn set_clipboard(&self, text: &str) -> bool {
         if text.is_empty() {
-            return;
+            return true;
         }
 
         let Some(hwnd) = self.handle() else {
             SCRIPT_CLIPBOARD.set(text.to_owned());
-            return;
+            return true;
         };
 
         let units: Vec<u16> = text.encode_utf16().chain([0]).collect();
 
         unsafe {
-            if OpenClipboard(Some(hwnd)).is_err() {
-                return;
+            if !open_clipboard(hwnd) {
+                return false;
             }
 
             let _ = EmptyClipboard();
+            let mut done = false;
 
             if let Ok(memory) = GlobalAlloc(GMEM_MOVEABLE, units.len() * 2) {
                 let target = GlobalLock(memory) as *mut u16;
@@ -177,21 +181,27 @@ impl Window {
                     std::ptr::copy_nonoverlapping(units.as_ptr(), target, units.len());
                     let _ = GlobalUnlock(memory);
                     // From here on the memory belongs to Windows.
-                    let _ = SetClipboardData(CF_UNICODETEXT.0 as u32, Some(HANDLE(memory.0)));
+                    done = SetClipboardData(CF_UNICODETEXT.0 as u32, Some(HANDLE(memory.0))).is_ok();
                 }
             }
 
             let _ = CloseClipboard();
+
+            done
         }
     }
 
+    /// None when the clipboard holds no text.
     pub fn clipboard(&self) -> Option<String> {
         let Some(hwnd) = self.handle() else {
             return Some(SCRIPT_CLIPBOARD.with_borrow(String::clone));
         };
 
         unsafe {
-            OpenClipboard(Some(hwnd)).ok()?;
+            if !open_clipboard(hwnd) {
+                return None;
+            }
+
             let text = GetClipboardData(CF_UNICODETEXT.0 as u32).ok().and_then(|data| {
                 let memory = HGLOBAL(data.0);
                 let source = GlobalLock(memory) as *const u16;
@@ -301,6 +311,19 @@ impl Window {
             unsafe { ShellExecuteW(Some(hwnd), w!("open"), &link, None, None, SW_SHOWNORMAL) };
         }
     }
+}
+
+/// Clipboard managers hold the clipboard for a moment after each change.
+unsafe fn open_clipboard(hwnd: HWND) -> bool {
+    (0..10).any(|_| {
+        let open = unsafe { OpenClipboard(Some(hwnd)) }.is_ok();
+
+        if !open {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+
+        open
+    })
 }
 
 unsafe fn item_path(item: &IShellItem) -> Result<PathBuf> {
@@ -504,6 +527,7 @@ pub fn run(settings: Settings, paths: Vec<PathBuf>) -> anyhow::Result<()> {
             scale,
         )?;
         start(&mut app, paths);
+        PROXY.set(Some(app.proxy.clone()));
         APP.set(Some(app));
         resized(hwnd);
         // The frame changed while the window had no content yet.
@@ -566,8 +590,7 @@ unsafe fn message_loop(hwnd: HWND) {
                         return;
                     }
 
-                    let _ = TranslateMessage(&msg);
-                    DispatchMessageW(&msg);
+                    dispatch(&msg);
                 }
 
                 let _ = InvalidateRect(Some(hwnd), None, false);
@@ -581,9 +604,21 @@ unsafe fn message_loop(hwnd: HWND) {
                 return;
             }
 
-            // TranslateMessage would turn handled keys into characters, so keys go first.
-            let _ = TranslateMessage(&msg);
-            DispatchMessageW(&msg);
+            dispatch(&msg);
+        }
+    }
+}
+
+/// What the window answers to a key that it used.
+const KEY_USED: LRESULT = LRESULT(1);
+
+/// Keys go to the window first. Only those that it does not use become characters.
+unsafe fn dispatch(msg: &MSG) {
+    let is_key = matches!(msg.message, WM_KEYDOWN | WM_SYSKEYDOWN);
+
+    unsafe {
+        if DispatchMessageW(msg) != KEY_USED || !is_key {
+            let _ = TranslateMessage(msg);
         }
     }
 }
@@ -697,20 +732,25 @@ extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
 /// A bug must not cost the user their text: it is written to a folder before the program ends.
 fn crashed(hwnd: HWND) {
     let folder = settings::folder().join("recovered");
-    let _ = std::fs::create_dir_all(&folder);
-    let saved = APP.with(|app| match app.try_borrow() {
-        Ok(app) => app
-            .as_ref()
-            .map(|a| catch_unwind(AssertUnwindSafe(|| a.rescue(&folder))).unwrap_or_default()),
-        Err(_) => None,
-    });
-    let place = match saved {
-        Some(files) if !files.is_empty() => format!("\n\nYour unsaved text is in:\n{}", folder.display()),
-        _ => String::new(),
-    };
-    let text = HSTRING::from(format!(
-        "Kilat has to close because of an error in the program.{place}"
-    ));
+    let (files, failed) = APP
+        .with(|app| {
+            let app = app.try_borrow().ok()?;
+            let app = app.as_ref()?;
+
+            catch_unwind(AssertUnwindSafe(|| app.rescue(&folder))).ok()
+        })
+        .unwrap_or_else(|| (Vec::new(), vec!["(unknown)".to_owned()]));
+    let mut text = "Kilat has to close because of an error in the program.".to_owned();
+
+    if !files.is_empty() {
+        text.push_str(&format!("\n\nYour unsaved text is in:\n{}", folder.display()));
+    }
+
+    if !failed.is_empty() {
+        text.push_str(&format!("\n\nThis could not be kept:\n{}", failed.join("\n")));
+    }
+
+    let text = HSTRING::from(text);
 
     unsafe {
         MessageBoxW(Some(hwnd), &text, w!("Kilat"), MB_OK | MB_ICONERROR);
@@ -900,13 +940,7 @@ fn handle(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
             let used = with_app(|app| app.key(VIRTUAL_KEY(wparam.0 as u16), mods())).unwrap_or(false);
 
             if used {
-                // Drops the character that TranslateMessage already queued for this key.
-                let mut unused = MSG::default();
-                let _ = unsafe { PeekMessageW(&mut unused, Some(hwnd), WM_CHAR, WM_DEADCHAR, PM_REMOVE) };
-                let _ =
-                    unsafe { PeekMessageW(&mut unused, Some(hwnd), WM_SYSCHAR, WM_SYSDEADCHAR, PM_REMOVE) };
-
-                return done;
+                return KEY_USED;
             }
 
             default()
@@ -953,16 +987,16 @@ fn handle(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
                 .lines()
                 .map(PathBuf::from)
                 .collect();
-            // Through the queue, because the sender waits for the answer.
-            with_app(|app| app.proxy.send(Msg::Open(paths)));
-            LRESULT(1)
+            // Through the queue, because the sender waits for the answer, and a dialog may be open.
+            let sent = PROXY.with_borrow(|p| p.as_ref().map(|p| p.send(Msg::Open(paths))));
+
+            LRESULT(sent.is_some() as isize)
         }
         WM_QUERYENDSESSION => {
-            // Windows is shutting down: unsaved text is kept in the recovery folder.
-            let folder = settings::folder().join("recovered");
-            let _ = std::fs::create_dir_all(&folder);
-            with_app(|app| app.rescue(&folder));
-            LRESULT(1)
+            let ready = with_app(|app| app.prepare_shutdown(&settings::folder().join("recovered")));
+
+            // Windows then tells the user that Kilat still has something open.
+            LRESULT((ready == Some(true)) as isize)
         }
         WM_CLOSE => {
             let quit = with_app(|app| {

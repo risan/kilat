@@ -13,7 +13,9 @@ use std::time::{Duration, Instant};
 
 /// Longer lines are drawn without colours.
 const MAX_COLORED_LINE: usize = 20_000;
-const MAX_FOUND: usize = 100_000;
+/// In still longer lines a comment may start without being noticed.
+const MAX_LEXED_LINE: usize = 1 << 20;
+pub const MAX_FOUND: usize = 100_000;
 /// Time per frame to colour lines above the screen, after a jump far down.
 const LEX_BUDGET: Duration = Duration::from_millis(6);
 
@@ -130,46 +132,48 @@ impl Editor {
 
     /// Brings the caches in line with the edits since the last call.
     fn apply_changes(&mut self, ui: &mut Ui) {
-        for change in std::mem::take(&mut self.buffer.line_changes) {
-            self.shift_states(change);
+        let changes = std::mem::take(&mut self.buffer.line_changes);
 
-            if self.wrap && !self.rows.is_empty() {
-                // The totals of the lines below follow from their own heights.
-                let from = change.line;
-                let heights: Vec<u32> = self
-                    .rows
-                    .windows(2)
-                    .skip(from + change.removed)
-                    .map(|w| w[1] - w[0])
-                    .collect();
-                self.rows.truncate(from + 1);
-                self.rows.extend(std::iter::repeat_n(u32::MAX, change.inserted));
+        if changes.is_empty() {
+            return;
+        }
 
-                for height in heights {
-                    self.rows.push(height);
-                }
+        self.link = None;
 
-                self.fill_rows(ui, from, change.inserted);
+        for change in &changes {
+            self.shift_states(*change);
+        }
+
+        if self.wrap && !self.rows.is_empty() {
+            // 0 stands for a line that has to be measured again.
+            let mut heights: Vec<u32> = self.rows.windows(2).map(|w| w[1] - w[0]).collect();
+
+            for change in &changes {
+                let from = change.line.min(heights.len());
+                let to = (change.line + change.removed).min(heights.len());
+                heights.splice(from..to, std::iter::repeat_n(0, change.inserted));
             }
+
+            self.fill_rows(ui, heights);
         }
     }
 
-    /// Computes the heights of `count` new lines. The lines after them hold plain heights.
-    fn fill_rows(&mut self, ui: &mut Ui, from: usize, count: usize) {
+    /// Sets `rows` from the heights of the lines, and measures those with height 0.
+    fn fill_rows(&mut self, ui: &mut Ui, mut heights: Vec<u32>) {
+        heights.resize(self.buffer.line_count(), 0);
         let mut line = String::new();
-        let mut total = self.rows[from];
+        let mut total = 0;
+        self.rows.clear();
+        self.rows.push(0);
 
-        for i in from..self.rows.len() - 1 {
-            let height = if i < from + count && i < self.buffer.line_count() {
+        for (i, height) in heights.into_iter().enumerate() {
+            total += if height == 0 {
                 self.buffer.read_line(i, &mut line);
                 self.breaks(ui, &line).len() as u32
-            } else if i < from + count {
-                1
             } else {
-                self.rows[i + 1]
+                height
             };
-            total += height;
-            self.rows[i + 1] = total;
+            self.rows.push(total);
         }
     }
 
@@ -216,11 +220,12 @@ impl Editor {
         });
     }
 
-    fn lex(&mut self, line: usize, text: &mut String, spans: &mut Vec<Span>) -> StateId {
+    /// Reads a line and lexes it, up to the given length. Returns the state after it.
+    fn lex(&mut self, line: usize, most: usize, text: &mut String, spans: &mut Vec<Span>) -> StateId {
         self.buffer.read_line(line, text);
         let state = self.states[line];
 
-        if text.len() > MAX_COLORED_LINE {
+        if text.len() > most {
             spans.clear();
             spans.push(Span {
                 end: text.len() as u32,
@@ -251,7 +256,7 @@ impl Editor {
                 return false;
             }
 
-            let next = self.lex(line, &mut text, &mut spans);
+            let next = self.lex(line, MAX_LEXED_LINE, &mut text, &mut spans);
 
             if let Some((_, stable)) = self.relex.filter(|r| r.0 == line) {
                 if line + 1 >= self.states.len() {
@@ -330,10 +335,7 @@ impl Editor {
         }
 
         self.wrap_width = width;
-        let count = self.buffer.line_count();
-        self.rows.clear();
-        self.rows.resize(count + 1, 0);
-        self.fill_rows(ui, 0, count);
+        self.fill_rows(ui, Vec::new());
     }
 
     fn row_count(&self) -> usize {
@@ -346,7 +348,7 @@ impl Editor {
 
     fn first_row(&self, line: usize) -> usize {
         if self.wrap {
-            self.rows[line.min(self.rows.len() - 1)] as usize
+            self.rows.get(line).or(self.rows.last()).copied().unwrap_or(0) as usize
         } else {
             line
         }
@@ -584,11 +586,16 @@ impl Editor {
             .map(|i| i + 1)
     }
 
-    /// Replaces the selected match, or all of them. `$1` works when the search is a regular expression.
+    /// Replaces the selected match, or all of them. With `expand`, for a regular expression, `$1`
+    /// and `\n` have their meaning; otherwise the new text is taken as it is.
     pub fn replace(&mut self, pattern: &Regex, with: &str, expand: bool, all: bool) -> usize {
         let selected = self.buffer.primary().range();
         let text = self.buffer.text();
-        let with = with.replace("\\n", "\n").replace('\n', self.buffer.eol);
+        let with = if expand {
+            unescape(with).replace('\n', self.buffer.eol)
+        } else {
+            with.to_owned()
+        };
         let edits: Vec<Edit> = pattern
             .captures_iter(&text)
             .filter(|c| !c[0].is_empty() && (all || c.get_match().range() == selected))
@@ -737,7 +744,7 @@ impl Editor {
 
         for line in lines.0..=lines.1 {
             if line < self.states.len() {
-                self.lex(line, &mut text, &mut spans);
+                self.lex(line, MAX_COLORED_LINE, &mut text, &mut spans);
             } else {
                 self.buffer.read_line(line, &mut text);
                 spans.clear();
@@ -1037,6 +1044,27 @@ impl Scroll {
 
         self.x = self.target_x;
     }
+}
+
+fn unescape(text: &str) -> String {
+    let mut out = String::new();
+    let mut chars = text.chars();
+
+    while let Some(c) = chars.next() {
+        match (c, chars.as_str().chars().next()) {
+            ('\\', Some(next @ ('n' | 't' | '\\'))) => {
+                chars.next();
+                out.push(match next {
+                    'n' => '\n',
+                    't' => '\t',
+                    _ => '\\',
+                });
+            }
+            _ => out.push(c),
+        }
+    }
+
+    out
 }
 
 /// Fills the background of the part of `range` that lies in a screen row.

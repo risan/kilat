@@ -32,6 +32,8 @@ pub struct Palette {
     pub input: Input,
     pub selected: usize,
     pub scroll: Scroll,
+    /// As drawn last, in pixels.
+    row_height: i32,
     files: Arc<Vec<String>>,
     symbols: Vec<Symbol>,
     places: Vec<(Location, String)>,
@@ -58,6 +60,7 @@ impl Palette {
             input: Input::default(),
             selected: 0,
             scroll: Scroll::default(),
+            row_height: 1,
             files: Arc::default(),
             symbols: Vec::new(),
             places: Vec::new(),
@@ -158,7 +161,7 @@ impl Palette {
         } else {
             (self.selected as isize + by).clamp(0, count as isize - 1) as usize
         };
-        let height = self.scroll.view().h as f64 / self.visible_rows() as f64;
+        let height = self.row_height as f64;
         self.scroll.reveal_y(
             self.selected as f64 * height,
             (self.selected + 1) as f64 * height,
@@ -197,6 +200,7 @@ impl Palette {
         } else {
             30.0
         });
+        self.row_height = row;
         let field = ui.px(42.0);
         let width = ui.px(620.0).min(area.w - ui.px(24.0));
         let rows = if self.shown.is_empty() {

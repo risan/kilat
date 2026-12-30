@@ -33,11 +33,8 @@ impl Side {
         for line in &lines {
             let body = &text[line.start as usize..line.end as usize];
             let state = *states.last().unwrap();
-            states.push(if body.len() > 20_000 {
-                state
-            } else {
-                highlighter.line(state, body, &mut spans)
-            });
+            // Also for lines that are too long for colours: a comment may start or end in them.
+            states.push(highlighter.line(state, body, &mut spans));
         }
 
         Self {
@@ -68,6 +65,10 @@ pub struct DiffView {
     rows: Vec<Row>,
     /// First row of each group of changes.
     changes: Vec<usize>,
+    /// The change that was shown last.
+    current: usize,
+    /// The texts are not the same, although no line changed.
+    other_endings: bool,
     added: usize,
     removed: usize,
     pub scroll: Scroll,
@@ -85,6 +86,8 @@ impl DiffView {
             sides: None,
             rows: Vec::new(),
             changes: Vec::new(),
+            current: 0,
+            other_endings: false,
             added: 0,
             removed: 0,
             scroll: Scroll::default(),
@@ -97,6 +100,7 @@ impl DiffView {
         };
 
         let hunks = git::diff(&old, &new);
+        view.other_endings = hunks.is_empty() && old != new;
         let lang = Lang::detect(path, new.lines().next().unwrap_or(""));
         let sides = [Side::new(old, lang), Side::new(new, lang)];
         let (mut a, mut b) = (0, 0);
@@ -146,23 +150,31 @@ impl DiffView {
 
     pub fn status(&self) -> String {
         match self.changes.len() {
+            0 if self.other_endings => "Only line endings changed".to_owned(),
             1 => "1 change".to_owned(),
             n => format!("{n} changes"),
         }
     }
 
     pub fn go_to_change(&mut self, forward: bool) {
-        let height = self.row_height as f64;
-        let top = (self.scroll.y / height).round() as usize + 3;
-        let next = if forward {
-            self.changes.iter().find(|c| **c > top).or(self.changes.first())
-        } else {
-            self.changes.iter().rfind(|c| **c < top).or(self.changes.last())
-        };
+        let count = self.changes.len();
 
-        if let Some(&row) = next {
-            self.scroll.glide_to_y((row as f64 - 3.0).max(0.0) * height);
+        if count == 0 {
+            return;
         }
+
+        let height = self.row_height as f64;
+        let first = (self.scroll.y / height) as usize;
+        let shown = first..first + (self.scroll.view().h as f64 / height) as usize;
+        self.current = if shown.contains(&self.changes[self.current]) {
+            (self.current + if forward { 1 } else { count - 1 }) % count
+        } else {
+            // The user scrolled away, so the next change counts from there.
+            let below = self.changes.partition_point(|c| *c < first);
+            (if forward { below } else { below + count - 1 }) % count
+        };
+        let row = self.changes[self.current];
+        self.scroll.glide_to_y((row as f64 - 4.0).max(0.0) * height);
     }
 
     pub fn draw(&mut self, ui: &mut Ui, area: Rect) {

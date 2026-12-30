@@ -52,7 +52,8 @@ pub struct Sidebar {
     /// Index of the first row of each file in `found`.
     starts: Vec<usize>,
     matches: usize,
-    chosen: Option<usize>,
+    /// The file and the number of the match in it, or None for the file itself.
+    chosen: Option<(PathBuf, Option<usize>)>,
 }
 
 impl Sidebar {
@@ -84,6 +85,10 @@ impl Sidebar {
     pub fn open_root(&mut self, root: &Path) {
         self.open.clear();
         self.cancel.store(true, Ordering::Relaxed);
+        // Results of the old folder that are still on their way do not count.
+        self.job += 1;
+        self.chosen = None;
+        self.error = None;
         self.found.clear();
         self.starts.clear();
         self.matches = 0;
@@ -270,7 +275,7 @@ impl Sidebar {
             None if self.found.is_empty() && self.searching => "Searching…".to_owned(),
             None if self.found.is_empty() => "Nothing found.".to_owned(),
             None => {
-                let more = if self.matches >= MAX_MATCHES {
+                let more = if self.matches >= MAX_MATCHES || self.found.iter().any(|f| f.cut) {
                     "more than "
                 } else {
                     ""
@@ -285,12 +290,21 @@ impl Sidebar {
     }
 
     pub fn click_match(&mut self, row: usize) -> Option<(PathBuf, usize, Range<usize>)> {
-        self.chosen = Some(row);
-        let file = self.starts.partition_point(|s| *s <= row).checked_sub(1)?;
-        let found = self.found.get(file)?;
-        let hit = &found.matches[(row - self.starts[file]).saturating_sub(1)];
+        let (file, index) = self.match_at(row)?;
+        let found = &self.found[file];
+        self.chosen = Some((found.path.clone(), index));
+        // The name of a file leads to its first match.
+        let hit = &found.matches[index.unwrap_or(0)];
 
         Some((found.path.clone(), hit.line, hit.range.clone()))
+    }
+
+    /// The file in `found` that a row belongs to, and the number of the match in it.
+    fn match_at(&self, row: usize) -> Option<(usize, Option<usize>)> {
+        let file = self.starts.partition_point(|s| *s <= row).checked_sub(1)?;
+        let index = (row - self.starts[file]).checked_sub(1);
+
+        (index < Some(self.found[file].matches.len())).then_some((file, index))
     }
 }
 
@@ -500,10 +514,14 @@ impl Sidebar {
             area,
             self.found.len() + self.matches,
             |this, ui, index, rect, hovered| {
-                let file = this.starts.partition_point(|s| *s <= index) - 1;
-                let found = &this.found[file];
+                let Some((file, at)) = this.match_at(index) else {
+                    return;
+                };
 
-                if hovered || this.chosen == Some(index) {
+                let found = &this.found[file];
+                let chosen = this.chosen.as_ref();
+
+                if hovered || chosen.is_some_and(|c| c.0 == found.path && c.1 == at) {
                     let color = if hovered { theme.hover } else { theme.active };
                     ui.canvas.fill(rect, color);
                 }
@@ -511,7 +529,7 @@ impl Sidebar {
                 let mut inner = rect;
                 inner.cut_right(ui.px(10.0));
 
-                if index == this.starts[file] {
+                let Some(at) = at else {
                     inner.cut_left(ui.px(10.0));
                     let name = file_title(&found.path);
                     let x = ui.label(label, inner, &name, theme.text);
@@ -523,9 +541,9 @@ impl Sidebar {
                     inner.cut_left(x as i32 - inner.x + ui.px(8.0));
                     ui.label(font, inner, folder.unwrap_or(""), theme.faint);
                     return;
-                }
+                };
 
-                let hit = &found.matches[index - this.starts[file] - 1];
+                let hit = &found.matches[at];
                 inner.cut_left(ui.px(24.0));
                 let old = ui.canvas.push_clip(inner);
                 let baseline = ui.text.baseline(code, inner.y, inner.h);

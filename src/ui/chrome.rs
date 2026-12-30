@@ -3,6 +3,7 @@
 use super::{Cursor, Input, Ui};
 use crate::app::{Action, App, Cmd, Focus, ModalAction, SearchOption, View};
 use crate::text::Family;
+use crate::ui::editor::MAX_FOUND;
 use kilat_core::canvas::{Rect, with_alpha};
 use kilat_core::search::Query;
 use regex::Regex;
@@ -354,7 +355,7 @@ pub fn draw_welcome(ui: &mut Ui, area: Rect) {
 pub struct Modal {
     pub title: String,
     pub text: String,
-    /// The first one is the default, the last one is what Escape does.
+    /// The first one is the default. Escape is the one that cancels, or the last one.
     pub buttons: Vec<(&'static str, ModalAction)>,
 }
 
@@ -460,6 +461,7 @@ impl FindBar {
             _ if self.error => "Bad pattern".to_owned(),
             Some(View::Editor(e)) if self.pattern.is_some() => match (e.found.len(), e.found_index()) {
                 (0, _) => "No results".to_owned(),
+                (MAX_FOUND, _) => format!("More than {MAX_FOUND}"),
                 (n, Some(i)) => format!("{i} of {n}"),
                 (n, None) => format!("{n} found"),
             },

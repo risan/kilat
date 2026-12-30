@@ -31,3 +31,12 @@ key enter
 settle
 expect-tabs 2
 expect-file one.txt xone
+# An empty new tab gives its place to the next file, also as the last tab.
+expect-tabs 2
+key ctrl+tab
+write four.txt four
+key ctrl+n
+expect-tabs 3
+open four.txt
+expect-tabs 3
+expect-title four.txt
