@@ -4,6 +4,25 @@
 //! The stack at the end of a line is interned, so a line costs four bytes to remember
 //! and an edit re-lexes only until the state is the same again.
 
+mod css;
+mod detect;
+mod go;
+mod html;
+mod js;
+mod json;
+mod lexer;
+mod markdown;
+mod php;
+mod python;
+mod rust;
+mod shell;
+mod sql;
+mod toml;
+mod yaml;
+
+pub(crate) use lexer::is_ident;
+
+use lexer::Stack;
 use std::path::Path;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -32,23 +51,57 @@ pub enum Lang {
 
 impl Lang {
     /// Picks the language from the file name; `first_line` helps with files that have a `#!` line.
-    pub fn detect(_path: &Path, _first_line: &str) -> Lang {
-        todo!()
+    pub fn detect(path: &Path, first_line: &str) -> Lang {
+        detect::detect(path, first_line)
     }
 
     /// The name for the status bar, such as "TypeScript".
     pub fn name(self) -> &'static str {
-        todo!()
+        match self {
+            Lang::Plain => "Plain Text",
+            Lang::JavaScript => "JavaScript",
+            Lang::Jsx => "JSX",
+            Lang::TypeScript => "TypeScript",
+            Lang::Tsx => "TSX",
+            Lang::Php => "PHP",
+            Lang::Go => "Go",
+            Lang::Rust => "Rust",
+            Lang::Python => "Python",
+            Lang::Html => "HTML",
+            Lang::Vue => "Vue",
+            Lang::Css => "CSS",
+            Lang::Scss => "SCSS",
+            Lang::Markdown => "Markdown",
+            Lang::Json => "JSON",
+            Lang::Yaml => "YAML",
+            Lang::Toml => "TOML",
+            Lang::Shell => "Shell",
+            Lang::Sql => "SQL",
+            Lang::Xml => "XML",
+        }
     }
 
     /// Line comment prefix, or None. HTML, Vue, CSS, Markdown and XML have only block comments.
     pub fn line_comment(self) -> Option<&'static str> {
-        todo!()
+        match self {
+            Lang::JavaScript | Lang::Jsx | Lang::TypeScript | Lang::Tsx => Some("//"),
+            Lang::Php | Lang::Go | Lang::Rust | Lang::Scss | Lang::Json => Some("//"),
+            Lang::Python | Lang::Yaml | Lang::Toml | Lang::Shell => Some("#"),
+            Lang::Sql => Some("--"),
+            Lang::Plain | Lang::Html | Lang::Vue | Lang::Css | Lang::Markdown | Lang::Xml => None,
+        }
     }
 
     /// Block comment delimiters.
     pub fn block_comment(self) -> Option<(&'static str, &'static str)> {
-        todo!()
+        match self {
+            Lang::JavaScript | Lang::Jsx | Lang::TypeScript | Lang::Tsx => Some(("/*", "*/")),
+            Lang::Php | Lang::Go | Lang::Rust | Lang::Css | Lang::Scss | Lang::Json | Lang::Sql => {
+                Some(("/*", "*/"))
+            }
+            Lang::Html | Lang::Vue | Lang::Markdown | Lang::Xml => Some(("<!--", "-->")),
+            Lang::Plain | Lang::Python | Lang::Yaml | Lang::Toml | Lang::Shell => None,
+        }
     }
 }
 
@@ -100,11 +153,18 @@ pub struct StateId(pub u32);
 
 pub struct Highlighter {
     lang: Lang,
+    stack: Stack,
+    doc_details: bool,
 }
 
 impl Highlighter {
     pub fn new(lang: Lang) -> Self {
-        Self { lang }
+        Self { lang, stack: Stack::new(lang), doc_details: true }
+    }
+
+    /// Doc comments come out as one kind, so that a reader of the spans can skip them.
+    pub(crate) fn without_doc_details(lang: Lang) -> Self {
+        Self { doc_details: false, ..Self::new(lang) }
     }
 
     pub fn lang(&self) -> Lang {
@@ -113,7 +173,17 @@ impl Highlighter {
 
     /// Lexes one line (without its line ending) that starts in `state`. Replaces the content of
     /// `spans` and returns the state for the next line. The first line starts in `StateId(0)`.
-    pub fn line(&mut self, _state: StateId, _line: &str, _spans: &mut Vec<Span>) -> StateId {
-        todo!()
+    pub fn line(&mut self, state: StateId, line: &str, spans: &mut Vec<Span>) -> StateId {
+        spans.clear();
+
+        if self.lang == Lang::Plain {
+            if !line.is_empty() {
+                spans.push(Span { end: line.len() as u32, kind: Kind::Text });
+            }
+
+            return StateId(0);
+        }
+
+        lexer::line(&mut self.stack, self.lang, self.doc_details, state, line, spans)
     }
 }

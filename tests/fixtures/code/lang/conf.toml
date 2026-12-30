@@ -1,0 +1,15 @@
+# comment
+[package]
+name = "kilat"
+version = '1.0'
+date = 2026-01-01T00:00:00Z
+list = [
+  "a",
+  2,
+]
+inline = { path = "x", ok = true }
+[[bin]]
+text = """
+multi \t line
+"""
+"quoted key" = 1.5

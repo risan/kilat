@@ -1,0 +1,22 @@
+# comment
+name: CI
+on: [push, "pull_request"]
+env:
+  URL: https://example.com/a#b # note
+  EMPTY:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout: 30
+    enabled: true
+    steps:
+      - uses: actions/checkout@v4
+      - name: "Test: all"
+        run: |
+          cargo test
+          echo "key: value"
+      - &anchor { a: 1, b: 'it''s' }
+      - *anchor
+  folded: >-
+    text
+other: !!str x
