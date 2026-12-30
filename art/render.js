@@ -1,4 +1,4 @@
-// Draws all objects into art/out. `npm run render` draws all, `npm run render logo ship` only these.
+// Draws all objects into art/out. `npm run render` draws all, `npm run render logo map` only these.
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { extname, join, normalize } from "node:path";
@@ -6,7 +6,13 @@ import { chromium } from "playwright";
 
 const ROOT = join(import.meta.dirname, "..");
 const OUT = join(import.meta.dirname, "out");
-const TYPES = { ".html": "text/html", ".js": "text/javascript", ".png": "image/png", ".woff2": "font/woff2" };
+const TYPES = {
+  ".html": "text/html",
+  ".js": "text/javascript",
+  ".json": "application/json",
+  ".png": "image/png",
+  ".woff2": "font/woff2",
+};
 
 const BEETLES = {
   code: 0xff5a3c,
@@ -22,19 +28,43 @@ const BEETLES = {
   save: 0x0f9d78,
   update: 0xc99a12,
 };
-const landmark = { width: 1200, height: 900 };
+
+/** A piece of the map: left, right, top and bottom in km. All pieces fit on each other. */
+function piece(object, view, scale, options) {
+  const [left, right, top, bottom] = view;
+
+  return {
+    object,
+    options,
+    view,
+    width: Math.round((right - left) * scale),
+    height: Math.round((top - bottom) * scale),
+  };
+}
+
+const icon = { width: 640, height: 640, turn: [0.16, -0.34, 0], distance: 9.2 };
 
 const pictures = {
   logo: { object: "firefly", width: 1600, height: 1600, turn: [0.02, -0.32, -0.08], down: 0.12, distance: 13.4 },
   jar: { object: "jar", width: 900, height: 1200, turn: [0.1, 0, 0], distance: 13.2, eye: 0.35 },
-  printer: { ...landmark, object: "printer", turn: [0.08, -0.22, 0], down: 2, distance: 15, eye: 0.1 },
-  city: { ...landmark, object: "city", turn: [0.1, -0.3, 0], down: 2.2, distance: 16, eye: 0.35 },
-  ship: { ...landmark, object: "ship", turn: [0.08, 0, 0], down: 2, distance: 16, eye: 0.1 },
-  finish: { ...landmark, object: "finish", turn: [0.08, -0.4, 0], down: 2, distance: 15, eye: 0.1 },
-  last: { ...landmark, object: "last", turn: [0.08, -0.3, 0], down: 2, distance: 14, eye: 0.1 },
-  tree: { ...landmark, object: "tree", turn: [0.1, 0, 0], down: 2.2, distance: 13, eye: 0.35 },
-  cloud: { ...landmark, object: "cloud", turn: [0.1, 0, 0], down: 2.2, distance: 13, eye: 0.35 },
+  map: piece("map", [-42, 114, 22.5, -11.5], 40),
+  post: piece("frontPost", [34, 38.5, 6, -3.5], 80),
+  "ferry-0": piece("ferry", [-6, 6, 7, -3], 80, { back: false }),
+  "ferry-1": piece("ferry", [-6, 6, 7, -3], 80, { back: true }),
+  "step-code": { ...icon, object: "jumpIcon" },
+  "step-search": { ...icon, object: "searchIcon" },
+  "step-csv": { ...icon, object: "rollIcon" },
+  "step-excel": { ...icon, object: "sheetIcon" },
+  "step-diff": { ...icon, object: "diffIcon" },
 };
+
+for (let i = 0; i < 16; i++) {
+  pictures[`cloth-${i}`] = piece("cloth", [74, 83, 9.5, 2], 80, { part: i / 16 });
+}
+
+for (let i = 0; i < 14; i++) {
+  pictures[`tape-${i}`] = piece("tape", [32, 52, 9, -4], 80, { time: Math.round(i * 5 + i * i * 0.35) });
+}
 
 // One beat of the wings.
 [0.32, 0.12, -0.14, -0.3, -0.14, 0.12].forEach((flap, i) => {
@@ -96,6 +126,7 @@ page.on("pageerror", (error) => errors.push(error.message));
 // Also a broken shader, a missing font and a missing picture.
 page.on("console", (message) => message.type() === "error" && errors.push(message.text()));
 await page.goto(`${url}/index.html`);
+await page.waitForFunction(() => window.draw);
 
 for (const name of wanted) {
   const data = await page.evaluate((picture) => window.draw(picture), pictures[name]);

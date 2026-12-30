@@ -13,10 +13,12 @@ SITE = ART.parent / "site" / "public"
 SIZE = 1024
 TOP, BOTTOM = (82, 40, 96), (30, 14, 40)
 LIME = (214, 246, 92)
-HEIGHTS = {"printer": 300, "city": 420, "ship": 330, "finish": 340, "last": 340, "tree": 200, "cloud": 110}
+STEPS = "code search csv excel diff".split()
 BEETLES = "code jump search caret aim git table chart page linux save update".split()
 
-needed = ["logo", "preview", "jar", *HEIGHTS, *(f"fly-{i}" for i in range(6)), *(f"beetle-{name}" for name in BEETLES)]
+needed = ["logo", "preview", "jar", "map", "post"]
+needed += [f"beetle-{name}" for name in BEETLES] + [f"step-{name}" for name in STEPS]
+needed += [f"{name}-{i}" for name, count in {"fly": 6, "ferry": 2, "cloth": 16, "tape": 14}.items() for i in range(count)]
 missing = [name for name in needed if not (OUT / f"{name}.png").exists()]
 
 if missing:
@@ -114,18 +116,27 @@ resized(square, 180, 180).save(SITE / "apple-touch-icon.png", optimize=True)
 read("preview").convert("RGB").save(SITE / "img" / "og.png", optimize=True)
 
 save(resized(read("logo"), 800, 800), "firefly")
-mark = cropped("logo")
-side = max(mark.size)
-centered = Image.new("RGBA", (side, side))
-centered.paste(mark, ((side - mark.width) // 2, (side - mark.height) // 2))
-save(resized(centered, 160, 160), "mark", 90)
+save(icon(160), "logo", 90)
 
-flight = Image.new("RGBA", (240 * 6, 240))
 
-for i in range(6):
-    flight.paste(resized(read(f"fly-{i}"), 240, 240), (i * 240, 0))
+def save_strip(name, count, width, quality=84):
+    """Puts the pictures of one movement next to each other."""
+    first = read(f"{name}-0")
+    height = round(width * first.height / first.width)
+    strip = Image.new("RGBA", (width * count, height))
 
-save(flight, "fly", 84)
+    for i in range(count):
+        strip.paste(resized(read(f"{name}-{i}"), width, height), (i * width, 0))
+
+    save(strip, name, quality)
+
+
+save_strip("fly", 6, 240)
+save_strip("cloth", 16, 324)
+save_strip("tape", 14, 600)
+save_strip("ferry", 2, 480)
+save(resized(read("post"), 162, 342), "post", 86)
+save(resized(read("map").convert("RGB"), 4368, 952), "map", 80)
 
 for name in BEETLES:
     save(resized(read(f"beetle-{name}"), 280, 280), name, 86)
@@ -133,6 +144,5 @@ for name in BEETLES:
 jar = cropped("jar")
 save(resized(jar, 480, 480 * jar.height // jar.width), "jar")
 
-for name, height in HEIGHTS.items():
-    image = cropped(name)
-    save(resized(image, round(image.width * height / image.height), height), name, 86)
+for name in STEPS:
+    save(resized(read(f"step-{name}"), 144, 144), f"step-{name}", 90)

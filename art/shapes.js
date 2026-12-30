@@ -1,10 +1,24 @@
 import * as T from "three";
+import { RoundedBoxGeometry } from "three/addons/geometries/RoundedBoxGeometry.js";
 
 export const INK = 0x2b2233;
 export const CORAL = 0xff5a3c;
 
 export function material(color, options = {}) {
   return new T.MeshPhysicalMaterial({ color, roughness: 0.42, clearcoat: 0.8, clearcoatRoughness: 0.25, ...options });
+}
+
+export const paint = (color, options = {}) =>
+  material(color, { roughness: 0.45, clearcoat: 0.5, clearcoatRoughness: 0.3, ...options });
+export const light = (color) =>
+  new T.MeshPhysicalMaterial({ color, emissive: color, emissiveIntensity: 0.45, roughness: 0.4 });
+export const cylinder = (top, bottom, height) => new T.CylinderGeometry(top, bottom, height, 48);
+export const sphere = (radius) => new T.SphereGeometry(radius, 48, 32);
+
+export function box(width, height, depth, radius = 0.08) {
+  const largest = Math.min(radius, width / 2, height / 2, depth / 2);
+
+  return new RoundedBoxGeometry(width, height, depth, 6, largest * 0.98);
 }
 
 /** Adds a mesh to the group, with shadows. */

@@ -141,13 +141,16 @@ Node 20.11, and Python 3.9 with Pillow 8.2, or newer ones:
 cd art
 npm ci
 npx playwright install chromium
-npm run render       # draws all 27 pictures into art/out, in about 2 minutes
+npm run render       # draws all 59 pictures into art/out, in a few minutes
 python3 pictures.py  # makes the icon and the files of the homepage from them
 ```
 
 The second script overwrites the published files. Without a change in the code they look the same, but some
 of their bytes differ. `npm run render logo` draws only the firefly, to look at it. The names and the poses of
 all pictures are in `render.js`.
+
+The coast in `art/coast.json` comes from [Natural Earth](https://www.naturalearthdata.com/) (public domain),
+turned so that the paper goes from left to right.
 
 ## Licence
 

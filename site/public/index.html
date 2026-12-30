@@ -25,7 +25,7 @@
 <body>
 <a class="skip" href="#main">Skip to the content</a>
 <header class="wrap">
-  <a class="brand" href="/"><img src="/img/mark.webp" width="144" height="144" alt="">Kilat</a>
+  <a class="brand" href="/"><img src="/img/logo.webp" width="160" height="160" alt="">Kilat</a>
   <nav aria-label="Main"><a href="#speed">Speed</a><a href="#features">Features</a><a href="#questions">Questions</a><a href="https://github.com/risan/kilat">GitHub</a></nav>
 </header>
 <main id="main">
@@ -37,7 +37,7 @@
       <a class="button" href="https://github.com/risan/kilat/releases/latest/download/kilat.exe"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v11m-5-5 5 5 5-5M5 20h14"/></svg>Download for Windows</a>
       <p class="small"><b>Under 6 MB</b>, no installer. <a href="#warn">Windows may warn you</a></p>
     </div>
-    <ol class="steps"><li><button type="button" data-step="code" aria-controls="demo" disabled><b>Follow the code</b><span>Ctrl+click goes to the definition. There is no language server to wait for.</span></button></li><li><button type="button" data-step="search" aria-controls="demo" disabled><b>Search the project</b><span>With regular expressions, and replace too.</span></button></li><li><button type="button" data-step="csv" aria-controls="demo" disabled><b>Open a gigabyte</b><span>14.8 million rows, and you can edit them.</span></button></li><li><button type="button" data-step="excel" aria-controls="demo" disabled><b>Look into Excel</b><span>Formats and charts, without Office.</span></button></li><li><button type="button" data-step="diff" aria-controls="demo" disabled><b>See your changes</b><span>The file before and after, side by side.</span></button></li></ol>
+    <ol class="steps"><li><button type="button" data-step="code" aria-controls="demo" disabled><img src="/img/step-code.webp" width="144" height="144" alt=""><b>Follow the code</b><span>Ctrl+click goes to the definition. There is no language server to wait for.</span></button></li><li><button type="button" data-step="search" aria-controls="demo" disabled><img src="/img/step-search.webp" width="144" height="144" alt=""><b>Search the project</b><span>Search and replace in all files.</span></button></li><li><button type="button" data-step="csv" aria-controls="demo" disabled><img src="/img/step-csv.webp" width="144" height="144" alt=""><b>Open a gigabyte</b><span>14.8 million rows, ready to edit.</span></button></li><li><button type="button" data-step="excel" aria-controls="demo" disabled><img src="/img/step-excel.webp" width="144" height="144" alt=""><b>Look into Excel</b><span>Formats and charts, without Office.</span></button></li><li><button type="button" data-step="diff" aria-controls="demo" disabled><img src="/img/step-diff.webp" width="144" height="144" alt=""><b>See your changes</b><span>The file before and after, side by side.</span></button></li></ol>
     <div class="demo">
       <div class="win" id="demo" data-scene="code" role="group" tabindex="0" aria-label="A small copy of Kilat, with made-up files">
         <div class="bar"><span class="tools"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg></span><span class="folder">storm-watch</span><span class="tab"><em>storm.ts</em><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg></span><span class="ctl"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 12h12"/></svg><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6h12v12H6z"/></svg><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg></span></div>
@@ -66,7 +66,7 @@
   <div class="wrap">
     <div class="intro"><h2>One firefly is one megabyte</h2>
     <p>Each jar lights up after the time that the program needed to show the text. The lights are the memory that it used a few seconds later.</p>
-    <p class="act"><button class="button" type="button" id="start"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5l11 7-11 7z"/></svg>Start all three</button><label><input type="checkbox" id="slow" checked> 10 times slower</label></p></div>
+    <p class="act"><button class="button" type="button" id="start"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5l11 7-11 7z"/></svg>Start all three</button><span>Shown 10 times slower. The real race is over in half a second.</span></p></div>
     <ol class="jars"><li class="jar" data-ms="61" data-flies="3"><div class="glass"><canvas aria-hidden="true"></canvas><img src="/img/jar.webp" width="480" height="766" alt=""></div><h3>Kilat</h3><p class="ms">59–63 <small>ms</small></p><p class="mb">3 MB</p></li><li class="jar" data-ms="225" data-flies="55"><div class="glass"><canvas aria-hidden="true"></canvas><img src="/img/jar.webp" width="480" height="766" alt=""></div><h3>Sublime Text</h3><p class="ms">220–229 <small>ms</small></p><p class="mb">55–56 MB</p></li><li class="jar" data-ms="512" data-flies="261"><div class="glass"><canvas aria-hidden="true"></canvas><img src="/img/jar.webp" width="480" height="766" alt=""></div><h3>Zed</h3><p class="ms">497–527 <small>ms</small></p><p class="mb">261–465 MB</p></li></ol>
     <p class="small">Private memory, second and later starts, on one PC. Zed was still working when its memory was read, so its jar shows the lowest number. <a href="#measure">How it was measured</a></p>
   </div>
@@ -75,26 +75,30 @@
 <section class="giga" id="gigabyte">
   <div class="wrap">
     <div class="intro"><h2>How long is a gigabyte?</h2>
-    <p>Imagine that you print a table of 1 GB. With 5 mm for each row, the paper is 74 km long. In our test, Kilat showed a file of this size in 56 ms, and never used more than 7 MB. <a href="#measure">How it was measured</a></p></div>
+    <p>Print a table of 1 GB, with 5 mm for each row. The paper is 74 km long: it starts in England, crosses the sea and ends in France. In our test, Kilat showed a file of this size in 56 ms, and never used more than 7 MB. <a href="#measure">How it was measured</a></p></div>
     <p class="act"><button class="button" type="button" id="fly"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5l11 7-11 7z"/></svg><span>Fly to the last row</span></button></p>
   </div>
   <div class="scene">
-    <div class="sky" aria-hidden="true"><i class="stars"></i><i class="sun"></i><img src="/img/cloud.webp" width="223" height="110" alt=""><img src="/img/cloud.webp" width="223" height="110" alt=""><img src="/img/cloud.webp" width="223" height="110" alt=""></div>
-    <div class="hills far" aria-hidden="true"></div>
-    <div class="hills near" aria-hidden="true"></div>
-    <div class="world" aria-hidden="true">
-      <div class="paper"></div>
-      <div class="spot" data-km="0"><img src="/img/printer.webp" width="368" height="300" alt=""></div><div class="spot" data-km="21.6"><b>Manhattan is 21.6 km long</b><img src="/img/city.webp" width="450" height="420" alt=""></div><div class="spot" data-km="33"><b>From England to France: 33 km</b><img src="/img/ship.webp" width="629" height="330" alt=""></div><div class="spot" data-km="42.2"><b>A marathon: 42.2 km</b><img src="/img/finish.webp" width="349" height="340" alt=""></div><div class="spot" data-km="74.1"><b>The last row: 74.1 km</b><img src="/img/last.webp" width="238" height="340" alt=""></div><div class="spot tree" data-km="6.4"><img src="/img/tree.webp" width="177" height="200" alt=""></div><div class="spot tree" data-km="7.6"><img src="/img/tree.webp" width="177" height="200" alt=""></div><div class="spot tree" data-km="13.2"><img src="/img/tree.webp" width="177" height="200" alt=""></div><div class="spot tree" data-km="17.4"><img src="/img/tree.webp" width="177" height="200" alt=""></div><div class="spot tree" data-km="18.3"><img src="/img/tree.webp" width="177" height="200" alt=""></div><div class="spot tree" data-km="29.2"><img src="/img/tree.webp" width="177" height="200" alt=""></div><div class="spot tree" data-km="38.9"><img src="/img/tree.webp" width="177" height="200" alt=""></div><div class="spot tree" data-km="48.3"><img src="/img/tree.webp" width="177" height="200" alt=""></div><div class="spot tree" data-km="49.2"><img src="/img/tree.webp" width="177" height="200" alt=""></div><div class="spot tree" data-km="55.1"><img src="/img/tree.webp" width="177" height="200" alt=""></div><div class="spot tree" data-km="60.4"><img src="/img/tree.webp" width="177" height="200" alt=""></div><div class="spot tree" data-km="61.5"><img src="/img/tree.webp" width="177" height="200" alt=""></div><div class="spot tree" data-km="66.8"><img src="/img/tree.webp" width="177" height="200" alt=""></div><div class="spot tree" data-km="78.5"><img src="/img/tree.webp" width="177" height="200" alt=""></div><div class="spot tree" data-km="80"><img src="/img/tree.webp" width="177" height="200" alt=""></div>
+    <div class="world">
+      <img class="map" src="/img/map.webp" width="4368" height="952" alt="A map of the Channel. A long sheet of printed paper goes from a printer in England across the sea into France." loading="lazy">
+      <div class="waves" aria-hidden="true"></div>
+      <b class="land" data-x="-4.2" data-y="-9.2">England</b><b class="land" data-x="62" data-y="-9.2">France</b><b class="land water" data-x="19" data-y="10.6">English Channel</b>
+      <b class="town" data-x="-3" data-y="-5.4">Dover</b><b class="town" data-x="35.4" data-y="12.6">Calais</b><b class="town" data-x="53.4" data-y="-6.6">Boulogne</b>
+      <div class="ferry" aria-hidden="true"><i></i></div>
+      <i class="cloth" aria-hidden="true"></i>
+      <i class="tape" aria-hidden="true"></i>
+      <img class="post" src="/img/post.webp" width="162" height="342" alt="" loading="lazy">
+      <div class="guide" aria-hidden="true"><i></i></div>
+      <div class="bits" aria-hidden="true"></div>
+      <button class="sign" type="button" data-km="33" disabled><b>33 km</b>France</button><button class="sign" type="button" data-km="42.2" disabled><b>42.2 km</b>A marathon</button><button class="sign" type="button" data-km="74.1" disabled><b>74.1 km</b>The last row</button>
     </div>
-    <div class="guide" aria-hidden="true"><i></i></div>
     <div class="wrap">
-      <p class="count"><b>0 km</b><span class="nth">Row 1</span><span class="clock">You start to walk at 8:00</span></p>
+      <p class="count"><b>0 km</b><span class="nth">Row 1</span><span class="where">In England</span></p>
       <div class="sheet" aria-hidden="true"><div class="cells"></div></div>
     </div>
   </div>
-  <div class="wrap road">
+  <div class="road">
     <input id="km" type="range" min="0" max="74100" step="100" value="0" aria-label="Your place on the paper">
-    <ol><li><button type="button" data-km="0" disabled>0 km<br>Start</button></li><li><button type="button" data-km="21.6" disabled>21.6 km<br>Manhattan</button></li><li><button type="button" data-km="33" disabled>33 km<br>England to France</button></li><li><button type="button" data-km="42.2" disabled>42.2 km<br>A marathon</button></li><li><button type="button" data-km="74.1" disabled>74.1 km<br>The last row</button></li></ol>
   </div>
 </section>
 

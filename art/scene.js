@@ -1,12 +1,25 @@
 import * as T from "three";
 import { RoomEnvironment } from "three/addons/environments/RoomEnvironment.js";
 import * as creatures from "./creatures.js";
-import * as landmarks from "./landmarks.js";
+import * as icons from "./icons.js";
+import * as map from "./map.js";
 
-const objects = { ...creatures, ...landmarks };
+const objects = { ...creatures, ...icons, ...map };
+
+const TILT = (50 / 180) * Math.PI; // How far the camera looks down on the map.
+
+/** A camera without perspective: one km has the same length everywhere. `view` is left, right, top and bottom in km. */
+function mapCamera(view) {
+  const camera = new T.OrthographicCamera(...view, 1, 500);
+  camera.position.set(0, Math.sin(TILT) * 200, Math.cos(TILT) * 200);
+  camera.lookAt(0, 0, 0);
+
+  return camera;
+}
 
 /** Draws one object on a transparent background and returns the PNG as a data URL. */
-window.draw = ({ object, options, width, height, turn, down = 0, distance, eye = 0 }) => {
+window.draw = async ({ object, options, width, height, turn, down = 0, distance, eye = 0, view }) => {
+  await document.fonts.load("800 20px Bricolage");
   const renderer = new T.WebGLRenderer({ antialias: true, alpha: true, preserveDrawingBuffer: true });
   renderer.setSize(width, height, false);
   renderer.toneMapping = T.NeutralToneMapping;
@@ -24,18 +37,35 @@ window.draw = ({ object, options, width, height, turn, down = 0, distance, eye =
   sun.shadow.mapSize.set(2048, 2048);
   sun.shadow.radius = 6;
   sun.shadow.normalBias = 0.03;
-  Object.assign(sun.shadow.camera, { left: -4, right: 4, top: 4, bottom: -4 });
+
+  if (view) {
+    sun.position.multiplyScalar(25).add(new T.Vector3(35, 0, 0));
+    sun.target.position.x = 35;
+    sun.shadow.mapSize.set(8192, 4096);
+    Object.assign(sun.shadow.camera, { left: -95, right: 95, top: 60, bottom: -60, far: 500 });
+  } else {
+    Object.assign(sun.shadow.camera, { left: -4, right: 4, top: 4, bottom: -4 });
+  }
+
   const back = new T.DirectionalLight(0xd8ff7a, 2.2);
   back.position.set(4, 1, -4);
-  scene.add(sun, back);
+  scene.add(sun, sun.target, back);
 
   const thing = objects[object](options);
-  thing.rotation.set(...turn);
+
+  if (turn) {
+    thing.rotation.set(...turn);
+  }
+
   thing.position.y = -down;
   scene.add(thing);
 
-  const camera = new T.PerspectiveCamera(24, width / height, 0.1, 60);
-  camera.position.set(0, eye, distance);
+  const camera = view ? mapCamera(view) : new T.PerspectiveCamera(24, width / height, 0.1, 60);
+
+  if (!view) {
+    camera.position.set(0, eye, distance);
+  }
+
   renderer.render(scene, camera);
   const url = renderer.domElement.toDataURL("image/png");
   renderer.dispose();
