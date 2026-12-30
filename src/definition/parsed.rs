@@ -3,6 +3,7 @@
 use super::tokens::Token;
 use super::{Def, DefKind};
 use crate::syntax::Kind;
+use std::cell::OnceCell;
 use std::collections::HashSet;
 use std::ops::Range;
 
@@ -100,7 +101,8 @@ impl Place {
 pub struct Reader<'a> {
     pub text: &'a str,
     pub tokens: &'a [Token],
-    line_starts: Vec<u32>,
+    /// Only some languages ask for it.
+    line_starts: OnceCell<Vec<u32>>,
     /// For each opening bracket the index of its partner, or the count of tokens.
     pairs: Vec<u32>,
     pub out: Parsed,
@@ -113,9 +115,7 @@ impl<'a> Reader<'a> {
         let mut reader = Self {
             text,
             tokens,
-            line_starts: std::iter::once(0)
-                .chain(memchr::memchr_iter(b'\n', text.as_bytes()).map(|at| at as u32 + 1))
-                .collect(),
+            line_starts: OnceCell::new(),
             pairs: vec![tokens.len() as u32; tokens.len()],
             out: Parsed::default(),
             first_values: HashSet::new(),
@@ -244,7 +244,11 @@ impl<'a> Reader<'a> {
 
     /// The byte where the line of this token starts.
     pub fn line_start(&self, index: usize) -> usize {
-        self.line_starts[self.line(index)] as usize
+        let starts = self.line_starts.get_or_init(|| {
+            let ends = memchr::memchr_iter(b'\n', self.text.as_bytes());
+            std::iter::once(0).chain(ends.map(|at| at as u32 + 1)).collect()
+        });
+        starts[self.line(index)] as usize
     }
 
     /// The index of the bracket that closes the one at `index`.
