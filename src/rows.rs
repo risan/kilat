@@ -1036,7 +1036,9 @@ impl RowFile {
 
     fn encode_cell(&self, cell: &str, delimiter: u8, out: &mut Vec<u8>) -> io::Result<()> {
         let quoted;
-        let text = if cell.contains([delimiter as char, '"', '\n', '\r']) {
+        // At the start of the file, U+FEFF without quotes would be read as the byte order mark.
+        let special = cell.starts_with('\u{feff}') || cell.contains([delimiter as char, '"', '\n', '\r']);
+        let text = if special {
             quoted = format!("\"{}\"", cell.replace('"', "\"\""));
             &quoted
         } else {
@@ -1791,5 +1793,16 @@ mod tests {
         let target = file.path().with_extension("out");
         let new = file.save(&target, Expect::Anything).unwrap().unwrap();
         assert!(new.set_cells(vec![(0, 0, "b".into())]).is_err());
+    }
+
+    #[test]
+    fn a_cell_that_starts_like_a_byte_order_mark_keeps_it() {
+        let file = open("mark", b"a");
+        file.set_cells(vec![(0, 0, "\u{feff}".into())]).unwrap();
+        let target = file.path().with_extension("out");
+        file.save(&target, Expect::Anything).unwrap();
+        let fresh = RowFile::open(&target, None).unwrap();
+        fresh.scan(|| ());
+        assert_eq!(row(&fresh, 0), ["\u{feff}"]);
     }
 }
