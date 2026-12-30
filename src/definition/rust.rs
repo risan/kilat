@@ -269,7 +269,11 @@ fn shape(reader: &mut Reader, keyword: usize, place: &Place) -> Option<(usize, P
             let mut index = open + 1;
 
             while index < close {
-                if reader.is_name(index) && matches!(reader.sign(index - 1), b'{' | b',' | b']') {
+                // `#[default]` is one attribute token, and more of them when it has strings in it.
+                let attribute = |at| reader.kind(at) == Some(Kind::Attribute);
+                let starts = matches!(reader.sign(index - 1), b'{' | b',' | b']') || attribute(index - 1);
+
+                if starts && reader.is_name(index) && !attribute(index) {
                     reader.add_member(index, DefKind::Constant, &inner);
                 }
 

@@ -193,12 +193,11 @@ impl Search<'_> {
             }
             Family::Php => {
                 let name = import.module.rsplit('\\').next()?;
-                let target = Source::load(&resolve::php_class(self.project, file, &import.module)?)?;
-                Some(
-                    target
-                        .exported(name)
-                        .map_or_else(|| target.start(), |decl| target.location(decl)),
-                )
+                let path = resolve::php_class(self.project, file, &import.module)?;
+                self.with_file(&path, |target| {
+                    let found = target.exported(name).map(|decl| target.location(decl));
+                    Some(found.unwrap_or_else(|| target.start()))
+                })
             }
             Family::Python => {
                 let module = resolve::python_module(self.project, file, &import.module);
@@ -221,14 +220,11 @@ impl Search<'_> {
                 match rest.as_slice() {
                     [] => Some(file_start(&target)),
                     [name] => self.exported(&target, name, trail),
-                    [.., owner, name] => {
-                        let target = Source::load(&target)?;
-                        let found = target
-                            .members(name, Some(owner))
-                            .next()
-                            .map(|decl| target.location(decl));
-                        found.or_else(|| target.exported(name).map(|decl| target.location(decl)))
-                    }
+                    [.., owner, name] => self.with_file(&target, |target| {
+                        let member = target.members(name, Some(owner)).next();
+                        let decl = member.or_else(|| target.exported(name))?;
+                        Some(target.location(decl))
+                    }),
                 }
             }
             Family::Go => {
@@ -245,18 +241,22 @@ impl Search<'_> {
             return None;
         }
 
-        let found = self.exported_new(path, name, trail);
+        let found = self.with_file(path, |target| self.exported_in(target, name, trail));
         trail.leave();
         found
     }
 
-    fn exported_new(&self, path: &Path, name: &str, trail: &mut Trail) -> Option<Location> {
-        let target = if path == self.source.path {
-            None
+    /// Calls `use_it` with the file at `path`. The file with the cursor has its unsaved text.
+    fn with_file<T>(&self, path: &Path, use_it: impl FnOnce(&Source) -> Option<T>) -> Option<T> {
+        if path == self.source.path {
+            use_it(self.source)
         } else {
-            Some(Source::load(path)?)
-        };
-        let target = target.as_ref().unwrap_or(self.source);
+            use_it(&Source::load(path)?)
+        }
+    }
+
+    fn exported_in(&self, target: &Source, name: &str, trail: &mut Trail) -> Option<Location> {
+        let path = &target.path;
         let mut original = name;
         let exports = &target.parsed.exports;
         let export = exports.iter().find(|export| export.name.as_deref() == Some(name));

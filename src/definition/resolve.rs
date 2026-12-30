@@ -407,13 +407,18 @@ pub fn python_module(project: &Project, file: &Path, module: &str) -> Option<Pat
 
     let guess = |folder: &Path| {
         let path = folder.join(&path);
+        // `from . import x` names a folder only, and no extension goes on that.
+        let module = |extension| (!name.is_empty()).then(|| path.with_extension(extension));
         let candidates = [
-            path.with_extension("py"),
-            path.join("__init__.py"),
-            path.with_extension("pyi"),
-            path.join("__init__.pyi"),
+            module("py"),
+            Some(path.join("__init__.py")),
+            module("pyi"),
+            Some(path.join("__init__.pyi")),
         ];
-        candidates.iter().find_map(|path| project.file(path))
+        candidates
+            .into_iter()
+            .flatten()
+            .find_map(|path| project.file(&path))
     };
 
     if dots > 0 {
