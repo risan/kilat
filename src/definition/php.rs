@@ -43,7 +43,7 @@ pub fn parse(reader: &mut Reader) {
         match reader.word(index) {
             "namespace" if reader.is_name(index + 1) => {
                 let (name, _) = qualified(reader, index + 1);
-                reader.out.namespace = name;
+                reader.out.namespace = name.to_owned();
             }
             "use" if !class && !reader.is(index + 1, b'(') => {
                 // The `function` in `use function a\b` defines nothing.
@@ -76,21 +76,10 @@ pub fn parse(reader: &mut Reader) {
     }
 }
 
-/// `App\Models\User`, and the index after it.
-pub fn qualified(reader: &Reader, start: usize) -> (String, usize) {
-    let mut index = start;
-
-    while reader.is(index, b'\\') || reader.is_name(index) && (index == start || reader.is(index - 1, b'\\'))
-    {
-        index += 1;
-    }
-
-    let name = if index > start {
-        &reader.text[reader.span(start, index - 1)]
-    } else {
-        ""
-    };
-    (name.trim_matches('\\').to_owned(), index)
+/// `App\Models\User` without a backslash at its ends, and the index after it.
+fn qualified<'a>(reader: &Reader<'a>, start: usize) -> (&'a str, usize) {
+    let (name, after) = reader.path(start, b'\\');
+    (name.trim_matches('\\'), after)
 }
 
 /// `use A\B;`, `use A\B as C;`, `use A\{B, C as D};` and `use function A\b;`
@@ -119,7 +108,7 @@ fn imports(reader: &mut Reader, keyword: usize) -> usize {
             return index;
         }
 
-        index = import(reader, after, &name, &place);
+        index = import(reader, after, name, &place);
 
         if !reader.is(index, b',') {
             return index;

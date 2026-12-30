@@ -24,7 +24,8 @@ pub fn detect(path: &Path, first_line: &str) -> Lang {
 
 fn by_name(name: &str) -> Option<Lang> {
     let lang = match name {
-        "dockerfile" | "containerfile" | "makefile" | "gnumakefile" | "justfile" | "procfile" => Lang::Shell,
+        "dockerfile" | "containerfile" => Lang::Dockerfile,
+        "makefile" | "gnumakefile" | "justfile" | "procfile" => Lang::Shell,
         ".gitignore" | ".dockerignore" | ".npmignore" | ".prettierignore" | ".eslintignore" | ".ignore" => {
             Lang::Shell
         }
@@ -39,7 +40,8 @@ fn by_name(name: &str) -> Option<Lang> {
         "go.mod" | "go.work" => Lang::Go,
         "artisan" => Lang::Php,
         _ if name.starts_with(".env.") => Lang::Toml,
-        _ if name.starts_with("dockerfile.") => Lang::Shell,
+        _ if name.starts_with("dockerfile.") => Lang::Dockerfile,
+        "gemfile" | "rakefile" | "podfile" | "vagrantfile" => Lang::Ruby,
         _ => return None,
     };
 
@@ -66,7 +68,21 @@ fn by_extension(extension: &str) -> Option<Lang> {
         }
         "yaml" | "yml" => Lang::Yaml,
         "toml" | "ini" | "cfg" | "conf" | "properties" | "env" | "service" | "desktop" => Lang::Toml,
-        "sh" | "bash" | "zsh" | "ksh" | "fish" | "mk" | "dockerfile" => Lang::Shell,
+        "sh" | "bash" | "zsh" | "ksh" | "fish" | "mk" => Lang::Shell,
+        "c" => Lang::C,
+        "h" | "cpp" | "cc" | "cxx" | "hpp" | "hh" | "hxx" | "ino" | "m" | "mm" => Lang::Cpp,
+        "cs" | "csx" => Lang::CSharp,
+        "java" => Lang::Java,
+        "kt" | "kts" => Lang::Kotlin,
+        "swift" => Lang::Swift,
+        "dart" => Lang::Dart,
+        "rb" | "rake" | "gemspec" => Lang::Ruby,
+        "lua" => Lang::Lua,
+        "ps1" | "psm1" | "psd1" => Lang::PowerShell,
+        "bat" | "cmd" => Lang::Batch,
+        "dockerfile" => Lang::Dockerfile,
+        "tf" | "tfvars" | "hcl" => Lang::Terraform,
+        "diff" | "patch" => Lang::Diff,
         "sql" | "ddl" | "psql" => Lang::Sql,
         "xml" | "svg" | "xsd" | "xsl" | "xslt" | "xaml" | "csproj" | "vbproj" | "props" | "targets"
         | "plist" | "rss" | "atom" | "wsdl" | "resx" | "manifest" => Lang::Xml,
@@ -109,6 +125,9 @@ fn by_first_line(first_line: &str) -> Lang {
         "deno" | "bun" | "tsx" | "ts-node" => Lang::TypeScript,
         "python" | "pypy" => Lang::Python,
         "php" => Lang::Php,
+        "ruby" => Lang::Ruby,
+        "lua" => Lang::Lua,
+        "pwsh" => Lang::PowerShell,
         _ => Lang::Plain,
     }
 }
@@ -125,6 +144,12 @@ pub fn by_tag(tag: &str) -> Lang {
         "python" | "python3" => Lang::Python,
         "shell" | "console" | "shellsession" | "make" => Lang::Shell,
         "blade" => Lang::Php,
+        "c++" => Lang::Cpp,
+        "csharp" | "c#" => Lang::CSharp,
+        "kotlin" => Lang::Kotlin,
+        "ruby" => Lang::Ruby,
+        "powershell" | "pwsh" => Lang::PowerShell,
+        "terraform" => Lang::Terraform,
         // A fence inside a Markdown fence would need a second level of line rules.
         "md" | "markdown" | "mdx" => Lang::Plain,
         _ => by_extension(&tag).unwrap_or(Lang::Plain),

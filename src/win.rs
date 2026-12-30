@@ -13,6 +13,7 @@ use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Graphics::Imaging::*;
+use windows::Win32::Security::Cryptography::{BCRYPT_SHA256_ALG_HANDLE, BCryptHash};
 use windows::Win32::System::Com::*;
 use windows::Win32::System::DataExchange::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -34,6 +35,7 @@ const WM_WAKE: u32 = WM_APP + 1;
 const TIMER_BLINK: usize = 1;
 const TIMER_TOAST: usize = 2;
 const TIMER_DRAG: usize = 3;
+const TIMER_TIP: usize = 4;
 /// Marks a WM_COPYDATA message with paths from a second start of Kilat.
 const COPY_PATHS: usize = 0x4B49_4C41;
 
@@ -60,6 +62,10 @@ impl Window {
     #[cfg(feature = "script")]
     pub fn none() -> Self {
         Self { hwnd: 0 }
+    }
+
+    pub fn is_script(&self) -> bool {
+        self.hwnd == 0
     }
 
     fn handle(&self) -> Option<HWND> {
@@ -148,6 +154,19 @@ impl Window {
                 time => time,
             };
             unsafe { SetTimer(Some(hwnd), TIMER_BLINK, time, None) };
+        }
+    }
+
+    /// Counts the time until the thing under the mouse is explained, or stops that.
+    pub fn set_tip_timer(&self, on: bool) {
+        if let Some(hwnd) = self.handle() {
+            unsafe {
+                if on {
+                    SetTimer(Some(hwnd), TIMER_TIP, 500, None);
+                } else {
+                    let _ = KillTimer(Some(hwnd), TIMER_TIP);
+                }
+            }
         }
     }
 
@@ -310,6 +329,44 @@ impl Window {
         }
     }
 
+    /// Network and WSL folders have no Recycle Bin.
+    pub fn can_recycle(path: &Path) -> bool {
+        !path.as_os_str().encode_wide().take(2).eq([b'\\' as u16; 2])
+    }
+
+    /// Moves a file or folder to the Recycle Bin, or deletes it where there is none. Works from any thread.
+    pub fn delete(&self, path: &Path) -> anyhow::Result<()> {
+        // Tests leave nothing in the Recycle Bin.
+        if self.is_script() || !Self::can_recycle(path) {
+            if std::fs::symlink_metadata(path)?.is_dir() {
+                std::fs::remove_dir_all(path)?;
+            } else {
+                std::fs::remove_file(path)?;
+            }
+
+            return Ok(());
+        }
+
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            let work: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_INPROC_SERVER)?;
+            // Windows itself asks when it cannot use the Recycle Bin, for example on a USB stick.
+            let flags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_WANTNUKEWARNING | FOF_SILENT;
+            work.SetOperationFlags(flags)?;
+
+            if let Some(hwnd) = self.handle() {
+                work.SetOwnerWindow(hwnd)?;
+            }
+
+            let item: IShellItem = SHCreateItemFromParsingName(&HSTRING::from(path), None)?;
+            work.DeleteItem(&item, None)?;
+            work.PerformOperations()?;
+            anyhow::ensure!(!work.GetAnyOperationsAborted()?.as_bool(), "Windows stopped it.");
+        }
+
+        Ok(())
+    }
+
     /// Opens a web or mail link. Links to programs and files in a document are ignored.
     pub fn open_link(&self, link: &str) {
         let lower = link.to_ascii_lowercase();
@@ -438,6 +495,13 @@ fn point(lparam: LPARAM) -> (i32, i32) {
     (lparam.0 as i16 as i32, (lparam.0 >> 16) as i16 as i32)
 }
 
+pub fn sha256(bytes: &[u8]) -> Result<String> {
+    let mut hash = [0; 32];
+    unsafe { BCryptHash(BCRYPT_SHA256_ALG_HANDLE, None, bytes, &mut hash) }.ok()?;
+
+    Ok(hash.iter().map(|b| format!("{b:02x}")).collect())
+}
+
 /// Gives the paths to a running Kilat. True when there is one.
 pub fn hand_over(paths: &[PathBuf]) -> bool {
     unsafe {
@@ -552,9 +616,19 @@ pub fn run(settings: Settings, paths: Vec<PathBuf>) -> anyhow::Result<()> {
             },
         );
         let _ = UpdateWindow(hwnd);
-        with_app(|app| app.window.restart_blink());
+        with_app(|app| {
+            app.window.restart_blink();
+            app.check_for_update(false);
+        });
+        std::thread::spawn(crate::update::clean_up);
 
         message_loop(hwnd);
+        crate::update::stop();
+
+        if let Some(exe) = with_app(|app| app.restart.take().filter(|_| app.restarts)).flatten() {
+            // Another window may still be open, and it is the old version.
+            std::process::Command::new(exe).arg("--new-window").spawn()?;
+        }
     }
 
     Ok(())
@@ -583,7 +657,7 @@ pub fn start(app: &mut App, paths: Vec<PathBuf>) {
     }
 
     for path in paths {
-        app.open(&path, None);
+        app.open_argument(&path);
     }
 }
 
@@ -864,7 +938,10 @@ fn handle(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
         }
         WM_ACTIVATEAPP => {
             if wparam.0 != 0 {
-                with_app(|app| app.check_disk());
+                with_app(|app| {
+                    app.check_disk();
+                    app.check_for_update(false);
+                });
             }
 
             done
@@ -925,6 +1002,11 @@ fn handle(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
             }
 
             with_app(|app| app.mouse_up(x, y));
+            done
+        }
+        WM_RBUTTONUP => {
+            let (x, y) = point(lparam);
+            with_app(|app| app.right_click(x, y));
             done
         }
         WM_MBUTTONUP => {
@@ -1009,6 +1091,13 @@ fn handle(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
             // Windows then tells the user that Kilat still has something open.
             LRESULT((ready == Some(true)) as isize)
         }
+        WM_ENDSESSION => {
+            if wparam.0 != 0 {
+                crate::update::stop();
+            }
+
+            done
+        }
         WM_CLOSE => {
             let quit = with_app(|app| {
                 if !app.quit {
@@ -1051,6 +1140,10 @@ fn timer(hwnd: HWND, id: usize) {
         TIMER_TOAST => {
             let _ = unsafe { KillTimer(Some(hwnd), TIMER_TOAST) };
             with_app(|app| app.toast_timeout());
+        }
+        TIMER_TIP => {
+            let _ = unsafe { KillTimer(Some(hwnd), TIMER_TIP) };
+            with_app(|app| app.show_tip());
         }
         // Keeps scrolling while the mouse is held outside of the text.
         TIMER_DRAG => {

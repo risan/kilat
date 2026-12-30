@@ -1,7 +1,7 @@
 //! Runs the real program without a window, for tests and screenshots. Each line of the script is
 //! one step: `open path`, `key ctrl+p`, `type text`, `click x y [ctrl]`, `shot file.bmp`, ...
 
-use crate::app::App;
+use crate::app::{Action, App, COMMANDS, Msg};
 use crate::settings::Settings;
 use crate::ui::Mods;
 use crate::win::Window;
@@ -13,14 +13,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::*;
 
 pub fn run(script: &Path) -> Result<()> {
     let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
-    let mut app = App::new(
-        Window::none(),
-        Settings {
-            theme: "dark".into(),
-            ..Settings::default()
-        },
-        1.25,
-    )?;
+    let mut settings = Settings::default();
+    settings.theme = "dark".into();
+    let mut app = App::new(Window::none(), settings, 1.25)?;
     app.resize(1500, 940);
     let folder = script.parent().unwrap_or(Path::new("."));
 
@@ -65,6 +60,27 @@ fn step(app: &mut App, line: &str, folder: &Path) -> Result<()> {
             app.window
                 .set_clipboard(&rest.replace("\\n", "\n").replace("\\t", "\t"));
             app.run(crate::app::Cmd::Paste);
+        }
+        // A command by its name in the palette.
+        "run" => {
+            let cmd = COMMANDS.iter().find(|c| c.1 == rest);
+            app.run(cmd.context("no such command")?.0);
+        }
+        // The answer of GitHub to a user who asked for the newest version.
+        "newest" => {
+            let release = crate::update::parse(&format!("{rest} {}", "0".repeat(64)));
+            let release = release.context("not a version");
+            app.proxy.send(Msg::Latest(true, release));
+        }
+        "right-click" => {
+            let (x, y) = pair(rest)?;
+            app.right_click(x, y);
+        }
+        // Chooses in the open context menu.
+        "menu" => {
+            let menu = app.menu.as_ref().context("no menu is open")?;
+            let row = menu.find(rest).context("the menu does not have this")?;
+            app.act(Action::MenuRow(row));
         }
         "move" | "click" | "down" | "up" => {
             let parts: Vec<&str> = rest.split(' ').collect();
@@ -135,7 +151,22 @@ fn step(app: &mut App, line: &str, folder: &Path) -> Result<()> {
                 app.sidebar.summary()
             );
         }
-        "check-disk" => app.check_disk(),
+        "check-disk" => {
+            app.check_disk();
+            settle(app, Duration::ZERO)?;
+        }
+        "expect-found" => {
+            let summary = app.sidebar.summary();
+
+            if summary != rest {
+                bail!("the search says {summary:?}");
+            }
+        }
+        "expect-gone" => {
+            if folder.join(rest).exists() {
+                bail!("it is still there");
+            }
+        }
         "expect-title" => {
             let title = app.tab().map(|t| t.title.clone()).unwrap_or_default();
 
@@ -296,6 +327,8 @@ fn parse_key(text: &str) -> Result<(VIRTUAL_KEY, Mods)> {
             "end" => key = VK_END,
             "pgdn" => key = VK_NEXT,
             "/" => key = VK_OEM_2,
+            "\\" => key = VK_OEM_5,
+            "menu" => key = VK_APPS,
             f if f.len() > 1 && f.starts_with('f') => key = VIRTUAL_KEY(VK_F1.0 + f[1..].parse::<u16>()? - 1),
             c if c.len() == 1 => key = VIRTUAL_KEY(c.to_ascii_uppercase().as_bytes()[0] as u16),
             _ => bail!("unknown key {part}"),

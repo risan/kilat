@@ -3,7 +3,7 @@ write app/two.txt é needle here\n
 folder app
 search needle
 settle
-click 100 170
+click 100 227
 settle
 expect-title one.txt
 expect-line 2
@@ -15,6 +15,6 @@ write other/three.txt nothing\n
 search needle
 folder other
 settle
-click 100 170
+click 100 227
 settle
 expect-title one.txt

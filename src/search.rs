@@ -1,12 +1,15 @@
 //! Project-wide search, the file list and fuzzy matching.
 
-use crate::files::wsl_path;
-use crate::{buffer, git};
+use crate::buffer::{self, Buffer, Edit};
+use crate::files::{self, Expect, Stamp, wsl_path};
+use crate::git;
+use ignore::overrides::{Override, OverrideBuilder};
 use ignore::{WalkBuilder, WalkState};
 use regex::bytes::{Regex, RegexBuilder};
 use regex_syntax::hir::{Hir, HirKind};
+use std::collections::HashMap;
 use std::fs::File;
-use std::io::Read;
+use std::io::{self, Read};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -17,6 +20,19 @@ const MAX_FILE: u64 = 20 << 20;
 pub const MAX_MATCHES: usize = 20_000;
 const MAX_IN_FILE: usize = 1000;
 pub const MAX_FILES: usize = 500_000;
+const MAX_PATTERN: usize = 20 << 20;
+/// The most text after a replacement.
+const MAX_REPLACED: usize = 256 << 20;
+/// With more matches than this, a replacement becomes one large edit. Many small ones need far more
+/// memory than the text.
+const MANY_EDITS: usize = 20_000;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SearchOption {
+    Case,
+    Word,
+    Regex,
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Query {
@@ -24,9 +40,59 @@ pub struct Query {
     pub case: bool,
     pub word: bool,
     pub regex: bool,
+    /// Patterns for the files to search, such as `*.ts, src, !dist`. Empty for all files.
+    pub files: String,
 }
 
 impl Query {
+    pub fn toggle(&mut self, option: SearchOption) {
+        let flag = match option {
+            SearchOption::Case => &mut self.case,
+            SearchOption::Word => &mut self.word,
+            SearchOption::Regex => &mut self.regex,
+        };
+        *flag = !*flag;
+    }
+
+    /// Tells which files fit `files`.
+    fn filter(&self, root: &Path) -> Result<Override, ignore::Error> {
+        let mut patterns: Vec<&str> = self
+            .files
+            .split(',')
+            .map(str::trim)
+            .filter(|p| !p.trim_start_matches('!').is_empty())
+            .collect();
+        // The last one that fits decides, so a file that is left out stays out.
+        patterns.sort_by_key(|p| p.starts_with('!'));
+        let mut builder = OverrideBuilder::new(root);
+        builder.case_insensitive(true)?;
+
+        for pattern in patterns {
+            let pattern = pattern.replace('\\', "/");
+            let (not, name) = match pattern.strip_prefix('!') {
+                Some(name) => ("!", name),
+                None => ("", pattern.as_str()),
+            };
+            let name = name.trim_start_matches("./").trim_end_matches('/');
+
+            if name.is_empty() {
+                return Err(ignore::Error::Glob {
+                    glob: Some(pattern.clone()),
+                    err: "it names no file".to_owned(),
+                });
+            }
+
+            // At the start of a line it would be a comment.
+            let name = &name.replace('#', "\\#");
+            builder.add(&format!("{not}{name}"))?;
+            // A folder stands for everything in it, and without a slash it may be anywhere.
+            let anywhere = if name.contains('/') { "" } else { "**/" };
+            builder.add(&format!("{not}{anywhere}{name}/**"))?;
+        }
+
+        builder.build()
+    }
+
     pub fn pattern(&self) -> String {
         let text = if self.regex {
             self.text.clone()
@@ -77,7 +143,14 @@ impl Query {
     }
 
     fn compile(&self) -> Result<Regex, regex::Error> {
-        RegexBuilder::new(&self.pattern()).size_limit(20 << 20).build()
+        RegexBuilder::new(&self.pattern()).size_limit(MAX_PATTERN).build()
+    }
+
+    /// The pattern for text in memory.
+    pub fn compile_for_text(&self) -> Result<regex::Regex, regex::Error> {
+        regex::RegexBuilder::new(&self.pattern())
+            .size_limit(MAX_PATTERN)
+            .build()
     }
 }
 
@@ -196,20 +269,28 @@ impl Drop for Batch<'_> {
 pub fn search(
     root: &Path,
     query: &Query,
+    unsaved: &HashMap<PathBuf, String>,
     cancel: &AtomicBool,
     found: &(dyn Fn(FileMatches) + Sync),
 ) -> Result<(), String> {
     let pattern = query
         .compile()
         .map_err(|_| "This is not a valid pattern.".to_owned())?;
+    let filter = query
+        .filter(root)
+        .map_err(|_| "The file filter is not valid.".to_owned())?;
     let total = AtomicUsize::new(0);
     let done = || cancel.load(Ordering::Relaxed) || total.load(Ordering::Relaxed) >= MAX_MATCHES;
     let check = |path: &Path, bytes: &mut Vec<u8>, pattern: &Regex| {
-        if !read(path, bytes) {
+        if filter.matched(path, false).is_ignore() {
             return;
         }
 
-        let (matches, cut) = search_bytes(pattern, bytes);
+        let (matches, cut) = match unsaved.get(path) {
+            Some(text) => search_bytes(pattern, text.as_bytes()),
+            None if read(path, bytes) => search_bytes(pattern, bytes),
+            None => return,
+        };
 
         if !matches.is_empty() {
             total.fetch_add(matches.len(), Ordering::Relaxed);
@@ -402,6 +483,179 @@ fn wsl_paths(output: &[u8]) -> impl Iterator<Item = &str> {
         .filter(|p| !p.is_empty() && !p.contains('\\'))
 }
 
+/// The matches inside of a part of the text. The pattern sees the text around that part too.
+pub fn find_in<'a>(
+    pattern: &'a regex::Regex,
+    text: &'a str,
+    within: Range<usize>,
+) -> impl Iterator<Item = Range<usize>> + 'a {
+    let mut at = within.start;
+
+    std::iter::from_fn(move || {
+        loop {
+            let found = pattern.find_at(text, at)?.range();
+
+            if found.end > within.end {
+                return None;
+            }
+
+            if found.is_empty() {
+                at = found.end + text[found.end..].chars().next()?.len_utf8();
+                continue;
+            }
+
+            at = found.end;
+
+            return Some(found);
+        }
+    })
+}
+
+/// Makes the new text for each match of a pattern.
+pub struct Replacer {
+    pub pattern: regex::Regex,
+    pub with: String,
+    /// `$1` and `\n` in the new text have their meaning, for a regular expression.
+    pub expand: bool,
+}
+
+impl Replacer {
+    /// The edits for all matches in a part of the text, and the number of matches. None when the text
+    /// would become too large.
+    pub fn edits(&self, text: &str, eol: &str, within: Range<usize>) -> Option<(Vec<Edit>, usize)> {
+        let with = if self.expand {
+            unescape(&self.with).replace('\n', eol)
+        } else {
+            self.with.clone()
+        };
+        let groups = if self.expand { with.matches('$').count() } else { 0 };
+        let mut edits: Vec<Edit> = Vec::new();
+        let mut count = 0;
+        let mut size = text.len();
+
+        for range in find_in(&self.pattern, text, within) {
+            // The most that the new text can be, before it takes any memory.
+            if size - range.len() + with.len() + groups * range.len() > MAX_REPLACED {
+                return None;
+            }
+
+            let mut new = String::new();
+
+            if self.expand {
+                self.pattern
+                    .captures_at(text, range.start)?
+                    .expand(&with, &mut new);
+            } else {
+                new.push_str(&with);
+            }
+
+            size = size - range.len() + new.len();
+            count += 1;
+
+            if edits.len() == MANY_EDITS {
+                edits = vec![join_edits(&edits, text)];
+            }
+
+            match edits.as_mut_slice() {
+                [all] if count > MANY_EDITS => {
+                    all.text.push_str(&text[all.range.end..range.start]);
+                    all.text.push_str(&new);
+                    all.range.end = range.end;
+                }
+                _ => edits.push(Edit { range, text: new }),
+            }
+        }
+
+        Some((edits, count))
+    }
+}
+
+/// One edit that does the same as all of them.
+fn join_edits(edits: &[Edit], text: &str) -> Edit {
+    let mut all = Edit {
+        range: edits[0].range.start..edits[0].range.start,
+        text: String::new(),
+    };
+
+    for edit in edits {
+        all.text.push_str(&text[all.range.end..edit.range.start]);
+        all.text.push_str(&edit.text);
+        all.range.end = edit.range.end;
+    }
+
+    all
+}
+
+/// A replacement in many files. It changes exactly the matches that a search has shown.
+pub struct Plan {
+    pattern: Regex,
+    replacer: Replacer,
+    pub files: Vec<FileMatches>,
+}
+
+impl Plan {
+    /// None when the pattern does not work for a replacement.
+    pub fn new(query: &Query, with: String, files: Vec<FileMatches>) -> Option<Self> {
+        Some(Self {
+            pattern: query.compile().ok()?,
+            replacer: Replacer {
+                pattern: query.compile_for_text().ok()?,
+                with,
+                expand: query.regex,
+            },
+            files,
+        })
+    }
+
+    pub fn edits(&self, text: &str, eol: &str, shown: &FileMatches) -> io::Result<Vec<Edit>> {
+        let (matches, cut) = search_bytes(&self.pattern, text.as_bytes());
+
+        if cut || matches != shown.matches {
+            return Err(io::Error::other("The file changed after the search."));
+        }
+
+        match self.replacer.edits(text, eol, 0..text.len()) {
+            Some((edits, count)) if count == matches.len() => Ok(edits),
+            _ => Err(io::Error::other("The file is too large.")),
+        }
+    }
+
+    pub fn replace_in_file(&self, shown: &FileMatches) -> io::Result<()> {
+        let file = File::open(&shown.path)?;
+        let stamp = Stamp::from_metadata(&file.metadata()?);
+        let bytes = files::read_limited(file, MAX_FILE)?;
+        let bytes = bytes.ok_or_else(|| io::Error::other("The file is too large."))?;
+        let (mut buffer, _) = Buffer::from_bytes(&bytes, &shown.path)
+            .ok_or_else(|| io::Error::other("This is not a text file."))?;
+        let edits = self.edits(&buffer.text(), buffer.eol, shown)?;
+        buffer.apply_around(edits);
+        buffer.save(&shown.path, Expect::Version(stamp), false)?;
+
+        Ok(())
+    }
+}
+
+fn unescape(text: &str) -> String {
+    let mut out = String::new();
+    let mut chars = text.chars();
+
+    while let Some(c) = chars.next() {
+        match (c, chars.as_str().chars().next()) {
+            ('\\', Some(next @ ('n' | 't' | '\\'))) => {
+                chars.next();
+                out.push(match next {
+                    'n' => '\n',
+                    't' => '\t',
+                    _ => '\\',
+                });
+            }
+            _ => out.push(c),
+        }
+    }
+
+    out
+}
+
 /// Reads a text file into `bytes`. False for binary files and files that are too large.
 fn read(path: &Path, bytes: &mut Vec<u8>) -> bool {
     bytes.clear();
@@ -512,6 +766,24 @@ fn preview(line: &[u8], range: Range<usize>) -> (String, Range<usize>) {
     let at = place(before.len())..place(before.len() + hit.len());
 
     (text, at)
+}
+
+/// Splits `name:line:column`, with a line and a column that count from 1. Both are optional.
+pub fn split_place(text: &str) -> (&str, Option<(usize, usize)>) {
+    let number = |text: &str| text.parse::<usize>().ok().filter(|n| *n > 0);
+    let Some((rest, last)) = text.trim().rsplit_once(':') else {
+        return (text, None);
+    };
+
+    let Some(last) = number(last) else {
+        // Still being typed: `name:`.
+        return (if last.is_empty() { rest } else { text }, None);
+    };
+
+    match rest.rsplit_once(':').map(|(name, line)| (name, number(line))) {
+        Some((name, Some(line))) => (name, Some((line, last))),
+        _ => (rest, Some((last, 1))),
+    }
 }
 
 /// Scores how well `query` fits `text`, where the letters must appear in order. Higher is better.
@@ -668,7 +940,7 @@ mod tests {
 
     fn run(dir: &Path, query: Query) -> Vec<(String, usize, Range<usize>)> {
         let found = Mutex::new(Vec::new());
-        search(dir, &query, &AtomicBool::new(false), &|file| {
+        search(dir, &query, &HashMap::new(), &AtomicBool::new(false), &|file| {
             let name = file.path.file_name().unwrap().to_str().unwrap().to_owned();
             found
                 .lock()
@@ -720,6 +992,165 @@ mod tests {
             [".gitignore", "src/a.js", "src/deep/b.js", "src/image.bin"]
         );
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_filter_picks_the_files() {
+        let dir = project("filter");
+        std::fs::create_dir_all(dir.join("src/dist")).unwrap();
+        std::fs::write(dir.join("src/dist/c.js"), "needle").unwrap();
+        std::fs::write(dir.join("d.TS"), "needle").unwrap();
+        let names = |files: &str| {
+            let query = Query {
+                text: "needle".into(),
+                files: files.into(),
+                ..Default::default()
+            };
+            let mut names: Vec<_> = run(&dir, query).into_iter().map(|f| f.0).collect();
+            names.dedup();
+
+            names.join(" ")
+        };
+        assert_eq!(names(" "), "a.js b.js c.js d.TS");
+        // An ignored folder stays ignored.
+        assert_eq!(names("*.js"), "a.js b.js c.js");
+        assert_eq!(names("*.ts,"), "d.TS");
+        assert_eq!(names("!dist, src"), "a.js b.js");
+        assert_eq!(names("src/deep/, d.ts"), "b.js d.TS");
+        assert_eq!(names("deep"), "b.js");
+        assert_eq!(names("!*.js"), "d.TS");
+        // It is no comment, which would lift the filter.
+        assert_eq!(names("#notes"), "");
+        assert_eq!(names("!#notes, *.ts"), "d.TS");
+
+        for files in ["{a", "/", "src, ./"] {
+            let wrong = Query {
+                files: files.into(),
+                ..Default::default()
+            };
+            assert!(search(&dir, &wrong, &HashMap::new(), &AtomicBool::new(false), &|_| ()).is_err());
+        }
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn replaces_in_a_file_and_keeps_its_format() {
+        let dir = project("replace");
+        let path = dir.join("a.txt");
+        let query = Query {
+            text: r"(\w+)=(\w+)".into(),
+            regex: true,
+            ..Default::default()
+        };
+        let found = |query: &Query| {
+            let files = Mutex::new(Vec::new());
+            let add = |file| files.lock().unwrap().push(file);
+            search(&dir, query, &HashMap::new(), &AtomicBool::new(false), &add).unwrap();
+            files.into_inner().unwrap()
+        };
+        let replace = |query: &Query, with: &str| {
+            let plan = Plan::new(query, with.into(), found(query)).unwrap();
+            plan.replace_in_file(&plan.files[0])
+        };
+        std::fs::write(&path, b"\xE9 a=b\r\nc=d\r\n").unwrap();
+        replace(&query, r"$2\n$1").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"\xE9 b\r\na\r\nd\r\nc\r\n");
+
+        std::fs::write(&path, "a=b").unwrap();
+        let plain = Query {
+            text: "a=b".into(),
+            ..Default::default()
+        };
+        replace(&plain, r"$2\n$1").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), br"$2\n$1");
+
+        // A character that the file cannot hold leaves it as it is.
+        std::fs::write(&path, b"\xE9 a=b").unwrap();
+        assert!(replace(&plain, "\u{4e00}").is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"\xE9 a=b");
+
+        // Another program changed the file after the search.
+        std::fs::write(&path, "a=b").unwrap();
+        let plan = Plan::new(&plain, "x".into(), found(&plain)).unwrap();
+        std::fs::write(&path, "a=b a=b").unwrap();
+        assert!(plan.replace_in_file(&plan.files[0]).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"a=b a=b");
+
+        // The list shows only the first 1000.
+        std::fs::write(&path, "a=b\n".repeat(MAX_IN_FILE + 1)).unwrap();
+        assert!(replace(&plain, "x").is_err());
+
+        let bytes_only = Query {
+            text: r"(?-u:\xE9)".into(),
+            regex: true,
+            ..Default::default()
+        };
+        assert!(Plan::new(&bytes_only, String::new(), Vec::new()).is_none());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn unsaved_text_counts_instead_of_the_file() {
+        let dir = project("unsaved");
+        let path = dir.join("a.txt");
+        std::fs::write(&path, "old old").unwrap();
+        let unsaved = HashMap::from([(path, "new".to_owned())]);
+
+        for (text, matches) in [("old", 0), ("new", 1)] {
+            let query = Query {
+                text: text.into(),
+                ..Default::default()
+            };
+            let count = AtomicUsize::new(0);
+            let add = |file: FileMatches| {
+                count.fetch_add(file.matches.len(), Ordering::Relaxed);
+            };
+            search(&dir, &query, &unsaved, &AtomicBool::new(false), &add).unwrap();
+            assert_eq!(count.into_inner(), matches, "{text}");
+        }
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn many_matches_become_one_edit() {
+        let replacer = |pattern: &str, with: &str| Replacer {
+            pattern: regex::Regex::new(pattern).unwrap(),
+            with: with.into(),
+            expand: true,
+        };
+        let text = "ab".repeat(MANY_EDITS + 5);
+        let (edits, count) = replacer("a(b)", "$1-")
+            .edits(&text, "\n", 2..text.len() - 2)
+            .unwrap();
+        assert_eq!((edits.len(), count), (1, MANY_EDITS + 3));
+        assert_eq!(edits[0].range, 2..text.len() - 2);
+        assert_eq!(edits[0].text, "b-".repeat(MANY_EDITS + 3));
+
+        let (edits, _) = replacer("a", "").edits("xaa", "\n", 0..3).unwrap();
+        assert_eq!(edits.len(), 2);
+        // The new text would be far larger than the limit.
+        let large = "a".repeat(1 << 20);
+        assert!(
+            replacer("a+", &"$0".repeat(1000))
+                .edits(&large, "\n", 0..large.len())
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn a_part_of_the_text_is_searched_on_its_own() {
+        let find = |pattern: &str, text: &str, within| {
+            let pattern = regex::Regex::new(pattern).unwrap();
+            let found = find_in(&pattern, text, within);
+
+            found.map(|r| (r.start, r.end)).collect::<Vec<_>>()
+        };
+        assert_eq!(find("aa", "aaa", 1..3), [(1, 3)]);
+        assert_eq!(find("a", "aaa", 1..2), [(1, 2)]);
+        assert_eq!(find(r"\bb", "ab b", 1..4), [(3, 4)]);
+        assert_eq!(find("a*", "\u{e9}a\u{e9}", 0..5), [(2, 3)]);
     }
 
     #[test]
@@ -784,7 +1215,16 @@ mod tests {
             regex: true,
             ..Default::default()
         };
-        assert!(search(Path::new("."), &query, &AtomicBool::new(false), &|_| ()).is_err());
+        assert!(
+            search(
+                Path::new("."),
+                &query,
+                &HashMap::new(),
+                &AtomicBool::new(false),
+                &|_| ()
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -793,6 +1233,17 @@ mod tests {
         let (text, at) = preview(line.as_bytes(), 1000..1006);
         assert_eq!(&text[at], "needle");
         assert!(text.len() < 500 && text.starts_with('é'));
+    }
+
+    #[test]
+    fn a_name_may_end_with_a_place() {
+        assert_eq!(split_place("a.ts"), ("a.ts", None));
+        assert_eq!(split_place("a.ts:"), ("a.ts", None));
+        assert_eq!(split_place("a.ts:12"), ("a.ts", Some((12, 1))));
+        assert_eq!(split_place(r"C:\a.ts:12:3"), (r"C:\a.ts", Some((12, 3))));
+        assert_eq!(split_place(r"C:\a.ts"), (r"C:\a.ts", None));
+        assert_eq!(split_place(":7"), ("", Some((7, 1))));
+        assert_eq!(split_place("a:0"), ("a:0", None));
     }
 
     #[test]

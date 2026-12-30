@@ -52,9 +52,7 @@ impl Source {
 
     /// Reads a file from the disk, unless it is too big or not text.
     pub fn load(path: &Path) -> Option<Self> {
-        // Decoded like in the editor, so that the columns are the same.
-        let (text, _, _) = decode(&read(path)?)?;
-        Some(Self::from_text(path, text))
+        Some(Self::from_text(path, read_text(path)?))
     }
 
     pub fn from_text(path: &Path, text: String) -> Self {
@@ -181,20 +179,7 @@ impl Source {
     }
 
     pub fn location_at(&self, offset: usize, line: usize, kind: DefKind) -> Location {
-        let start = self.text[..offset].rfind('\n').map_or(0, |at| at + 1);
-        let end = self.text[offset..]
-            .find('\n')
-            .map_or(self.text.len(), |at| offset + at);
-        let preview = self.text[start..end].trim();
-        let preview = &preview[..preview.floor_char_boundary(MAX_PREVIEW)];
-
-        Location {
-            path: self.path.clone(),
-            line,
-            column: offset - start,
-            kind,
-            preview: preview.to_owned(),
-        }
+        location(&self.path, &self.text, offset, line, kind)
     }
 
     /// The first line, for an import that means the whole file.
@@ -247,6 +232,33 @@ pub fn read(path: &Path) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
+/// Decoded like in the editor, so that the columns are the same.
+fn read_text(path: &Path) -> Option<String> {
+    decode(&read(path)?).map(|(text, _, _)| text)
+}
+
+fn location(path: &Path, text: &str, offset: usize, line: usize, kind: DefKind) -> Location {
+    let start = text[..offset].rfind('\n').map_or(0, |at| at + 1);
+    let end = text[offset..].find('\n').map_or(text.len(), |at| offset + at);
+    let preview = text[start..end].trim();
+    let preview = &preview[..preview.floor_char_boundary(MAX_PREVIEW)];
+
+    Location {
+        path: path.to_owned(),
+        line,
+        column: offset - start,
+        kind,
+        preview: preview.to_owned(),
+    }
+}
+
+/// The first line of a file, for an import that means all of it. Lexing the file for that would be
+/// wasted.
+pub fn file_start(path: &Path) -> Location {
+    let text = read_text(path).unwrap_or_default();
+    location(path, &text, 0, 0, DefKind::Type)
+}
+
 /// `example.com/app/db` and `example.com/db/v2` are both `db`.
 fn package_name(path: &str) -> &str {
     let mut parts = path.rsplit('/');
@@ -262,7 +274,7 @@ fn package_name(path: &str) -> &str {
     }
 }
 
-fn parse(lang: Lang, text: &str, tokens: &[Token]) -> Parsed {
+pub fn parse(lang: Lang, text: &str, tokens: &[Token]) -> Parsed {
     let run = |tokens: &[Token], parse: fn(&mut Reader)| {
         let mut reader = Reader::new(text, tokens);
         parse(&mut reader);

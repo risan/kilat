@@ -66,6 +66,97 @@ pub fn is_conflict(error: &io::Error) -> bool {
     error.get_ref().is_some_and(|e| e.is::<Conflict>())
 }
 
+/// Tells whether a path still leads to the same thing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Identity {
+    is_folder: bool,
+    created: Option<SystemTime>,
+    /// A folder changes with everything in it, so this is for files only.
+    stamp: Option<Stamp>,
+}
+
+impl Identity {
+    /// Of the link itself when the path is one.
+    pub fn of(path: &Path) -> io::Result<Self> {
+        let meta = fs::symlink_metadata(path)?;
+
+        Ok(Self {
+            is_folder: meta.is_dir(),
+            created: meta.created().ok(),
+            stamp: Stamp::from_metadata(&meta).filter(|_| !meta.is_dir()),
+        })
+    }
+}
+
+/// True only when there is nothing: a folder that cannot be reached says nothing about its files.
+pub fn is_gone(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+}
+
+/// The path with the upper and lower case of the names on the disk. Links stay as they are.
+#[cfg(windows)]
+pub fn real_case(path: &Path) -> PathBuf {
+    let plain = |text: &str| text.replace('/', "\\").to_lowercase();
+
+    // Names in WSL differ when their case differs.
+    if wsl_path(path).is_none()
+        && let Ok(real) = fs::canonicalize(path)
+        && let (Some(old), Some(real)) = (path.to_str(), real.to_str())
+    {
+        let real = match real.strip_prefix(r"\\?\UNC\") {
+            Some(share) => format!(r"\\{share}"),
+            None => real.strip_prefix(r"\\?\").unwrap_or(real).to_owned(),
+        };
+
+        if plain(old) == plain(&real) {
+            return real.into();
+        }
+    }
+
+    path.to_owned()
+}
+
+#[cfg(not(windows))]
+pub fn real_case(path: &Path) -> PathBuf {
+    path.to_owned()
+}
+
+/// Gives a file or folder another name. An error when something with that name exists.
+pub fn rename(from: &Path, to: &Path) -> io::Result<()> {
+    let result = move_to_free(from, to);
+
+    if result
+        .as_ref()
+        .is_err_and(|e| e.kind() == io::ErrorKind::AlreadyExists)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "Something with this name exists already.",
+        ));
+    }
+
+    result
+}
+
+/// Windows checks and renames in one step. Another case of the same name is fine there.
+#[cfg(windows)]
+fn move_to_free(from: &Path, to: &Path) -> io::Result<()> {
+    use windows::Win32::Storage::FileSystem::{MOVE_FILE_FLAGS, MoveFileExW};
+    use windows::core::HSTRING;
+
+    unsafe { MoveFileExW(&HSTRING::from(from), &HSTRING::from(to), MOVE_FILE_FLAGS(0)) }
+        .map_err(|_| io::Error::last_os_error())
+}
+
+#[cfg(not(windows))]
+fn move_to_free(from: &Path, to: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(to) {
+        Ok(_) => Err(io::ErrorKind::AlreadyExists.into()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => fs::rename(from, to),
+        Err(error) => Err(error),
+    }
+}
+
 /// Writes a file so that a crash or a full disk leaves either the old or the new content.
 pub fn write(path: &Path, expect: Expect, bytes: &[u8]) -> io::Result<Option<Stamp>> {
     write_with(path, expect, |file| file.write_all(bytes))
@@ -331,6 +422,62 @@ mod tests {
         fs::create_dir_all(&path).unwrap();
 
         path
+    }
+
+    #[test]
+    fn a_rename_replaces_nothing() {
+        let dir = folder("rename");
+        let (a, b) = (dir.join("a"), dir.join("b"));
+        fs::write(&a, "a").unwrap();
+        fs::write(&b, "b").unwrap();
+        assert_eq!(rename(&a, &b).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&b).unwrap(), b"b");
+        rename(&a, &dir.join("A")).unwrap();
+        assert_eq!(fs::read(dir.join("A")).unwrap(), b"a");
+        assert!(rename(&dir.join("gone"), &dir.join("c")).is_err());
+
+        // A link does not count as the file that it leads to.
+        #[cfg(unix)]
+        {
+            let link = dir.join("link");
+            std::os::unix::fs::symlink(&b, &link).unwrap();
+            assert!(rename(&link, &b).is_err());
+            assert_eq!(fs::read(&b).unwrap(), b"b");
+        }
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_path_can_lead_to_something_else_later() {
+        let dir = folder("identity");
+        let path = dir.join("a");
+        assert!(is_gone(&path) && Identity::of(&path).is_err());
+        fs::write(&path, "a").unwrap();
+        let old = Identity::of(&path).unwrap();
+        assert_eq!(old, Identity::of(&path).unwrap());
+        fs::write(&path, "ab").unwrap();
+        assert_ne!(old, Identity::of(&path).unwrap());
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        assert!(!is_gone(&path));
+        let folder = Identity::of(&path).unwrap();
+        assert_ne!(old, folder);
+        fs::write(path.join("new"), "").unwrap();
+        assert_eq!(folder, Identity::of(&path).unwrap());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_path_gets_the_case_of_the_disk() {
+        let dir = folder("case");
+        let path = dir.join("One.TXT");
+        fs::write(&path, "").unwrap();
+        let wrong = path.to_str().unwrap().to_lowercase().replace('\\', "/");
+        assert!(real_case(Path::new(&wrong)).ends_with("One.TXT"));
+        assert_eq!(real_case(&dir.join("gone")), dir.join("gone"));
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

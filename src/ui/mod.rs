@@ -6,6 +6,7 @@ pub mod diff;
 pub mod doc;
 pub mod editor;
 pub mod grid;
+pub mod menu;
 pub mod palette;
 pub mod sidebar;
 
@@ -54,6 +55,8 @@ pub struct Ui {
     pub caret_rect: Rect,
     /// Something moves; draw the next frame too.
     pub animating: bool,
+    /// What the thing under the mouse is: its place and a short text.
+    pub tip: Option<(Rect, String)>,
     /// The time of the frame. All bands of a frame see the same time, so they fit together.
     pub now: Instant,
 }
@@ -79,6 +82,11 @@ impl Ui {
     pub fn code_font(&mut self) -> Font {
         self.text
             .font(Family::Mono, self.code_size * self.scale, false, false)
+    }
+
+    pub fn bold_code_font(&mut self) -> Font {
+        self.text
+            .font(Family::Mono, self.code_size * self.scale, true, false)
     }
 
     pub fn row_height(&mut self) -> i32 {
@@ -134,9 +142,14 @@ impl Ui {
         self.text.draw_icon(&mut self.canvas, rect, icon, px, color);
     }
 
-    /// A square button with an icon.
-    pub fn icon_button(&mut self, rect: Rect, icon: char, on: bool, action: Action) {
+    /// A square button with an icon. `tip` says what it does.
+    pub fn icon_button(&mut self, rect: Rect, icon: char, on: bool, action: Action, tip: &str) {
         let hovered = self.hit(rect, action, Cursor::Hand);
+
+        if hovered {
+            self.tip = Some((rect, tip.to_owned()));
+        }
+
         let theme = self.theme;
 
         if hovered || on {
@@ -341,14 +354,20 @@ impl Scroll {
                 continue;
             }
 
-            let size = (length * length / (length + max)).max(ui.px(28.0) as f64);
+            let size = (length * length / (length + max)).max(ui.px(crate::app::MIN_THUMB) as f64);
             let from = ((length - size) * (at / max)) as i32;
             let rect = if vertical {
                 Rect::new(view.right() - thick, view.y + from, thick, size as i32)
             } else {
                 Rect::new(view.x + from, view.bottom() - thick, size as i32, thick)
             };
-            let hovered = ui.hit(rect, action(vertical), Cursor::Arrow);
+            let track = if vertical {
+                Rect::new(rect.x, view.y, thick, view.h)
+            } else {
+                Rect::new(view.x, rect.y, view.w, thick)
+            };
+            ui.hit(track, action(vertical), Cursor::Arrow);
+            let hovered = ui.is_over(rect);
             let inset = if hovered { ui.px(2.0) } else { ui.px(3.0) };
             let thumb = rect.inset(inset);
             let color = ui.theme.scrollbar;
@@ -362,14 +381,41 @@ impl Scroll {
         }
     }
 
-    /// Moves the content while the user drags a thumb by `delta` pixels.
-    pub fn drag(&mut self, vertical: bool, delta: i32, thumb_min: i32) {
+    /// The largest position, and the length of the bar and of its thumb.
+    fn bar(&self, vertical: bool, thumb_min: i32) -> (f64, f64, f64) {
         let (max, length) = if vertical {
             (self.max_y, self.view.h as f64)
         } else {
             (self.max_x, self.view.w as f64)
         };
-        let size = (length * length / (length + max)).max(thumb_min as f64);
+
+        (
+            max,
+            length,
+            (length * length / (length + max)).max(thumb_min as f64),
+        )
+    }
+
+    /// A click on the bar next to the thumb brings the thumb there.
+    pub fn press(&mut self, vertical: bool, at: (i32, i32), thumb_min: i32) {
+        let (max, length, size) = self.bar(vertical, thumb_min);
+        let (at, now) = if vertical {
+            (at.1 - self.view.y, self.y)
+        } else {
+            (at.0 - self.view.x, self.x)
+        };
+        let from = (length - size) * (now / max.max(1.0));
+
+        if (from..from + size).contains(&(at as f64)) {
+            return;
+        }
+
+        self.drag(vertical, (at as f64 - from - size / 2.0) as i32, thumb_min);
+    }
+
+    /// Moves the content while the user drags a thumb by `delta` pixels.
+    pub fn drag(&mut self, vertical: bool, delta: i32, thumb_min: i32) {
+        let (max, length, size) = self.bar(vertical, thumb_min);
         let step = delta as f64 * max / (length - size).max(1.0);
 
         if vertical {
@@ -422,6 +468,16 @@ impl Input {
     pub fn select_all(&mut self) {
         self.anchor = 0;
         self.caret = self.text.len();
+    }
+
+    /// Selects a file name without its extension.
+    pub fn select_stem(&mut self) {
+        self.anchor = 0;
+        self.caret = self
+            .text
+            .rfind('.')
+            .filter(|at| *at > 0)
+            .unwrap_or(self.text.len());
     }
 
     pub fn move_to_end(&mut self) {

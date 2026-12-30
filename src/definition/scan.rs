@@ -49,7 +49,7 @@ pub fn scan(folder: &Path, query: &Query, dependencies: bool, cancel: &AtomicBoo
     let finder = memmem::Finder::new(needle);
     let found = Mutex::new(Vec::new());
     let look = |path: &Path| {
-        let candidates = search_file(path, query, &finder);
+        let candidates = search_file(folder, path, query, &finder);
 
         if !candidates.is_empty()
             && let Ok(mut found) = found.lock()
@@ -81,7 +81,7 @@ pub fn scan(folder: &Path, query: &Query, dependencies: bool, cancel: &AtomicBoo
         .require_git(false);
 
     if dependencies {
-        walk.standard_filters(false).max_filesize(Some(MAX_FILE));
+        walk.standard_filters(false);
     }
 
     walk.build_parallel().run(|| {
@@ -146,7 +146,7 @@ fn fits_language(query: &Query, lang: Lang) -> bool {
     }
 }
 
-fn search_file(path: &Path, query: &Query, finder: &memmem::Finder) -> Vec<Candidate> {
+fn search_file(folder: &Path, path: &Path, query: &Query, finder: &memmem::Finder) -> Vec<Candidate> {
     if !fits_language(query, Lang::detect(path, "")) {
         return Vec::new();
     }
@@ -178,19 +178,22 @@ fn search_file(path: &Path, query: &Query, finder: &memmem::Finder) -> Vec<Candi
     // A generated file may define a name thousands of times.
     found.sort_by_key(|(fit, decl)| (Reverse(*fit), decl.name.start));
     found.truncate(MAX_RESULTS);
+    // The folders above the searched one say nothing about this file.
+    let inside = path.strip_prefix(folder).unwrap_or(path);
+    let order = (is_secondary(inside), distance(path, query.from));
 
     found
         .into_iter()
         .map(|(fit, decl)| Candidate {
             location: source.location(decl),
             fit,
-            order: (is_secondary(path), distance(path, query.from)),
+            order,
         })
         .collect()
 }
 
 /// The text of a file that has the name. Most files are done without decoding.
-fn text_with(bytes: &[u8], finder: &memmem::Finder) -> Option<String> {
+pub fn text_with(bytes: &[u8], finder: &memmem::Finder) -> Option<String> {
     let wide = bytes.starts_with(&[0xff, 0xfe]) || bytes.starts_with(&[0xfe, 0xff]);
 
     if !wide && finder.needle().is_ascii() && finder.find(bytes).is_none() {
@@ -274,7 +277,7 @@ mod tests {
         };
         let count = |text: &str| {
             std::fs::write(&path, text).unwrap();
-            search_file(&path, &query, &memmem::Finder::new("target")).len()
+            search_file(Path::new(""), &path, &query, &memmem::Finder::new("target")).len()
         };
         let small = count("function target() {}");
         let big = count(&format!(

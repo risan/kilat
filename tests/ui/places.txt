@@ -1,0 +1,74 @@
+write app/one.txt a\nb\nc\nd\n
+write app/two.txt x\n
+write app/deep/one.txt e\n
+folder app
+settle
+key ctrl+p
+settle
+type app
+key esc
+key ctrl+p
+settle
+type two:1
+key enter
+settle
+expect-title two.txt
+key ctrl+p
+settle
+type one.txt:3
+key enter
+settle
+expect-line 3
+key ctrl+1
+expect-title two.txt
+key ctrl+9
+expect-title one.txt
+key ctrl+n
+type unsaved
+run Close other tabs
+expect-tabs 1
+run Close all tabs
+expect-tabs 1
+expect-toast Files with unsaved changes stay open.
+key ctrl+z
+run Close all tabs
+expect-tabs 0
+# The settings are a text file, and count as soon as they are saved.
+run Open settings
+settle
+expect-title settings.txt
+key ctrl+a
+paste tab_width=8\nfont_size=20
+key ctrl+s
+settle
+run Close all tabs
+open app/one.txt
+settle
+key ctrl+home
+key tab
+run Change indentation
+type 2 spaces
+key enter
+expect   a\nb\nc\nd\n
+# A column counts characters.
+write app/letters.txt \xC3\xA9x\n
+open app/letters.txt
+settle
+key ctrl+g
+type 1:2
+key enter
+type -
+expect é-x\n
+# Another window or the user changed the file: that stays.
+run Close all tabs
+write data/settings.txt updates=0\ntab_width=3\n
+run Open settings
+settle
+key ctrl+f
+type updates=0
+key enter
+expect-line 6
+key esc
+run Close all tabs
+open app/one.txt
+settle

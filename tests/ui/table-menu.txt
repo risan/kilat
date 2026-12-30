@@ -1,0 +1,22 @@
+# The menu of a table is about the cell under the mouse.
+write t.csv a,b\n1,2\n3,4\n
+open t.csv
+settle
+key ctrl+c
+expect-clipboard a
+right-click 450 161
+menu Paste
+key ctrl+s
+settle
+expect-file t.csv a,b\n1,a\n3,4\n
+# Without a column the row starts at its first cell.
+key ctrl+g
+type 3:2
+key enter
+key ctrl+c
+expect-clipboard 4
+key ctrl+g
+type 2:99
+key enter
+key ctrl+c
+expect-clipboard a

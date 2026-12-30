@@ -1,7 +1,7 @@
 //! Styles of .docx files: properties that are partly set, and how they add up.
 
 use super::color::{self, Theme};
-use super::docx::{heading_of, read_align, twips};
+use super::docx::{has_borders, heading_of, read_align, twips};
 use super::word::{Align, Paragraph};
 use super::xml::{Node, Tree};
 use std::collections::HashMap;
@@ -341,11 +341,7 @@ impl StyleSheet {
             borders: node
                 .child("tblPr")
                 .and_then(|table| table.child("tblBorders"))
-                .is_some_and(|borders| {
-                    borders
-                        .children()
-                        .any(|edge| !matches!(edge.val(), None | Some("nil" | "none")))
-                }),
+                .is_some_and(has_borders),
             whole,
             parts: node
                 .children()

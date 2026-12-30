@@ -12,6 +12,8 @@ pub struct Token {
     pub end: u32,
     pub line: u32,
     pub kind: Kind,
+    /// In Python the line of this token goes on from the one before, so it starts no statement.
+    pub goes_on: bool,
 }
 
 /// Lexes the text. Signs come one byte at a time; a string, a name or a heading is one token.
@@ -26,16 +28,30 @@ pub fn read(lang: Lang, text: &str) -> Vec<Token> {
     let mut state = StateId(0);
     let mut spans = Vec::new();
     let mut offset = 0;
+    let mut backslash = false;
 
     for (number, full) in text.split('\n').enumerate() {
         let line = full.strip_suffix('\r').unwrap_or(full);
+        // Only a lexed piece of the line tells whether a string is open where it starts.
+        let goes_on = lang == Lang::Python
+            && (backslash || {
+                highlighter.line(state, "x", &mut spans);
+                let kind = spans.first().map(|span| span.kind);
+                matches!(kind, Some(Kind::String | Kind::DocComment | Kind::Escape))
+            });
         state = highlighter.line(state, line, &mut spans);
+        backslash = line.ends_with('\\') && spans.last().is_some_and(|span| span.kind != Kind::Comment);
+        let first = tokens.len();
         let mut start = 0;
 
         for span in &spans {
             let end = span.end as usize;
             push(&mut tokens, line, start..end, offset, number, span.kind);
             start = end;
+        }
+
+        for token in &mut tokens[first..] {
+            token.goes_on = goes_on;
         }
 
         offset += full.len() + 1;
@@ -51,6 +67,7 @@ fn push(tokens: &mut Vec<Token>, line: &str, range: Range<usize>, offset: usize,
             end: (offset + end) as u32,
             line: number as u32,
             kind,
+            goes_on: false,
         });
     };
 

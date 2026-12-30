@@ -3,10 +3,13 @@
 A small, fast text editor for Windows. It also opens large CSV files, Excel and Word files.
 
 - One program file of about 5 MB. No installer, no runtime, no extensions.
-- Colours for JavaScript, TypeScript, React, Vue, PHP, Blade, Go, Rust, Python, HTML, CSS, SCSS,
-  Markdown, JSON, YAML, TOML, SQL and shell scripts.
+- Colours for JavaScript, TypeScript, React, Vue, PHP, Blade, Go, Rust, Python, C, C++, C#, Java,
+  Kotlin, Swift, Dart, Ruby, Lua, HTML, CSS, SCSS, Markdown, JSON, YAML, TOML, SQL, Terraform,
+  Dockerfile, diffs, and scripts for the shell, PowerShell and cmd.
 - Ctrl+click or F12 goes to the definition, without a language server.
-- Search in a whole project, with regular expressions. `.gitignore` is respected.
+- Search and replace in a whole project, with regular expressions and a filter for files.
+  `.gitignore` is respected.
+- Files and folders can be created, renamed and deleted in the side bar.
 - Changed lines in the margin, a list of changed files and a side by side diff. Needs `git`.
 - CSV and TSV files of any size as a table. You can edit cells and save.
 - Excel files (`.xlsx`, `.xlsm`, `.xls`) with formats and, except for `.xls`, charts. Word files
@@ -19,20 +22,45 @@ A small, fast text editor for Windows. It also opens large CSV files, Excel and 
 |---|---|
 | Ctrl+P | Go to a file |
 | Ctrl+Shift+P | All commands |
-| Ctrl+Shift+F | Search in the project |
+| Ctrl+Shift+F, Ctrl+Shift+H | Search and replace in the project |
+| F4, Shift+F4 | Next and previous result |
+| Ctrl+F, Ctrl+H | Find and replace in this file. Alt+L stays in the selection |
+| Alt+C, Alt+W, Alt+R | In a search: match case, whole words, regular expression |
 | Ctrl+click, F12 | Go to the definition. Alt+Left goes back |
 | Ctrl+Shift+O | Go to a symbol in this file |
 | Ctrl+Shift+G, Alt+D | Changed files, diff of this file |
 | F7, Shift+F7 | Next and previous change |
 | Ctrl+D | Select the next same word, with one more caret |
-| Ctrl+K | Open a folder |
+| Ctrl+Shift+L | Select all places of the word or the selected text |
+| Shift+Alt+drag | Select a block of columns |
+| Ctrl+L, Ctrl+J | Select the line, join lines |
+| Ctrl+Enter, Ctrl+Shift+Enter | New line below or above |
+| Ctrl+Shift+\\ | Go to the matching bracket |
+| Ctrl+1 to Ctrl+9 | Go to a tab |
+| Ctrl+K, Ctrl+R | Open a folder, open a recent one |
 
-`kilat.exe [--new-window] [file or folder ...]` opens files from a terminal. A second start passes
-the files to the window that is already open.
+In the side bar, the arrow keys, Enter, F2 and Delete work on the selected row. The right mouse button
+opens a menu on text, tabs and files. A click in the status bar changes the language, the line endings,
+the encoding or the indentation.
 
-Settings are in `%APPDATA%\Kilat\settings.txt`. The environment variable `KILAT_DATA` sets another
+`kilat.exe [--new-window] [file or folder ...]` opens files from a terminal, also as `file:line` or
+`file:line:column`. A second start passes the files to the window that is already open.
+
+Settings are in `%APPDATA%\Kilat\settings.txt`. "Open settings" in the list of commands opens the file,
+and a change counts as soon as it is saved there. The environment variable `KILAT_DATA` sets another
 folder. After a crash or a shutdown, unsaved text and the changed rows of tables are in the
 folder `recovered` next to it.
+
+## Updates
+
+Once a day Kilat asks GitHub for the newest version. It sends nothing about you or your files.
+`updates=0` in the settings switches this off. When there is a new version, the status bar shows it.
+After a click and a yes, Kilat downloads it, checks its SHA-256 and replaces its own program file.
+This needs a folder where you may write, so not `C:\Program Files`.
+
+To publish a version, set it in `Cargo.toml` as three numbers and run `cargo check`, which also writes
+it to `Cargo.lock`. Commit both files and push a tag such as `v0.2.0`. The workflow `release.yml`
+tests, builds and publishes it. The update check works only while the releases are public.
 
 ## Speed
 
@@ -91,4 +119,5 @@ scripts/ui-test.sh         # from WSL: keys and clicks in the real program, with
   git, CSV, Excel and Word.
 - `src/main.rs`: the Windows program. It uses Win32 and DirectWrite and draws into memory, band by
   band. There is no GPU device, so it starts fast and needs little memory.
+- `src/update.rs`: the check for a new version and the update.
 - `src/script.rs`: the script mode for the tests, only in builds with `--features script`.

@@ -1,12 +1,13 @@
 //! Everything around the active view: title bar with tabs, status bar, find bar, dialogs.
 
 use super::{Cursor, Input, Ui};
-use crate::app::{Action, App, Cmd, Focus, ModalAction, SearchOption, View};
+use crate::app::{Action, App, Cmd, Focus, ModalAction, Tab, View};
 use crate::text::Family;
 use crate::ui::editor::MAX_FOUND;
 use kilat_core::canvas::{Rect, with_alpha};
-use kilat_core::search::Query;
+use kilat_core::search::{Query, SearchOption};
 use regex::Regex;
+use std::path::PathBuf;
 
 const ICON_MENU: char = '\u{E700}';
 pub const ICON_CLOSE: char = '\u{E8BB}';
@@ -16,6 +17,7 @@ const ICON_RESTORE: char = '\u{E923}';
 const ICON_SIDEBAR: char = '\u{E90D}';
 const ICON_UP: char = '\u{E70E}';
 const ICON_DOWN: char = '\u{E70D}';
+const ICON_CLOSED: char = '\u{E76C}';
 
 impl App {
     pub fn draw_title(&mut self, area: Rect) {
@@ -60,9 +62,12 @@ impl App {
         let size = ui.px(28.0);
         let top = area.y + (area.h - size) / 2;
 
-        for (icon, cmd) in [(ICON_MENU, Cmd::Commands), (ICON_SIDEBAR, Cmd::ToggleSidebar)] {
+        for (icon, cmd, tip) in [
+            (ICON_MENU, Cmd::Commands, "All commands (Ctrl+Shift+P)"),
+            (ICON_SIDEBAR, Cmd::ToggleSidebar, "Side bar (Ctrl+B)"),
+        ] {
             let x = left.cut_left(size + ui.px(4.0)).x;
-            ui.icon_button(Rect::new(x, top, size, size), icon, false, Action::Cmd(cmd));
+            ui.icon_button(Rect::new(x, top, size, size), icon, false, Action::Cmd(cmd), tip);
         }
 
         if self.settings.sidebar {
@@ -71,7 +76,17 @@ impl App {
             place.cut_left(ui.px(6.0));
             place.cut_right(ui.px(8.0));
 
-            if ui.hit(place, Action::Cmd(Cmd::OpenFolder), Cursor::Hand) {
+            let cmd = if self.settings.recent.len() > 1 {
+                Cmd::OpenRecent
+            } else {
+                Cmd::OpenFolder
+            };
+
+            if ui.hit(place, Action::Cmd(cmd), Cursor::Hand) {
+                if let Some(root) = &self.root {
+                    ui.tip = Some((place, root.display().to_string()));
+                }
+
                 let back = Rect::new(place.x - ui.px(6.0), top, place.w + ui.px(6.0), size);
                 ui.canvas.fill_round(back, 5.0 * ui.scale, theme.hover);
             }
@@ -117,10 +132,22 @@ impl App {
         // Some free space stays, to move the window.
         area.cut_right(ui.px(60.0));
         let close = ui.px(20.0);
+        let small = ui.small_font();
+        let folders: Vec<Option<String>> = (0..self.tabs.len())
+            .map(|i| folder_of_twin(&self.tabs, i))
+            .collect();
         let widths: Vec<i32> = self
             .tabs
             .iter()
-            .map(|t| (ui.text.width(font, &t.title) as i32 + ui.px(48.0)).clamp(ui.px(90.0), ui.px(240.0)))
+            .zip(&folders)
+            .map(|(tab, folder)| {
+                let folder = folder
+                    .as_ref()
+                    .map_or(0.0, |f| ui.text.width(small, f) + 6.0 * ui.scale);
+                let width = (ui.text.width(font, &tab.title) + folder) as i32;
+
+                (width + ui.px(48.0)).clamp(ui.px(90.0), ui.px(240.0))
+            })
             .collect();
         let total: i32 = widths.iter().sum();
         let before: i32 = widths[..self.active].iter().sum();
@@ -168,12 +195,17 @@ impl App {
                 close,
                 close,
             );
-            ui.label(
-                font,
-                inner,
-                &tab.title,
-                if active { theme.text } else { theme.muted },
-            );
+            let color = if active { theme.text } else { theme.muted };
+            let end = ui.label(font, inner, &tab.title, color);
+
+            if let Some(folder) = &folders[i] {
+                inner.cut_left(end as i32 - inner.x + ui.px(6.0));
+                ui.label(small, inner, folder, theme.muted);
+            }
+
+            if hovered && let Some(path) = &tab.path {
+                ui.tip = Some((rect, path.display().to_string()));
+            }
 
             if ui.is_over(rect) || (active && !tab.is_dirty()) {
                 let visible = button.intersect(area);
@@ -231,10 +263,14 @@ impl App {
                 } else {
                     head - start
                 };
-                parts.push((editor.lang().name().to_owned(), None));
-                parts.push((if buffer.eol == "\n" { "LF" } else { "CRLF" }.to_owned(), None));
+                parts.push((editor.lang().name().to_owned(), Some(Cmd::ChangeLanguage)));
+                let eol = if buffer.eol == "\n" { "LF" } else { "CRLF" };
+                parts.push((eol.to_owned(), Some(Cmd::ChangeEol)));
                 let bom = if buffer.bom { " BOM" } else { "" };
-                parts.push((format!("{}{bom}", buffer.encoding.name()), None));
+                parts.push((
+                    format!("{}{bom}", buffer.encoding.name()),
+                    Some(Cmd::ChangeEncoding),
+                ));
                 let indent = &buffer.indent;
                 parts.push((
                     if indent == "\t" {
@@ -242,7 +278,7 @@ impl App {
                     } else {
                         format!("Spaces: {}", indent.len())
                     },
-                    None,
+                    Some(Cmd::ChangeIndent),
                 ));
 
                 if buffer.sels().len() > 1 {
@@ -265,6 +301,21 @@ impl App {
         let mut right = area;
         right.cut_right(ui.px(12.0));
 
+        if crate::update::is_newer(&self.settings.update_found) {
+            let text = if self.restart.is_some() {
+                "Restart to update".to_owned()
+            } else {
+                format!("Update to {}", self.settings.update_found)
+            };
+            let width = ui.text.width(font, &text).ceil() as i32 + ui.px(16.0);
+            let rect = right.cut_right(width);
+            right.cut_right(ui.px(14.0));
+            let button = Rect::new(rect.x, rect.y + ui.px(4.0), rect.w, rect.h - ui.px(7.0));
+            ui.hit(rect, Action::Cmd(Cmd::Update), Cursor::Hand);
+            ui.canvas.fill_round(button, 4.0 * ui.scale, theme.accent);
+            ui.label_centered(font, button, &text, theme.on_accent);
+        }
+
         for (text, cmd) in parts {
             let width = ui.text.width(font, &text).ceil() as i32;
             let rect = right.cut_right(width + 1);
@@ -272,6 +323,29 @@ impl App {
             let hovered = cmd.is_some_and(|cmd| ui.hit(rect, Action::Cmd(cmd), Cursor::Hand));
             ui.label(font, rect, &text, if hovered { theme.text } else { theme.muted });
         }
+    }
+
+    /// Says what the thing under the mouse is, below it or above it.
+    pub fn draw_tip(&mut self, area: Rect) {
+        let ui = &mut self.ui;
+        let Some((place, text)) = ui.tip.take() else {
+            return;
+        };
+
+        let font = ui.small_font();
+        let width = (ui.text.width(font, &text).ceil() as i32 + ui.px(18.0)).min(area.w);
+        let (height, gap) = (ui.px(26.0), ui.px(5.0));
+        let x = place.x.min(area.right() - width - gap).max(area.x);
+        let below = place.bottom() + gap;
+        let y = if below + height > area.bottom() {
+            place.y - gap - height
+        } else {
+            below
+        };
+        let rect = Rect::new(x, y, width, height);
+        ui.popup(rect);
+        let color = ui.theme.text;
+        ui.label_centered(font, rect.inset(ui.px(6.0)), &text, color);
     }
 
     pub fn draw_toast(&mut self, area: Rect) {
@@ -312,7 +386,19 @@ fn draw_branch(ui: &mut Ui, rect: Rect) {
     }
 }
 
-pub fn draw_welcome(ui: &mut Ui, area: Rect) {
+/// The folder of a tab, when another tab has the same name.
+fn folder_of_twin(tabs: &[Tab], index: usize) -> Option<String> {
+    let tab = &tabs[index];
+    let twin = |t: &Tab| t.id != tab.id && t.title == tab.title && t.path != tab.path;
+
+    if !tabs.iter().any(twin) {
+        return None;
+    }
+
+    Some(crate::app::file_title(tab.path.as_ref()?.parent()?))
+}
+
+pub fn draw_welcome(ui: &mut Ui, area: Rect, recent: &[PathBuf]) {
     let theme = ui.theme;
     let title = ui.text.font(Family::Ui, 30.0 * ui.scale, true, false);
     let font = ui.font();
@@ -325,7 +411,13 @@ pub fn draw_welcome(ui: &mut Ui, area: Rect) {
         (Cmd::Commands, "All commands", "Ctrl+Shift+P"),
     ];
     let width = ui.px(300.0).min(area.w);
-    let height = ui.px(64.0) + row * rows.len() as i32;
+    let recent = &recent[..recent.len().min(5)];
+    let more = if recent.is_empty() {
+        0
+    } else {
+        ui.px(44.0) + row * recent.len() as i32
+    };
+    let height = ui.px(64.0) + row * rows.len() as i32 + more;
     let mut place = Rect::new(
         area.x + (area.w - width) / 2,
         area.y + (area.h - height) / 2,
@@ -347,16 +439,44 @@ pub fn draw_welcome(ui: &mut Ui, area: Rect) {
         inner.cut_right(ui.px(12.0));
         let keys_width = ui.text.width(font, keys).ceil() as i32;
         let right = inner.cut_right(keys_width + 1);
-        ui.label(font, inner, name, theme.muted);
-        ui.label(font, right, keys, theme.faint);
+        ui.label(font, inner, name, theme.text);
+        ui.label(font, right, keys, theme.muted);
+    }
+
+    if recent.is_empty() {
+        return;
+    }
+
+    let small = ui.small_font();
+    let mut heading = place.cut_top(ui.px(44.0));
+    heading.cut_top(ui.px(16.0));
+    heading.cut_left(ui.px(12.0));
+    ui.label(small, heading, "Recent folders", theme.muted);
+
+    for folder in recent {
+        let rect = place.cut_top(row);
+
+        if ui.hit(rect, Action::OpenFolder(folder.clone()), Cursor::Hand) {
+            ui.canvas.fill_round(rect, 5.0 * ui.scale, theme.hover);
+        }
+
+        let mut inner = rect;
+        inner.cut_left(ui.px(12.0));
+        inner.cut_right(ui.px(12.0));
+        let end = ui.label(font, inner, &crate::app::file_title(folder), theme.text);
+        inner.cut_left(end as i32 - inner.x + ui.px(10.0));
+        let parent = folder.parent().map(|p| p.display().to_string());
+        ui.label(small, inner, &parent.unwrap_or_default(), theme.muted);
     }
 }
 
 pub struct Modal {
     pub title: String,
     pub text: String,
-    /// The first one is the default. Escape is the one that cancels, or the last one.
+    /// Escape is the one that cancels, or the last one.
     pub buttons: Vec<(&'static str, ModalAction)>,
+    /// The button that Return presses.
+    pub default: usize,
 }
 
 impl Modal {
@@ -392,7 +512,7 @@ impl Modal {
             let width = ui.text.width(font, name).ceil() as i32 + ui.px(28.0);
             let button = buttons.cut_left(width);
             buttons.cut_left(ui.px(8.0));
-            ui.text_button(button, name, i == 0, Action::ModalButton(i));
+            ui.text_button(button, name, i == self.default, Action::ModalButton(i));
         }
     }
 }
@@ -429,15 +549,6 @@ pub struct FindBar {
 }
 
 impl FindBar {
-    pub fn toggle(&mut self, option: SearchOption) {
-        let flag = match option {
-            SearchOption::Case => &mut self.query_options.case,
-            SearchOption::Word => &mut self.query_options.word,
-            SearchOption::Regex => &mut self.query_options.regex,
-        };
-        *flag = !*flag;
-    }
-
     pub fn compile(&mut self) {
         self.pattern = None;
         self.error = false;
@@ -448,7 +559,7 @@ impl FindBar {
 
         self.query_options.text = self.query.text.clone();
 
-        match Regex::new(&self.query_options.pattern()) {
+        match self.query_options.compile_for_text() {
             Ok(pattern) => self.pattern = Some(pattern),
             Err(_) => self.error = true,
         }
@@ -456,7 +567,11 @@ impl FindBar {
 
     pub fn draw(&mut self, app: &mut App, area: Rect) {
         let focus = app.focus;
-        let is_editor = matches!(app.tab().map(|t| &t.view), Some(View::Editor(_)));
+        let in_selection = match app.tab().map(|t| &t.view) {
+            Some(View::Editor(editor)) => Some(editor.buffer.scope.is_some()),
+            _ => None,
+        };
+        let is_editor = in_selection.is_some();
         let count = match app.tabs.get(app.active).map(|t| &t.view) {
             _ if self.error => "Bad pattern".to_owned(),
             Some(View::Editor(e)) if self.pattern.is_some() => match (e.found.len(), e.found_index()) {
@@ -472,7 +587,7 @@ impl FindBar {
         let row = ui.px(28.0);
         let gap = ui.px(8.0);
         let replace = self.show_replace && is_editor;
-        let width = ui.px(460.0).min(area.w - 2 * gap);
+        let width = ui.px(500.0).min(area.w - 2 * gap);
         let height = if replace { 2 * row + 3 * gap } else { row + 2 * gap };
         let rect = Rect::new(area.right() - width - ui.px(20.0), area.y + gap, width, height);
         ui.popup(rect);
@@ -484,13 +599,13 @@ impl FindBar {
         let mut inner = rect.inset(gap);
         let mut line = inner.cut_top(row);
 
-        for (icon, action) in [
-            (ICON_CLOSE, Action::CloseFind),
-            (ICON_DOWN, Action::Cmd(Cmd::FindNext)),
-            (ICON_UP, Action::Cmd(Cmd::FindPrevious)),
+        for (icon, action, tip) in [
+            (ICON_CLOSE, Action::CloseFind, "Close (Esc)"),
+            (ICON_DOWN, Action::Cmd(Cmd::FindNext), "Next (F3)"),
+            (ICON_UP, Action::Cmd(Cmd::FindPrevious), "Previous (Shift+F3)"),
         ] {
             let button = line.cut_right(row);
-            ui.icon_button(button, icon, false, action);
+            ui.icon_button(button, icon, false, action, tip);
         }
 
         let font = ui.small_font();
@@ -501,16 +616,18 @@ impl FindBar {
             &count,
             if self.error { theme.deleted } else { theme.muted },
         );
-        let options = &self.query_options;
-        let flags = [
-            (".*", options.regex, SearchOption::Regex),
-            ("W", options.word, SearchOption::Word),
-            ("Aa", options.case, SearchOption::Case),
-        ];
 
-        for (name, on, option) in flags {
-            let button = line.cut_right(ui.px(26.0));
-            toggle_button(ui, button, name, on, Action::FindOption(option));
+        if let Some(on) = in_selection {
+            let button = line.cut_right(ui.px(30.0));
+            let tip = "Only in the selection (Alt+L)";
+            toggle_button(ui, button, "Sel", on, Action::FindInSelection, tip);
+        }
+
+        option_buttons(ui, &mut line, &self.query_options, Action::FindOption);
+
+        if is_editor {
+            let button = line.cut_left(ui.px(22.0));
+            replace_button(ui, button, replace, Action::ToggleReplace);
         }
 
         line.cut_right(ui.px(4.0));
@@ -520,6 +637,7 @@ impl FindBar {
         if replace {
             inner.cut_top(gap);
             let mut line = inner.cut_top(row);
+            line.cut_left(ui.px(22.0));
             let all = line.cut_right(ui.px(44.0));
             ui.text_button(all, "All", false, Action::ReplaceAll);
             line.cut_right(ui.px(4.0));
@@ -534,9 +652,43 @@ impl FindBar {
     }
 }
 
-pub fn toggle_button(ui: &mut Ui, rect: Rect, name: &str, on: bool, action: Action) {
+/// The switches for upper and lower case, whole words and regular expressions, from the right.
+pub fn option_buttons(ui: &mut Ui, line: &mut Rect, query: &Query, action: fn(SearchOption) -> Action) {
+    for (name, on, option, tip) in [
+        (
+            ".*",
+            query.regex,
+            SearchOption::Regex,
+            "Regular expression (Alt+R)",
+        ),
+        ("W", query.word, SearchOption::Word, "Whole words (Alt+W)"),
+        ("Aa", query.case, SearchOption::Case, "Match case (Alt+C)"),
+    ] {
+        let button = line.cut_right(ui.px(25.0));
+        toggle_button(ui, button, name, on, action(option), tip);
+    }
+}
+
+/// The arrow that shows or hides the field for the new text.
+pub fn replace_button(ui: &mut Ui, rect: Rect, open: bool, action: Action) {
+    let icon = if open { ICON_DOWN } else { ICON_CLOSED };
+    let hovered = ui.hit(rect, action, Cursor::Hand);
+
+    if hovered {
+        ui.tip = Some((rect, "Replace".to_owned()));
+    }
+
+    let color = if hovered { ui.theme.text } else { ui.theme.muted };
+    ui.icon(rect, icon, 8.0, color);
+}
+
+fn toggle_button(ui: &mut Ui, rect: Rect, name: &str, on: bool, action: Action, tip: &str) {
     let theme = ui.theme;
     let hovered = ui.hit(rect, action, Cursor::Hand);
+
+    if hovered {
+        ui.tip = Some((rect, tip.to_owned()));
+    }
 
     if on || hovered {
         let color = if on {

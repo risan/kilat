@@ -4,6 +4,7 @@
 //! on screen are read from the disk when they are needed. A save copies every byte that the user did
 //! not change.
 
+use crate::buffer::Spot;
 use crate::files::{self, Expect, Stamp};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -12,7 +13,7 @@ use std::io::{self, BufWriter, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Duration;
 
 const CHUNK: usize = 1 << 20;
@@ -97,9 +98,7 @@ impl Index {
             });
         }
     }
-}
 
-impl Index {
     /// The index after a save that changed the size of rows. `growth` holds the total up to each
     /// changed row.
     fn moved(&self, growth: &[(u64, i64)]) -> Self {
@@ -188,6 +187,8 @@ pub struct RowFile {
     /// A quoted field is so long that its quote was taken for a plain character. Other programs may
     /// see other rows, so a change could break them.
     uncertain: AtomicBool,
+    /// The row with a quote that never closes. There is at most one such quote.
+    open_quote: OnceLock<u64>,
     /// False for a file that is not UTF-8: its bytes are read as Windows-1252.
     utf8: AtomicBool,
     index: RwLock<Index>,
@@ -532,8 +533,12 @@ impl RowFile {
         };
         let utf8 = match std::str::from_utf8(&sample) {
             Ok(_) => true,
-            // Cut in the middle of a character.
-            Err(error) => error.error_len().is_none() && size > sample.len() as u64,
+            // As in the scan, a BOM or a character outside of ASCII before the broken byte means
+            // UTF-8. The sample can also end in the middle of a character.
+            Err(error) => {
+                !sample[..error.valid_up_to()].is_ascii()
+                    || error.error_len().is_none() && size > sample.len() as u64
+            }
         };
         let format = format.unwrap_or_else(|| {
             let start = &sample[bom..sample.len().min(65536)];
@@ -557,6 +562,7 @@ impl RowFile {
             size,
             format,
             uncertain: AtomicBool::new(false),
+            open_quote: OnceLock::new(),
             utf8: AtomicBool::new(utf8),
             index: RwLock::new(Index {
                 marks: vec![start],
@@ -604,7 +610,8 @@ impl RowFile {
         let mut encoding = Utf8Check {
             rest: Vec::new(),
             checked: 0,
-            certain: false,
+            // It starts after a BOM, when there is one.
+            certain: end.offset > 0,
         };
         let mut offset = end.offset;
         let mut last = end;
@@ -640,6 +647,10 @@ impl RowFile {
                 self.uncertain.store(true, Ordering::Relaxed);
             } else if at_end {
                 again = splitter.finish();
+
+                if again.is_some() {
+                    let _ = self.open_quote.set(end.row);
+                }
             }
 
             offset = again.unwrap_or(offset + bytes.len() as u64);
@@ -672,8 +683,8 @@ impl RowFile {
         }
     }
 
-    /// The cell at a byte of a line, as the project search counts them. None when it is not known.
-    pub fn cell_at_line(&self, line: usize, byte: usize) -> Option<CellPos> {
+    /// The cell at a place in a line of the decoded text. None when it is not known.
+    pub fn cell_at_line(&self, line: usize, spot: &Spot) -> Option<CellPos> {
         let start = self.index.read().unwrap().marks[0].offset;
         let mut offset = start;
 
@@ -712,12 +723,19 @@ impl RowFile {
         let mut column = 0;
 
         if let Format::Csv { delimiter } = self.format {
-            // `byte` counts the decoded text from the start of the line.
+            let is_past = |before: &[u8]| {
+                let text = self.decode(before);
+
+                match spot {
+                    Spot::Bytes(range) => text.len() > range.start,
+                    Spot::Column(column) => text.chars().count() > *column,
+                }
+            };
             let bytes = &raw.bytes[range.clone()];
             let from = at.min(range.end) - range.start;
             column = fields(bytes, delimiter)
                 .iter()
-                .rposition(|f| f.start <= from || self.decode(&bytes[from..f.start]).len() <= byte)?;
+                .rposition(|f| f.start <= from || !is_past(&bytes[from..f.start]))?;
         }
 
         Some(CellPos {
@@ -1026,7 +1044,9 @@ impl RowFile {
 
     fn encode_cell(&self, cell: &str, delimiter: u8, out: &mut Vec<u8>) -> io::Result<()> {
         let quoted;
-        let text = if cell.contains([delimiter as char, '"', '\n', '\r']) {
+        // At the start of the file, U+FEFF without quotes would be read as the byte order mark.
+        let special = cell.starts_with('\u{feff}') || cell.contains([delimiter as char, '"', '\n', '\r']);
+        let text = if special {
             quoted = format!("\"{}\"", cell.replace('"', "\"\""));
             &quoted
         } else {
@@ -1065,8 +1085,21 @@ impl RowFile {
             let is_open = |raw: &[u8]| raw.starts_with(b"\"") && quoted_end(raw).is_none();
 
             match stored.get(i).map(|f| &old[f.clone()]) {
-                Some(raw) if !is_open(raw) && self.decode(&unquote(raw)) == *cell => {
-                    row.extend_from_slice(raw)
+                Some(raw) if self.decode(&unquote(raw)) == *cell => {
+                    if is_open(raw) {
+                        row.push(b'"');
+                        for part in raw.split_inclusive(|&b| b == b'"') {
+                            row.extend_from_slice(part);
+
+                            if part.ends_with(b"\"") {
+                                row.push(b'"');
+                            }
+                        }
+
+                        row.push(b'"');
+                    } else {
+                        row.extend_from_slice(raw);
+                    }
                 }
                 _ => self.encode_cell(cell, delimiter, &mut row)?,
             }
@@ -1130,6 +1163,18 @@ impl RowFile {
         }
 
         let edits = self.edits.read().unwrap();
+        let mut edits = Cow::Borrowed(&*edits);
+
+        // A quote that a later row gets now would close the open one, and join the rows between
+        // them. So its row is written again too, with that quote closed.
+        if let Some(&row) = self.open_quote.get()
+            && !edits.contains_key(&row)
+            && edits.range(row..).next().is_some()
+        {
+            let cells = self.stored_row(row)?;
+            edits.to_mut().insert(row, cells);
+        }
+
         self.check_version()?;
         // How much longer the file became up to and including each changed row.
         let mut growth: Vec<(u64, i64)> = Vec::new();
@@ -1160,12 +1205,16 @@ impl RowFile {
             self.check_version()
         })?;
 
-        let new = Self::open(path, Some(self.format))?;
+        let mut new = Self::open(path, Some(self.format))?;
 
         if new.stamp != stamp {
             return Ok(None);
         }
 
+        let open_quote = self.open_quote.get().filter(|row| !edits.contains_key(row));
+        new.open_quote = open_quote.map_or_else(OnceLock::new, |&row| row.into());
+        new.uncertain
+            .store(self.uncertain.load(Ordering::Relaxed), Ordering::Relaxed);
         new.utf8
             .store(self.utf8.load(Ordering::Acquire), Ordering::Release);
         new.columns.store(self.columns() as u64, Ordering::Relaxed);
@@ -1692,7 +1741,11 @@ mod tests {
     #[test]
     fn a_line_of_the_search_leads_to_its_cell() {
         let file = open("lines", b"\xEF\xBB\xBFa,b\n\"x\ny\",\"p\nq\"\nlast,\xC3\xA9 z\n");
-        let at = |line, byte| file.cell_at_line(line, byte).map(|c| (c.row, c.column));
+        let at = |line, byte: usize| {
+            let cell = file.cell_at_line(line, &Spot::Bytes(byte..byte));
+
+            cell.map(|c| (c.row, c.column))
+        };
         assert_eq!(at(0, 2), Some((0, 1)));
         assert_eq!(at(1, 1), Some((1, 0)));
         assert_eq!(at(2, 0), Some((1, 0)));
@@ -1700,6 +1753,11 @@ mod tests {
         assert_eq!(at(3, 0), Some((1, 1)));
         assert_eq!(at(4, 8), Some((2, 1)));
         assert_eq!(at(9, 0), None);
+
+        let file = open("columns", b"\xC3\xA9,b\n");
+        let at = |spot| file.cell_at_line(0, &spot).unwrap().column;
+        assert_eq!((at(Spot::Bytes(2..2)), at(Spot::Bytes(3..3))), (0, 1));
+        assert_eq!((at(Spot::Column(1)), at(Spot::Column(2))), (0, 1));
     }
 
     #[test]
@@ -1708,5 +1766,60 @@ mod tests {
             parse_table("a\t\"x\ny\"\r\n\r\n\"q\"\"\"\t\r\n"),
             [vec!["a", "x\ny"], vec![""], vec!["q\"", ""]]
         );
+    }
+
+    #[test]
+    fn an_open_quote_is_not_closed_by_a_later_row() {
+        let file = open("closed-off", b"a,b\nx,\"open\nc,d\n");
+        assert_eq!(file.rows(), 3);
+        file.set_cells(vec![(2, 0, "1,5".into())]).unwrap();
+        let target = file.path().with_extension("out");
+        let new = file.save(&target, Expect::Anything).unwrap().unwrap();
+        let fresh = RowFile::open(&target, None).unwrap();
+        fresh.scan(|| ());
+
+        for saved in [&new, &fresh] {
+            assert_eq!(saved.rows(), 3);
+            assert_eq!(row(saved, 1), ["x", "\"open"]);
+            assert_eq!(row(saved, 2), ["1,5", "d"]);
+        }
+    }
+
+    #[test]
+    fn an_open_quote_keeps_its_bytes() {
+        let file = open("open-bytes", b"\xC3\xA9,b\n\"\xC3\xA9\xFF,x");
+        file.set_cells(vec![(1, 1, "y".into())]).unwrap();
+        assert_eq!(saved(&file), b"\xC3\xA9,b\n\"\"\"\xC3\xA9\xFF\",y");
+    }
+
+    #[test]
+    fn one_broken_byte_does_not_change_the_encoding() {
+        for bytes in [&b"caf\xC3\xA9,a\n\xFF,b\n"[..], b"\xEF\xBB\xBFa,a\n\xFF,b\n"] {
+            let file = open("broken", bytes);
+            file.set_cells(vec![(1, 1, "\u{e9}".into())]).unwrap();
+            assert!(saved(&file).ends_with(b"\n\xFF,\xC3\xA9\n"));
+        }
+    }
+
+    #[test]
+    fn a_table_with_uncertain_rows_stays_read_only_after_a_save() {
+        let mut bytes = b"a,\"".to_vec();
+        bytes.extend_from_slice(&b"line\n".repeat(300_000));
+        bytes.extend_from_slice(b"\",end\nc,d\n");
+        let file = open("uncertain-save", &bytes);
+        let target = file.path().with_extension("out");
+        let new = file.save(&target, Expect::Anything).unwrap().unwrap();
+        assert!(new.set_cells(vec![(0, 0, "b".into())]).is_err());
+    }
+
+    #[test]
+    fn a_cell_that_starts_like_a_byte_order_mark_keeps_it() {
+        let file = open("mark", b"a");
+        file.set_cells(vec![(0, 0, "\u{feff}".into())]).unwrap();
+        let target = file.path().with_extension("out");
+        file.save(&target, Expect::Anything).unwrap();
+        let fresh = RowFile::open(&target, None).unwrap();
+        fresh.scan(|| ());
+        assert_eq!(row(&fresh, 0), ["\u{feff}"]);
     }
 }

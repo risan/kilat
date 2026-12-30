@@ -180,7 +180,7 @@ fn open_comment(lx: &mut Lexer) {
     let third = lx.at(lx.pos + 2);
     let doc = third == b'!' || third == b'*' && !matches!(lx.at(lx.pos + 3), b'*' | b'/');
     lx.take(2, if doc { Kind::DocComment } else { Kind::Comment });
-    lx.push(Frame::new(Mode::RustComment, Lang::Rust).flags(doc.into()));
+    lx.push(Frame::new(Mode::NestedComment, Lang::Rust).flags(doc.into()));
 }
 
 /// Block comments nest: `parens` counts the inner ones.

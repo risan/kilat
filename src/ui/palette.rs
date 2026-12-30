@@ -1,12 +1,12 @@
 //! The list in the middle of the window: files, commands, symbols, lines and definitions.
 
 use super::{Cursor, Input, Scroll, Ui};
-use crate::app::{Action, COMMANDS, Cmd, Focus, ScrollId};
+use crate::app::{Action, COMMANDS, Cmd, FileOp, Focus, ScrollId};
 use kilat_core::canvas::Rect;
 use kilat_core::definition::{self, DefKind, Location};
 use kilat_core::search;
 use kilat_core::syntax::Lang;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 const LIMIT: usize = 200;
@@ -18,6 +18,16 @@ pub enum PaletteKind {
     Symbols,
     Line,
     Definitions,
+    Choice,
+    /// Asks for the name of a file.
+    Name,
+}
+
+/// Something to choose: a name, a remark and what it does.
+pub struct Choice {
+    pub name: String,
+    pub detail: String,
+    pub action: Action,
 }
 
 struct Symbol {
@@ -37,6 +47,10 @@ pub struct Palette {
     files: Arc<Vec<String>>,
     symbols: Vec<Symbol>,
     places: Vec<(Location, String)>,
+    choices: Vec<Choice>,
+    /// What to do with the name, and the file or folder that it is for.
+    pub name_for: Option<(FileOp, PathBuf)>,
+    hint: String,
     /// What is shown: index into the source list, and the matched letters.
     shown: Vec<(usize, Vec<u32>)>,
 }
@@ -64,6 +78,9 @@ impl Palette {
             files: Arc::default(),
             symbols: Vec::new(),
             places: Vec::new(),
+            choices: Vec::new(),
+            name_for: None,
+            hint: String::new(),
             shown: Vec::new(),
         }
     }
@@ -78,6 +95,25 @@ impl Palette {
     pub fn commands() -> Self {
         let mut palette = Self::new(PaletteKind::Commands);
         palette.update();
+
+        palette
+    }
+
+    pub fn choices(hint: &str, choices: Vec<Choice>) -> Self {
+        let mut palette = Self::new(PaletteKind::Choice);
+        palette.hint = hint.to_owned();
+        palette.choices = choices;
+        palette.update();
+
+        palette
+    }
+
+    pub fn name(hint: String, name: &str, op: FileOp, path: PathBuf) -> Self {
+        let mut palette = Self::new(PaletteKind::Name);
+        palette.hint = hint;
+        palette.input.set(name);
+        palette.input.select_stem();
+        palette.name_for = Some((op, path));
 
         palette
     }
@@ -139,11 +175,16 @@ impl Palette {
     pub fn update(&mut self) {
         let query = &self.input.text;
         self.shown = match self.kind {
-            PaletteKind::Files => search::rank(query, self.files.iter().map(String::as_str), LIMIT),
+            PaletteKind::Files => search::rank(
+                search::split_place(query).0,
+                self.files.iter().map(String::as_str),
+                LIMIT,
+            ),
             PaletteKind::Commands => search::rank(query, COMMANDS.iter().map(|c| c.1), LIMIT),
             PaletteKind::Symbols => search::rank(query, self.symbols.iter().map(|s| s.name.as_str()), 5000),
             PaletteKind::Definitions => search::rank(query, self.places.iter().map(|p| p.1.as_str()), LIMIT),
-            PaletteKind::Line => Vec::new(),
+            PaletteKind::Choice => search::rank(query, self.choices.iter().map(|c| c.name.as_str()), LIMIT),
+            PaletteKind::Line | PaletteKind::Name => Vec::new(),
         };
         self.selected = 0;
         self.scroll.jump_to(0.0, 0.0);
@@ -183,6 +224,10 @@ impl Palette {
 
     pub fn command(&self, index: usize) -> Option<Cmd> {
         COMMANDS.get(self.source(index)?).map(|c| c.0)
+    }
+
+    pub fn choice(&self, index: usize) -> Option<Action> {
+        self.choices.get(self.source(index)?).map(|c| c.action.clone())
     }
 
     pub fn place(&self, index: usize) -> Option<Location> {
@@ -228,11 +273,27 @@ impl Palette {
         top.cut_left(ui.px(16.0));
         top.cut_right(ui.px(16.0));
         let hint = match self.kind {
-            PaletteKind::Files => "Go to file",
+            PaletteKind::Files => "Go to file, or file:line",
             PaletteKind::Commands => "Type a command",
             PaletteKind::Symbols => "Go to symbol",
-            PaletteKind::Line => "Go to line number",
+            PaletteKind::Line => "Go to line, or line:column",
             PaletteKind::Definitions => "Several definitions found",
+            PaletteKind::Choice | PaletteKind::Name => &self.hint,
+        };
+
+        // A field with a name in it says nothing about its purpose.
+        if self.kind == PaletteKind::Name {
+            let font = ui.small_font();
+            let width = ui.text.width(font, hint).ceil() as i32 + 1;
+            let right = top.cut_right(width.min(top.w / 2));
+            top.cut_right(ui.px(10.0));
+            ui.label(font, right, hint, theme.muted);
+        }
+
+        let hint = if self.kind == PaletteKind::Name {
+            "Name"
+        } else {
+            hint
         };
         self.input.draw(ui, top, hint, true);
         ui.hit(top, Action::Focus(Focus::View), Cursor::Text);
@@ -320,7 +381,14 @@ impl Palette {
                 let bottom = inner.cut_top(ui.px(18.0));
                 ui.label_marked(small, bottom, name, marks, theme.muted);
             }
-            PaletteKind::Line => {}
+            PaletteKind::Choice => {
+                let choice = &self.choices[*source];
+                let width = ui.text.width(small, &choice.detail).ceil() as i32 + 1;
+                let right = inner.cut_right(width.min(inner.w * 2 / 3));
+                ui.label(small, right, &choice.detail, theme.muted);
+                ui.label_marked(font, inner, &choice.name, marks, theme.text);
+            }
+            PaletteKind::Line | PaletteKind::Name => {}
         }
     }
 }

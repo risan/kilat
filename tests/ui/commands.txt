@@ -1,0 +1,76 @@
+write a.js const b = [1];\nconst a = 2;\n
+open a.js
+settle
+key ctrl+a
+run Sort lines
+expect const a = 2;\nconst b = [1];\n
+key ctrl+z
+expect const b = [1];\nconst a = 2;\n
+key ctrl+home
+key ctrl+enter
+type x
+expect const b = [1];\nx\nconst a = 2;\n
+key ctrl+shift+enter
+type y
+expect const b = [1];\ny\nx\nconst a = 2;\n
+key ctrl+j
+expect const b = [1];\ny x\nconst a = 2;\n
+key ctrl+l
+key del
+expect const b = [1];\nconst a = 2;\n
+key ctrl+home
+key ctrl+shift+l
+type let
+expect let b = [1];\nlet a = 2;\n
+key esc
+key ctrl+g
+type 1:9
+key enter
+key ctrl+shift+\
+type +
+expect let b = [1+];\nlet a = 2;\n
+key ctrl+z
+key ctrl+home
+key shift+alt+up
+key end
+type 1
+expect let b = [1];1\nlet b = [1];\nlet a = 2;\n
+key ctrl+z
+key ctrl+z
+expect let b = [1];\nlet a = 2;\n
+run Change line endings
+type crlf
+key enter
+key ctrl+s
+settle
+expect-file a.js let b = [1];\r\nlet a = 2;\r\n
+run Change language
+type python
+key enter
+key ctrl+/
+expect # let b = [1];\nlet a = 2;\n
+key ctrl+z
+# A block of columns.
+down 420 60 alt shift
+move 445 85 alt shift
+up 445 85
+type _
+expect let_ = [1];\nlet_ = 2;\n
+key ctrl+z
+expect let b = [1];\nlet a = 2;\n
+# Find in the selected lines only.
+key ctrl+end
+type let c\nlet d
+key ctrl+home
+key ctrl+shift+end
+key ctrl+n
+key ctrl+w
+# A row that is too short for the block stays as it is.
+write short.txt abcd\nx\nabcd\n
+open short.txt
+settle
+down 440 60 alt shift
+move 700 110 alt shift
+up 700 110
+key ctrl+x
+settle

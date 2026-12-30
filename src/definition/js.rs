@@ -143,7 +143,7 @@ impl Parser<'_, '_> {
             "type" if keyword => self.type_alias(index),
             "catch" if keyword && self.reader.is(index + 1, b'(') => {
                 let close = self.reader.close(index + 1);
-                let end = self.body_end(close + 1);
+                let end = expression_or_body_end(self.reader, close + 1);
                 let place = self.place().function(self.reader.span(index + 1, end));
                 self.bind(index + 2, close, &place, 0);
             }
@@ -420,14 +420,6 @@ impl Parser<'_, '_> {
         None
     }
 
-    fn body_end(&self, body: usize) -> usize {
-        if self.reader.is(body, b'{') {
-            self.reader.close(body)
-        } else {
-            expression_end(self.reader, body)
-        }
-    }
-
     fn plan_function(&mut self, body: usize, place: &Place) {
         if self.reader.is(body, b'{') {
             self.planned.insert(body, (Context::Statements, place.clone()));
@@ -528,7 +520,10 @@ impl Parser<'_, '_> {
         // `for (const x of list) { ... }`
         if !var && keyword >= 2 && self.reader.is(keyword - 1, b'(') {
             let close = self.reader.close(keyword - 1);
-            place = place.function(self.reader.span(keyword, self.body_end(close + 1)));
+            place = place.function(
+                self.reader
+                    .span(keyword, expression_or_body_end(self.reader, close + 1)),
+            );
         }
 
         let mut index = keyword + 1;
@@ -563,10 +558,12 @@ impl Parser<'_, '_> {
             return;
         }
 
-        let kind = match () {
-            () if self.is_function(value) => DefKind::Function,
-            () if constant => DefKind::Constant,
-            () => DefKind::Variable,
+        let kind = if self.is_function(value) {
+            DefKind::Function
+        } else if constant {
+            DefKind::Constant
+        } else {
+            DefKind::Variable
         };
         let hint = self
             .reader

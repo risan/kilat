@@ -218,9 +218,21 @@ impl DiffView {
         let first = (self.scroll.y / height as f64) as usize;
         let last = (first + (body.h / height) as usize + 2).min(self.rows.len());
 
+        // The pass without pixels measures all lines, so that all bands have the same scroll bar.
+        let measuring = ui.canvas.band().is_empty();
+
         for index in first..last {
             let row = self.rows[index];
             let y = body.y + (index as f64 * height as f64 - self.scroll.y).round() as i32;
+
+            if !measuring
+                && Rect::new(body.x, y, body.w, height)
+                    .intersect(ui.canvas.clip())
+                    .is_empty()
+            {
+                continue;
+            }
+
             let Some(sides) = &mut self.sides else {
                 break;
             };
@@ -281,9 +293,12 @@ impl DiffView {
         ui.text_button(open, "Open file", false, Action::OpenDiffFile);
         inner.cut_right(ui.px(8.0));
 
-        for (icon, cmd) in [('\u{E70D}', Cmd::NextChange), ('\u{E70E}', Cmd::PreviousChange)] {
+        for (icon, cmd, tip) in [
+            ('\u{E70D}', Cmd::NextChange, "Next change (F7)"),
+            ('\u{E70E}', Cmd::PreviousChange, "Previous change (Shift+F7)"),
+        ] {
             let button = middle(inner.cut_right(size));
-            ui.icon_button(button, icon, false, Action::Cmd(cmd));
+            ui.icon_button(button, icon, false, Action::Cmd(cmd), tip);
         }
 
         let x = ui.label(bold, inner, &self.name, theme.text);

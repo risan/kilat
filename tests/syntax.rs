@@ -840,6 +840,268 @@ fn shell_and_sql_and_xml() {
 }
 
 #[test]
+fn csharp() {
+    check(
+        Lang::CSharp,
+        "[Serializable]\npublic class User : Base<Item> {\n  public string? Name { get; } = null;\n  \
+         List<User> Load(int id) => _db.Users.Find(id);\n}",
+        &[
+            ("Serializable", Attribute),
+            ("class", Keyword),
+            ("User", Type),
+            ("Item", Type),
+            ("string", Type),
+            ("Name", Property),
+            ("get", Keyword),
+            ("null", Constant),
+            ("User", Type),
+            ("Load", Function),
+            ("id", Variable),
+            ("Users", Property),
+            ("Find", Function),
+        ],
+    );
+    check(
+        Lang::CSharp,
+        "x = @\"a \"\"b\"\"\n c\"; y = $\"{{d}} {e.F()}\"; #if\nz = '\\''; /// doc",
+        &[
+            ("\"\"", Escape),
+            (" c\"", String),
+            ("{{", Escape),
+            ("e", Variable),
+            ("F", Function),
+            ("z", Variable),
+            ("\\'", Escape),
+            ("/// doc", DocComment),
+        ],
+    );
+}
+
+#[test]
+fn powershell() {
+    check(
+        Lang::PowerShell,
+        "<# a\n#> FUNCTION Get-Thing { Get-Item -Path \"$env:TEMP `\" $(b)\" | Where { $_.Size -gt 1 -and $true } }",
+        &[
+            ("#>", Comment),
+            ("FUNCTION", Keyword),
+            ("Get-Thing", Function),
+            ("Get-Item", Function),
+            ("-Path", Attribute),
+            ("`\"", Escape),
+            ("b", Variable),
+            ("$_", SpecialVariable),
+            ("Size", Property),
+            ("-gt", Operator),
+            ("$true", Constant),
+        ],
+    );
+}
+
+#[test]
+fn languages_that_are_tables() {
+    type Case = (Lang, &'static str, &'static [(&'static str, Kind)]);
+    let cases: [Case; 16] = [
+        (
+            Lang::Cpp,
+            "#include <map>\nauto s = R\"(a \"b\")\"; n = 1'000; p->run(); std::vector<int> v;",
+            &[
+                ("#include", Keyword),
+                ("<map>", String),
+                ("R\"(a \"b\")\"", String),
+                ("1'000", Number),
+                ("run", Function),
+                ("vector", Type),
+            ],
+        ),
+        (
+            Lang::C,
+            "struct node *next = NULL; /* a */ char c = 'x';",
+            &[
+                ("node", Type),
+                ("NULL", Constant),
+                ("/* a */", Comment),
+                ("'x'", String),
+            ],
+        ),
+        (
+            Lang::Java,
+            "@Override public String name() { return this.x; }",
+            &[
+                ("@Override", Attribute),
+                ("String", Type),
+                ("name", Function),
+                ("this", SpecialVariable),
+            ],
+        ),
+        (
+            Lang::Kotlin,
+            "fun String.go(): Int = \"$a ${b + 1}\" // c",
+            &[
+                ("go", Function),
+                ("Int", Type),
+                ("$a", Variable),
+                ("1", Number),
+                ("// c", Comment),
+            ],
+        ),
+        (
+            Lang::Swift,
+            "let a = Text(\"b \\(c) \\n\")",
+            &[("let", Keyword), ("Text", Type), ("c", Variable), ("\\n", Escape)],
+        ),
+        (
+            Lang::Dart,
+            "final a = 'it $b'; Widget build() => Text(r'\\');\nint c;",
+            &[
+                ("$b", Variable),
+                ("build", Function),
+                ("Text", Type),
+                ("int", Type),
+            ],
+        ),
+        (
+            Lang::Ruby,
+            "def self.find!(a) = where(id: :b, c: @d) # \"\nputs \"#{e}\"",
+            &[
+                ("find!", Function),
+                ("id", Constant),
+                (":b", Constant),
+                ("@d", Property),
+                ("# \"", Comment),
+                ("e", Variable),
+            ],
+        ),
+        (
+            Lang::Lua,
+            "--[[ a\n]] local b = [[c\nd]] -- e",
+            &[
+                ("]]", Comment),
+                ("local", Keyword),
+                ("d]]", String),
+                ("-- e", Comment),
+            ],
+        ),
+        (
+            Lang::Batch,
+            "@echo OFF\nrem a\n:start\nif %1==%PATH% goto start",
+            &[
+                ("OFF", Constant),
+                ("rem a", Comment),
+                (":start", Function),
+                ("%1", Property),
+                ("%PATH%", Property),
+                ("goto", Keyword),
+            ],
+        ),
+        (
+            Lang::Dockerfile,
+            "FROM a AS b\nRUN npm run build --x # c",
+            &[
+                ("AS", Keyword),
+                ("run", Variable),
+                ("--x", Attribute),
+                ("# c", Comment),
+            ],
+        ),
+        (
+            Lang::Dockerfile,
+            "from a as b\nonbuild run echo copy\nHEALTHCHECK CMD x",
+            &[
+                ("from", Keyword),
+                ("as", Keyword),
+                ("run", Keyword),
+                ("copy", Variable),
+                ("CMD", Keyword),
+            ],
+        ),
+        (
+            Lang::Terraform,
+            "a = 1#b\nc = 2",
+            &[("1", Number), ("#b", Comment), ("2", Number)],
+        ),
+        (
+            Lang::Ruby,
+            "x=1#b\ny=2",
+            &[("1", Number), ("#b", Comment), ("2", Number)],
+        ),
+        (
+            Lang::Dart,
+            "a = r'\\' + 1; b = r'''c\nd\\''' + 2;",
+            &[("1", Number), ("2", Number)],
+        ),
+        (
+            Lang::Terraform,
+            "resource \"a\" \"b\" { count = \"${var.c}\" }",
+            &[
+                ("resource", Keyword),
+                ("count", Property),
+                ("var", SpecialVariable),
+                ("c", Property),
+            ],
+        ),
+        (
+            Lang::Diff,
+            "--- a\n@@ -1 +1 @@\n-old\n+new\n same",
+            &[
+                ("--- a", Heading),
+                ("-old", Tag),
+                ("+new", String),
+                (" same", Text),
+            ],
+        ),
+    ];
+
+    for (lang, text, expected) in cases {
+        check(lang, text, expected);
+    }
+}
+
+#[test]
+fn block_comments_may_nest() {
+    for lang in [Lang::Kotlin, Lang::Swift, Lang::Dart] {
+        check(
+            lang,
+            "/* a /* b\n */ c */ 1 /** d */ 2 /**/ 3",
+            &[
+                (" */ c */", Comment),
+                ("1", Number),
+                ("/** d */", DocComment),
+                ("2", Number),
+                ("3", Number),
+            ],
+        );
+    }
+
+    check(Lang::Java, "/* a /* b */ 1", &[("1", Number)]);
+}
+
+#[test]
+fn an_open_string_ends_with_its_line() {
+    for lang in [
+        Lang::C,
+        Lang::CSharp,
+        Lang::Java,
+        Lang::Kotlin,
+        Lang::Swift,
+        Lang::Ruby,
+    ] {
+        check(
+            lang,
+            "a = \"b\nc = 1",
+            &[("\"b", String), ("c", Variable), ("1", Number)],
+        );
+    }
+
+    check(
+        Lang::CSharp,
+        "a = $\"b {c\nd = 1",
+        &[("c", Variable), ("d", Variable), ("1", Number)],
+    );
+    check(Lang::C, "a = \"b\\\nc\" + d", &[("c\"", String), ("d", Variable)]);
+}
+
+#[test]
 fn detects_languages() {
     let cases = [
         ("a/b.TSX", "", Lang::Tsx),
@@ -847,13 +1109,17 @@ fn detects_languages() {
         ("a.cjs", "", Lang::JavaScript),
         ("x.blade.php", "", Lang::Php),
         ("composer.lock", "", Lang::Json),
-        ("Dockerfile", "", Lang::Shell),
+        ("Dockerfile", "", Lang::Dockerfile),
         ("Makefile", "", Lang::Shell),
         (".gitignore", "", Lang::Shell),
         (".env.local", "", Lang::Toml),
         ("Cargo.lock", "", Lang::Toml),
         ("a.svg", "", Lang::Xml),
         ("a.less", "", Lang::Scss),
+        ("Program.cs", "", Lang::CSharp),
+        ("a.PS1", "", Lang::PowerShell),
+        ("a.h", "", Lang::Cpp),
+        ("Gemfile", "", Lang::Ruby),
         ("run", "#!/usr/bin/env -S python3.12 -u", Lang::Python),
         ("run", "#!/bin/bash", Lang::Shell),
         ("run", "hello", Lang::Plain),

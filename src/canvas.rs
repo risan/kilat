@@ -45,25 +45,6 @@ impl Rect {
         )
     }
 
-    pub fn union(&self, other: Rect) -> Rect {
-        if self.is_empty() {
-            return other;
-        }
-
-        if other.is_empty() {
-            return *self;
-        }
-
-        let (x, y) = (self.x.min(other.x), self.y.min(other.y));
-
-        Rect::new(
-            x,
-            y,
-            self.right().max(other.right()) - x,
-            self.bottom().max(other.bottom()) - y,
-        )
-    }
-
     pub fn inset(&self, by: i32) -> Rect {
         Rect::new(self.x + by, self.y + by, self.w - 2 * by, self.h - 2 * by)
     }
@@ -284,22 +265,20 @@ impl Canvas {
         for y in r.y..r.bottom() {
             let py = (y as f32 + 0.5 - rect.y as f32 - half_h).abs() - (half_h - radius);
             let inner_row = y >= rect.y + edge && y < rect.bottom() - edge;
+            let mut x = r.x;
 
-            for x in r.x..r.right() {
+            while x < r.right() {
                 let inner = x >= rect.x + edge && x < rect.right() - edge;
 
-                // Far from the edge every pixel is the same.
+                // Far from the edge every pixel is the same, and a frame has none there.
                 if inner && (inner_row || stroke.is_none()) {
-                    if stroke.is_none() {
-                        let run = r.right().min(rect.right() - edge) - x;
-                        self.fill(Rect::new(x, y, 1, 1).union(Rect::new(x, y, run, 1)), color);
-                        self.round_tail(rect, (x + run, y), (half_w, half_h, radius), color);
-                    }
+                    let end = r.right().min(rect.right() - edge);
 
                     if stroke.is_none() {
-                        break;
+                        self.fill(Rect::new(x, y, end - x, 1), color);
                     }
 
+                    x = end;
                     continue;
                 }
 
@@ -309,22 +288,8 @@ impl Canvas {
                     let pixel = &mut self.row(y, x, 1)[0];
                     *pixel = blend(*pixel, color, (alpha * cover + 0.5) as u32);
                 }
-            }
-        }
-    }
 
-    /// The right end of a filled row, after its solid middle.
-    fn round_tail(&mut self, rect: Rect, from: (i32, i32), shape: (f32, f32, f32), color: u32) {
-        let (half_w, half_h, radius) = shape;
-        let y = from.1;
-        let py = (y as f32 + 0.5 - rect.y as f32 - half_h).abs() - (half_h - radius);
-
-        for x in from.0..rect.right().min(self.clip.right()) {
-            let cover = coverage(rect, x, py, (half_w, radius), None);
-
-            if cover > 0.0 {
-                let pixel = &mut self.row(y, x, 1)[0];
-                *pixel = blend(*pixel, color, ((color >> 24) as f32 * cover + 0.5) as u32);
+                x += 1;
             }
         }
     }
