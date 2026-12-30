@@ -1,5 +1,6 @@
 use calamine::{Data, Reader};
 use kilat_core::office::sheet::*;
+use std::io::Write;
 use std::path::PathBuf;
 
 #[path = "fixtures/office/damage.rs"]
@@ -604,6 +605,48 @@ fn the_relationships_of_a_part_have_a_limit() {
     let (sheet, warning) = load_changed(&[("xl/_rels/workbook.xml.rels", &relations)]);
     assert!(!sheet.blocks.is_empty());
     assert_eq!(warning, WARNING);
+}
+
+/// A copy of `by_hand.xlsx` whose first sheet is packed, unlike with `changed`.
+fn packed_sheet(content: &str) -> Vec<u8> {
+    let file = std::fs::File::open(fixture("by_hand.xlsx")).unwrap();
+    let mut archive = zip::ZipArchive::new(file).unwrap();
+    let mut out = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    for index in 0..archive.len() {
+        let file = archive.by_index_raw(index).unwrap();
+        if file.name().unwrap() != "xl/worksheets/sheet1.xml" {
+            out.raw_copy_file(file).unwrap();
+        }
+    }
+
+    out.start_file(
+        "xl/worksheets/sheet1.xml",
+        zip::write::SimpleFileOptions::default(),
+    )
+    .unwrap();
+    out.write_all(content.as_bytes()).unwrap();
+
+    out.finish().unwrap().into_inner()
+}
+
+/// The sizes in a zip are only claims, so they must not raise the limit for unpacking.
+#[test]
+fn a_false_packed_size_does_not_hide_a_zip_bomb() {
+    let sheet = format!("<worksheet><sheetData/>{}</worksheet>", " ".repeat(100 << 20));
+    let mut bytes = packed_sheet(&sheet);
+    let name = b"xl/worksheets/sheet1.xml";
+    let entry = (0..bytes.len() - 46)
+        .find(|&at| bytes[at..].starts_with(b"PK\x01\x02") && bytes[at + 46..].starts_with(name))
+        .unwrap();
+    // The packed and the unpacked size.
+    bytes[entry + 20..entry + 28].copy_from_slice(&0x4000_0000_4000_0000u64.to_le_bytes());
+    let copy = std::env::temp_dir().join(format!("kilat-bomb-{}.xlsx", std::process::id()));
+    std::fs::write(&copy, bytes).unwrap();
+    let book = Workbook::open(&copy).unwrap();
+    let result = book.load_sheet(0, &mut |_| true);
+    let _ = std::fs::remove_file(copy);
+    let error = format!("{:?}", result.expect_err("the part unpacks to too much"));
+    assert!(error.contains("suspicious size"), "{error}");
 }
 
 #[test]
