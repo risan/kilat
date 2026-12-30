@@ -56,6 +56,12 @@ const DASHES: u16 = 128;
 const PERCENTS: u16 = 256;
 /// `name = value` sets a property.
 const SETTINGS: u16 = 512;
+/// Block comments may contain others.
+const NESTED: u16 = 1024;
+/// `#` starts a comment also right behind a word.
+const HASHES: u16 = 2048;
+/// The keywords are commands at the start of a line.
+const COMMANDS: u16 = 4096;
 
 const fn string(open: &'static str, close: &'static str) -> Block {
     Block {
@@ -243,7 +249,7 @@ static KOTLIN: Rules = Rules {
         "while",
     ],
     specials: &["it", "super", "this"],
-    flags: ANNOTATIONS | TYPE_CALLS,
+    flags: NESTED | ANNOTATIONS | TYPE_CALLS,
     ..NOTHING
 };
 
@@ -272,7 +278,7 @@ static SWIFT: Rules = Rules {
     ],
     constants: &["false", "nil", "true"],
     specials: &["Self", "self", "super"],
-    flags: ANNOTATIONS | TYPE_CALLS,
+    flags: NESTED | ANNOTATIONS | TYPE_CALLS,
     ..NOTHING
 };
 
@@ -280,8 +286,16 @@ static SWIFT: Rules = Rules {
 static DART: Rules = Rules {
     blocks: &[
         comment("/*", "*/"),
-        string("r'", "'"),
-        string("r\"", "\""),
+        lines("r'''", "'''"),
+        lines("r\"\"\"", "\"\"\""),
+        Block {
+            escape: 0,
+            ..string("r'", "'")
+        },
+        Block {
+            escape: 0,
+            ..string("r\"", "\"")
+        },
         Block {
             escape: b'\\',
             hole: "${",
@@ -314,7 +328,7 @@ static DART: Rules = Rules {
         "throw", "try", "typedef", "when", "while", "with", "yield",
     ],
     types: &["bool", "double", "dynamic", "int", "num", "var", "void"],
-    flags: ANNOTATIONS | TYPE_CALLS,
+    flags: NESTED | ANNOTATIONS | TYPE_CALLS,
     ..NOTHING
 };
 
@@ -342,7 +356,7 @@ static RUBY: Rules = Rules {
     ],
     constants: &["false", "nil", "true"],
     specials: &["self", "super"],
-    flags: SYMBOLS | DOLLARS,
+    flags: SYMBOLS | DOLLARS | HASHES,
     ..NOTHING
 };
 
@@ -429,12 +443,12 @@ static DOCKERFILE: Rules = Rules {
         string("'", "'"),
     ],
     keywords: &[
-        "ADD", "ARG", "AS", "CMD", "COPY", "ENTRYPOINT", "ENV", "EXPOSE", "FROM", "HEALTHCHECK", "LABEL",
-        "MAINTAINER", "ONBUILD", "RUN", "SHELL", "STOPSIGNAL", "USER", "VOLUME", "WORKDIR",
+        "add", "arg", "as", "cmd", "copy", "entrypoint", "env", "expose", "from", "healthcheck", "label",
+        "maintainer", "onbuild", "run", "shell", "stopsignal", "user", "volume", "workdir",
     ],
     constants: &[],
     specials: &[],
-    flags: DOLLARS | DASHES,
+    flags: ANY_CASE | COMMANDS | DOLLARS | DASHES,
     ..NOTHING
 };
 
@@ -454,7 +468,7 @@ static TERRAFORM: Rules = Rules {
     ],
     types: &["any", "bool", "list", "map", "number", "object", "set", "string", "tuple"],
     specials: &["each", "local", "self", "var"],
-    flags: SETTINGS,
+    flags: SETTINGS | HASHES,
     ..NOTHING
 };
 
@@ -520,7 +534,11 @@ pub fn code(lx: &mut Lexer) {
             let block = &rules.blocks[index];
             lx.top.prev = Prev::Value;
 
-            if block.open == "/*" {
+            if block.open == "/*" && rules.flags & NESTED != 0 {
+                let doc = lx.at(lx.pos + 2) == b'*' && lx.at(lx.pos + 3) != b'/';
+                lx.take(2, if doc { Kind::DocComment } else { Kind::Comment });
+                lx.push(Frame::new(Mode::NestedComment, lang).flags(doc.into()));
+            } else if block.open == "/*" {
                 lx.open_comment(lang);
             } else {
                 lx.take(block.open.len(), block.kind);
@@ -535,7 +553,9 @@ pub fn code(lx: &mut Lexer) {
             .iter()
             .any(|mark| rest.starts_with(mark.as_bytes()));
 
-        if commented && (byte != b'#' || lx.pos == 0 || is_space(lx.at(lx.pos - 1))) {
+        let hash_counts = rules.flags & HASHES != 0 || lx.pos == 0 || is_space(lx.at(lx.pos - 1));
+
+        if commented && (byte != b'#' || hash_counts) {
             let doc = rest.starts_with(b"///") && lang != Lang::C;
             lx.to(lx.src.len(), if doc { Kind::DocComment } else { Kind::Comment });
         } else if starts_ident(byte) {
@@ -735,6 +755,22 @@ fn percent(lx: &mut Lexer, mark: u8) {
     lx.to(end, Kind::Property);
 }
 
+/// `FROM image AS name`, `ONBUILD RUN` and `HEALTHCHECK --interval=5m CMD`
+fn is_command(lx: &Lexer, word: &[u8]) -> bool {
+    let before = lx.src[..lx.pos].trim_ascii();
+    let starts = |first: &[u8]| {
+        before
+            .get(..first.len())
+            .is_some_and(|b| b.eq_ignore_ascii_case(first))
+    };
+
+    match word {
+        b"as" => starts(b"from "),
+        b"cmd" if starts(b"healthcheck") => true,
+        _ => before.is_empty() || before.eq_ignore_ascii_case(b"onbuild"),
+    }
+}
+
 fn contains(words: &[&str], word: &[u8]) -> bool {
     words.binary_search_by(|probe| probe.as_bytes().cmp(word)).is_ok()
 }
@@ -783,6 +819,7 @@ fn word(lx: &mut Lexer, rules: &Rules) {
 
     // Kotlin and C# use some words only in some places: `value = 1`, `get()`.
     if contains(rules.keywords, known)
+        && !(has(COMMANDS) && !is_command(lx, known))
         && prev != Prev::Func
         && !(sets && prev == Prev::Start && has(SETTINGS))
     {

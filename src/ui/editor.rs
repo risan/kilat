@@ -2,10 +2,10 @@
 
 use super::{Cursor, Mods, Scroll, Ui};
 use crate::app::Action;
-use kilat_core::buffer::{Buffer, LineChange, Motion, Sel};
+use kilat_core::buffer::{Buffer, LineChange, MAX_CARETS, Motion, Sel, Spot};
 use kilat_core::canvas::{Rect, mix, with_alpha};
 use kilat_core::git::Hunk;
-use kilat_core::search::Replacer;
+use kilat_core::search::{Replacer, find_in};
 use kilat_core::syntax::{Highlighter, Kind, Lang, Span, StateId};
 use regex::Regex;
 use std::cell::RefCell;
@@ -48,8 +48,6 @@ pub struct Editor {
     pub found: Vec<Range<usize>>,
     /// The version of the text and the pattern that `found` belongs to.
     found_for: Option<(u64, Regex)>,
-    /// Only matches in this part of the text count.
-    pub scope: Option<Range<usize>>,
     /// The brackets next to the caret, and the version of the text and the caret they belong to.
     bracket: Option<(usize, usize)>,
     bracket_for: Option<(u64, usize)>,
@@ -126,7 +124,6 @@ impl Editor {
             hunks_version: None,
             found: Vec::new(),
             found_for: None,
-            scope: None,
             bracket: None,
             bracket_for: None,
             link: None,
@@ -165,20 +162,27 @@ impl Editor {
     }
 
     /// Moves the caret to a place that may be far away.
-    pub fn go_to(&mut self, line: usize, column: usize) {
+    /// Puts the caret at a place, or selects it when it is more than a point.
+    pub fn go_to(&mut self, line: usize, spot: Spot) {
         let line = line.min(self.buffer.line_count() - 1);
-        let start = self.buffer.line_start(line);
-        self.buffer
-            .set_caret((start + column).min(self.buffer.line_end(line)));
-        self.reveal = Some(Reveal::Center);
-    }
+        let (start, end) = (self.buffer.line_start(line), self.buffer.line_end(line));
+        let bytes = match spot {
+            Spot::Bytes(range) => range,
+            Spot::Column(column) => {
+                let text = self.buffer.rope().byte_slice(start..end);
+                let byte = text.chars().take(column).map(char::len_utf8).sum();
 
-    /// Selects bytes that count from the start of a line. They may go beyond its end.
-    pub fn select_in_line(&mut self, line: usize, bytes: Range<usize>) {
-        let line = line.min(self.buffer.line_count() - 1);
-        let start = self.buffer.line_start(line);
-        let place = |byte: usize| self.buffer.boundary((start + byte).min(self.buffer.len()));
-        self.select(place(bytes.start)..place(bytes.end));
+                byte..byte
+            }
+        };
+
+        if bytes.is_empty() {
+            self.buffer.set_caret((start + bytes.start).min(end));
+            self.reveal = Some(Reveal::Center);
+        } else {
+            let place = |byte: usize| self.buffer.boundary((start + byte).min(self.buffer.len()));
+            self.select(place(bytes.start)..place(bytes.end));
+        }
     }
 
     pub fn select(&mut self, range: Range<usize>) {
@@ -473,6 +477,25 @@ impl Editor {
 
     fn offset_at_row(&self, ui: &mut Ui, row: usize, x: f32) -> usize {
         let line = self.line_at_row(row);
+        let at = self.offset_in_row(ui, row, x);
+        let next = row + 1;
+
+        // The end of a wrapped row belongs to the next row.
+        if self.wrap && next < self.row_count() && self.line_at_row(next) == line {
+            let layout = self.layout(ui, line);
+            let end = self.buffer.line_start(line) + layout.range(next - self.first_row(line)).start;
+
+            if at == end {
+                return self.buffer.moved(at, Motion::Left);
+            }
+        }
+
+        at
+    }
+
+    /// The same, but the end of a wrapped row is a place in that row, as for the end of a selection.
+    fn offset_in_row(&self, ui: &mut Ui, row: usize, x: f32) -> usize {
+        let line = self.line_at_row(row);
         let layout = self.layout(ui, line);
         let index = if self.wrap {
             row.saturating_sub(self.first_row(line))
@@ -484,12 +507,7 @@ impl Editor {
         let text = &layout.text[part.clone()];
         let font = ui.code_font();
         let tab = self.tab_width(ui);
-        let mut column = ui.text.offset_at(font, text, x - layout.parts[index].x, tab);
-
-        // The end of a wrapped row belongs to the next row.
-        if self.wrap && index + 1 < layout.parts.len() && column == text.len() {
-            column = text.char_indices().next_back().map_or(0, |(i, _)| i);
-        }
+        let column = ui.text.offset_at(font, text, x - layout.parts[index].x, tab);
 
         self.buffer.line_start(line) + part.start + column
     }
@@ -605,15 +623,20 @@ impl Editor {
 
     /// Selects the same columns in all rows between the start and the mouse.
     fn select_block(&mut self, ui: &mut Ui, from: (usize, f32), to: (usize, f32)) {
-        const MAX_ROWS: usize = 10_000;
-        let rows = from.0.abs_diff(to.0).min(MAX_ROWS);
-        let sels = (0..=rows)
+        let rows = from.0.abs_diff(to.0).min(MAX_CARETS - 1);
+        let mut sels: Vec<Sel> = (0..=rows)
             .map(|i| if to.0 < from.0 { from.0 - i } else { from.0 + i })
             .map(|row| {
-                let anchor = self.offset_at_row(ui, row, from.1);
-                Sel::new(anchor, self.offset_at_row(ui, row, to.1))
+                let anchor = self.offset_in_row(ui, row, from.1);
+                Sel::new(anchor, self.offset_in_row(ui, row, to.1))
             })
             .collect();
+
+        // A caret in a row that is too short would stand for the whole line on the clipboard.
+        if sels.iter().any(|s| !s.is_empty()) {
+            sels.retain(|s| !s.is_empty());
+        }
+
         self.buffer.set_sels(sels);
     }
 
@@ -665,24 +688,21 @@ impl Editor {
         }
 
         let text = self.buffer.text();
-        let scope = self.scope.clone().unwrap_or(0..text.len());
         self.found.clear();
-        self.found.extend(
-            pattern
-                .find_iter(&text)
-                .map(|m| m.range())
-                .skip_while(|m| m.start < scope.start)
-                .take_while(|m| m.end <= scope.end)
-                .filter(|m| !m.is_empty())
-                .take(MAX_FOUND),
-        );
+        self.found
+            .extend(find_in(pattern, &text, self.searched()).take(MAX_FOUND));
         self.found_for = Some((version, pattern.clone()));
     }
 
     /// Limits the search to a part of the text, or lifts the limit.
     pub fn set_scope(&mut self, scope: Option<Range<usize>>) {
-        self.scope = scope;
+        self.buffer.scope = scope;
         self.found_for = None;
+    }
+
+    /// The part of the text to search.
+    fn searched(&self) -> Range<usize> {
+        self.buffer.scope.clone().unwrap_or(0..self.buffer.len())
     }
 
     /// Selects the next match after the caret, or the one before it.
@@ -724,7 +744,7 @@ impl Editor {
 
     /// The next match when it is not in the list of the first `MAX_FOUND`.
     fn find_beyond(&self, sel: &Range<usize>, forward: bool) -> Option<Range<usize>> {
-        let pattern = &self.found_for.as_ref().filter(|_| self.scope.is_none())?.1;
+        let pattern = &self.found_for.as_ref()?.1;
         let last = self.found.last()?;
         let is_past = if forward {
             sel.end > last.start
@@ -738,34 +758,15 @@ impl Editor {
         }
 
         let text = self.buffer.text();
-        let mut at = if forward { sel.end } else { last.end };
-        let mut hit = None;
+        let end = self.searched().end;
 
-        // `find_at` still sees the text before `at`, which matters for word borders.
-        while let Some(found) = pattern.find_at(&text, at) {
-            if !forward && !wraps_back && found.start() >= sel.start {
-                break;
-            }
-
-            if found.is_empty() {
-                let next = text[found.end()..].chars().next();
-                let Some(next) = next else {
-                    break;
-                };
-
-                at = found.end() + next.len_utf8();
-                continue;
-            }
-
-            hit = Some(found.range());
-            at = found.end();
-
-            if forward {
-                break;
-            }
+        if forward {
+            find_in(pattern, &text, sel.end..end).next()
+        } else {
+            find_in(pattern, &text, last.end..end)
+                .take_while(|m| wraps_back || m.start < sel.start)
+                .last()
         }
-
-        hit
     }
 
     /// The number of the selected match, starting at 1.
@@ -780,17 +781,21 @@ impl Editor {
     /// Replaces the selected match, or all of them. None when the text would become too large; then
     /// nothing changes.
     pub fn replace(&mut self, replacer: &Replacer, all: bool) -> Option<usize> {
-        let only = (!all).then(|| self.buffer.primary().range());
-        let mut edits = replacer.edits(&self.buffer.text(), self.buffer.eol, only)?;
+        let text = self.buffer.text();
+        let mut within = self.searched();
 
-        if let Some(scope) = &mut self.scope {
-            edits.retain(|e| scope.start <= e.range.start && e.range.end <= scope.end);
-            let grown: usize = edits.iter().map(|e| e.text.len()).sum();
-            let removed: usize = edits.iter().map(|e| e.range.len()).sum();
-            scope.end = scope.end + grown - removed;
+        if !all {
+            let own = self.buffer.primary().range();
+            let is_inside = within.start <= own.start && own.end <= within.end;
+
+            if !is_inside || find_in(&replacer.pattern, &text, own.clone()).next() != Some(own.clone()) {
+                return Some(0);
+            }
+
+            within = own;
         }
 
-        let count = edits.len();
+        let (edits, count) = replacer.edits(&text, self.buffer.eol, within)?;
 
         if count > 0 {
             self.buffer.apply_around(edits);
@@ -822,7 +827,7 @@ impl Editor {
             return false;
         };
 
-        self.go_to(start, 0);
+        self.go_to(start, Spot::Bytes(0..0));
 
         true
     }
@@ -1102,16 +1107,23 @@ impl Editor {
     }
 
     fn same_words(&self) -> Option<SameWord> {
+        const MOST: usize = 200;
+
+        // The matches of a search are marked already, and several carets have their own marks.
+        if self.found_for.is_some() || self.buffer.sels().len() > 1 {
+            return None;
+        }
+
         let primary = self.buffer.primary();
         let whole = primary.is_empty();
         let own = if whole {
-            self.buffer.word_range(primary.head)
+            // One letter more, so that a part of a longer word does not count as a word.
+            self.buffer.word_near(primary.head, MOST + 1)
         } else {
             primary.range()
         };
 
-        // The matches of a search are marked already, and several carets have their own marks.
-        if !(2..=200).contains(&own.len()) || self.found_for.is_some() || self.buffer.sels().len() > 1 {
+        if !(2..=MOST).contains(&own.len()) {
             return None;
         }
 

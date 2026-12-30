@@ -58,8 +58,9 @@ Once a day Kilat asks GitHub for the newest version. It sends nothing about you 
 After a click and a yes, Kilat downloads it, checks its SHA-256 and replaces its own program file.
 This needs a folder where you may write, so not `C:\Program Files`.
 
-To publish a version, set it in `Cargo.toml` and push a tag such as `v0.2.0`. The workflow
-`release.yml` tests, builds and publishes it. The update check works only while the releases are public.
+To publish a version, set it in `Cargo.toml` as three numbers and run `cargo check`, which also writes
+it to `Cargo.lock`. Commit both files and push a tag such as `v0.2.0`. The workflow `release.yml`
+tests, builds and publishes it. The update check works only while the releases are public.
 
 ## Speed
 

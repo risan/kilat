@@ -4,6 +4,7 @@
 //! on screen are read from the disk when they are needed. A save copies every byte that the user did
 //! not change.
 
+use crate::buffer::Spot;
 use crate::files::{self, Expect, Stamp};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -682,8 +683,8 @@ impl RowFile {
         }
     }
 
-    /// The cell at a byte of a line, as the project search counts them. None when it is not known.
-    pub fn cell_at_line(&self, line: usize, byte: usize) -> Option<CellPos> {
+    /// The cell at a place in a line of the decoded text. None when it is not known.
+    pub fn cell_at_line(&self, line: usize, spot: &Spot) -> Option<CellPos> {
         let start = self.index.read().unwrap().marks[0].offset;
         let mut offset = start;
 
@@ -722,12 +723,19 @@ impl RowFile {
         let mut column = 0;
 
         if let Format::Csv { delimiter } = self.format {
-            // `byte` counts the decoded text from the start of the line.
+            let is_past = |before: &[u8]| {
+                let text = self.decode(before);
+
+                match spot {
+                    Spot::Bytes(range) => text.len() > range.start,
+                    Spot::Column(column) => text.chars().count() > *column,
+                }
+            };
             let bytes = &raw.bytes[range.clone()];
             let from = at.min(range.end) - range.start;
             column = fields(bytes, delimiter)
                 .iter()
-                .rposition(|f| f.start <= from || self.decode(&bytes[from..f.start]).len() <= byte)?;
+                .rposition(|f| f.start <= from || !is_past(&bytes[from..f.start]))?;
         }
 
         Some(CellPos {
@@ -1733,7 +1741,11 @@ mod tests {
     #[test]
     fn a_line_of_the_search_leads_to_its_cell() {
         let file = open("lines", b"\xEF\xBB\xBFa,b\n\"x\ny\",\"p\nq\"\nlast,\xC3\xA9 z\n");
-        let at = |line, byte| file.cell_at_line(line, byte).map(|c| (c.row, c.column));
+        let at = |line, byte: usize| {
+            let cell = file.cell_at_line(line, &Spot::Bytes(byte..byte));
+
+            cell.map(|c| (c.row, c.column))
+        };
         assert_eq!(at(0, 2), Some((0, 1)));
         assert_eq!(at(1, 1), Some((1, 0)));
         assert_eq!(at(2, 0), Some((1, 0)));
@@ -1741,6 +1753,11 @@ mod tests {
         assert_eq!(at(3, 0), Some((1, 1)));
         assert_eq!(at(4, 8), Some((2, 1)));
         assert_eq!(at(9, 0), None);
+
+        let file = open("columns", b"\xC3\xA9,b\n");
+        let at = |spot| file.cell_at_line(0, &spot).unwrap().column;
+        assert_eq!((at(Spot::Bytes(2..2)), at(Spot::Bytes(3..3))), (0, 1));
+        assert_eq!((at(Spot::Column(1)), at(Spot::Column(2))), (0, 1));
     }
 
     #[test]

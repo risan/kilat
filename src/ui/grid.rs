@@ -4,6 +4,7 @@ use super::chrome::wrap;
 use super::{Cursor, Input, Mods, Scroll, Ui, chart};
 use crate::app::{Action, ScrollId};
 use crate::text::{Family, Font};
+use kilat_core::buffer::Spot;
 use kilat_core::canvas::{Rect, mix, rgb, with_alpha};
 use kilat_core::office::sheet::{
     Cell, CellRange, CellStyle, ChartEnd, HAlign, Layout, RowBlock, SheetEvent, Value, Workbook,
@@ -110,7 +111,7 @@ pub struct Grid {
     /// Where to go when the scan has reached that place.
     place: Option<Place>,
     /// A line and a byte in it, as the project search counts them.
-    wanted_line: Option<(usize, usize)>,
+    wanted_line: Option<(usize, Spot)>,
     whole: Option<Whole>,
     /// How far the names of the sheets are scrolled, and whether the active one must be visible.
     sheets_x: i32,
@@ -341,8 +342,8 @@ impl Grid {
     }
 
     /// Goes to a place in the text of the file, as soon as its row is known.
-    pub fn go_to(&mut self, line: usize, byte: usize) {
-        self.wanted_line = Some((line, byte));
+    pub fn go_to(&mut self, line: usize, spot: Spot) {
+        self.wanted_line = Some((line, spot));
     }
 
     fn go_to_wanted_place(&mut self) {
@@ -354,8 +355,8 @@ impl Grid {
         let is_known = |row: u64| row < count || !scanning;
 
         // A row has at least one line, so this row is enough.
-        if let Some((line, byte)) = self.wanted_line.take_if(|w| is_known(w.0 as u64))
-            && let Some(cell) = rows.cell_at_line(line, byte)
+        if let Some((line, spot)) = self.wanted_line.take_if(|w| is_known(w.0 as u64))
+            && let Some(cell) = rows.cell_at_line(line, &spot)
         {
             self.select(cell.row, cell.column);
         }
@@ -389,7 +390,7 @@ impl Grid {
         }
     }
 
-    fn column_count(&self) -> usize {
+    pub fn column_count(&self) -> usize {
         match &self.source {
             Source::Rows(rows) => rows.columns(),
             Source::Book(book) => {
@@ -410,6 +411,10 @@ impl Grid {
     /// A search has to wait for the rest of the sheet. In a CSV or text file, it waits by itself.
     pub fn is_sheet_loading(&self) -> bool {
         matches!(self.source, Source::Book(_)) && self.is_loading()
+    }
+
+    pub fn is_workbook(&self) -> bool {
+        matches!(self.source, Source::Book(_))
     }
 
     pub fn is_editable(&self) -> bool {
@@ -1087,6 +1092,27 @@ impl Grid {
             row.min(self.row_count().saturating_sub(1)),
             column.min(self.column_count().saturating_sub(1)),
         )
+    }
+
+    /// Selects the cell under the mouse, unless it is selected or edited already. False when the open
+    /// cell cannot be accepted.
+    pub fn right_click(&mut self, ui: &mut Ui, x: i32, y: i32) -> bool {
+        let cell = self.cell_at(x, y);
+
+        if let Some(edit) = &self.edit
+            && edit.cell == cell
+        {
+            return true;
+        }
+
+        let (top, bottom, left, right) = self.selection();
+        let is_selected = (top..=bottom).contains(&cell.0) && (left..=right).contains(&cell.1);
+
+        if !is_selected || self.edit.is_some() {
+            self.mouse_down(ui, x, y, 1, Mods::default());
+        }
+
+        self.edit.is_none()
     }
 
     pub fn mouse_down(&mut self, _ui: &mut Ui, x: i32, y: i32, clicks: u32, mods: Mods) {

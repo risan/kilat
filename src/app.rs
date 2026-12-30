@@ -22,20 +22,19 @@ use crate::win::Window;
 use anyhow::{Context, Result, bail};
 use crop::Rope;
 use encoding_rs::Encoding;
-use kilat_core::buffer::{Buffer, Motion, Sel};
+use kilat_core::buffer::{Buffer, MAX_CARETS, Motion, Sel, Spot};
 use kilat_core::canvas::{Canvas, Rect};
 use kilat_core::definition::{self, Location};
-use kilat_core::files::{self, Expect, Stamp};
-use kilat_core::git::{self, HeadFile, Hunk, MAX_COMPARED, RepoStatus, Status};
+use kilat_core::files::{self, Expect, Identity, Stamp};
+use kilat_core::git::{self, Change, HeadFile, Hunk, MAX_COMPARED, RepoStatus, Status};
 use kilat_core::office::sheet::{SheetEvent, Workbook};
 use kilat_core::office::word::{self, Document};
 use kilat_core::rows::{CellPos, Format, RowFile};
-use kilat_core::search::{self, FileMatches, Replacer, SearchOption};
+use kilat_core::search::{self, FileMatches, Plan, Replacer, SearchOption};
 use kilat_core::syntax::Lang;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::io::{self, Read};
-use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -311,6 +310,7 @@ pub enum Action {
     OpenFolder(PathBuf),
     Open(PathBuf),
     Show(PathBuf),
+    ShowChanges(Change),
     /// The flag is for the path from the open folder.
     CopyPath(PathBuf, bool),
     /// The path is the file to change, or the folder for something new.
@@ -341,7 +341,7 @@ pub enum Focus {
     Replace,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub enum ModalAction {
     Cancel,
     Dismiss,
@@ -351,7 +351,7 @@ pub enum ModalAction {
     Reload(u64),
     Delete,
     ReplaceInProject,
-    Update,
+    Update(Release),
     ShowRelease,
     Restart,
 }
@@ -395,8 +395,8 @@ pub struct Tab {
     disk: Option<Stamp>,
     /// The tab compares two versions of its file.
     is_diff: bool,
-    /// Where to go once the file is loaded: a line and the bytes in it.
-    go_to: Option<(usize, Range<usize>)>,
+    /// Where to go once the file is loaded.
+    go_to: Option<(usize, Spot)>,
     /// The committed version is being read.
     base_running: bool,
     /// Cancels the load that runs now.
@@ -429,17 +429,13 @@ impl Tab {
     fn arrive(&mut self) {
         match &mut self.view {
             View::Editor(editor) => {
-                if let Some((line, range)) = self.go_to.take() {
-                    if range.is_empty() {
-                        editor.go_to(line, range.start);
-                    } else {
-                        editor.select_in_line(line, range);
-                    }
+                if let Some((line, spot)) = self.go_to.take() {
+                    editor.go_to(line, spot);
                 }
             }
             View::Grid(grid) => {
-                if let Some((line, range)) = self.go_to.take() {
-                    grid.go_to(line, range.start);
+                if let Some((line, spot)) = self.go_to.take() {
+                    grid.go_to(line, spot);
                 }
             }
             _ => {}
@@ -525,8 +521,18 @@ pub struct App {
     pub palette: Option<Palette>,
     pub modal: Option<Modal>,
     pub menu: Option<Menu>,
-    /// What the open question wants to delete.
-    deleting: Option<PathBuf>,
+    /// Questions that came up while another one was open.
+    waiting: VecDeque<Modal>,
+    /// The tab that is shown, by its id.
+    shown: Option<u64>,
+    /// What the open question wants to delete, as it was when the question came up.
+    deleting: Option<(PathBuf, Identity)>,
+    /// The replacement that the open question is about.
+    plan: Option<Plan>,
+    /// What is being deleted now.
+    removing: Option<PathBuf>,
+    /// Background work that changes files holds a copy.
+    changing: Arc<()>,
     pub find: Option<FindBar>,
     pub focus: Focus,
     files: Arc<Vec<String>>,
@@ -751,7 +757,12 @@ impl App {
             palette: None,
             modal: None,
             menu: None,
+            waiting: VecDeque::new(),
+            shown: None,
             deleting: None,
+            plan: None,
+            removing: None,
+            changing: Arc::default(),
             find: None,
             focus: Focus::View,
             files: Arc::default(),
@@ -839,6 +850,15 @@ impl App {
     pub fn select_tab(&mut self, index: usize) {
         self.active = index.min(self.tabs.len().saturating_sub(1));
         self.focus = Focus::View;
+        let shown = self.tab().map(|t| t.id);
+
+        // A list or a menu is about the tab that it was opened for.
+        if self.shown != shown {
+            self.shown = shown;
+            self.menu = None;
+            self.palette = None;
+        }
+
         // The answer to a question from another tab would be a surprise here.
         self.definition_cancel.store(true, Ordering::Relaxed);
 
@@ -863,15 +883,18 @@ impl App {
             && let Some((name, Some((line, column)))) = path.to_str().map(search::split_place)
             && Path::new(name).is_file()
         {
-            self.open(Path::new(name), Some((line - 1, column - 1..column - 1)));
+            self.open(Path::new(name), Some((line - 1, Spot::Column(column - 1))));
             return;
         }
 
         self.open(path, None);
     }
 
-    /// Opens a file, or shows its tab when it is already open. `go_to` is a line and the bytes in it.
-    pub fn open(&mut self, path: &Path, go_to: Option<(usize, Range<usize>)>) {
+    /// Opens a file, or shows its tab when it is already open.
+    pub fn open(&mut self, path: &Path, go_to: Option<(usize, Spot)>) {
+        // One file has one path, so that paths can be compared.
+        let path = &files::real_case(path);
+
         if path.is_dir() {
             self.open_folder(path);
             return;
@@ -1217,12 +1240,42 @@ impl App {
     }
 
     fn ask(&mut self, title: &str, text: &str, buttons: Vec<(&'static str, ModalAction)>) {
-        self.modal = Some(Modal {
+        self.ask_with(title, text, buttons, 0);
+    }
+
+    /// Asks something that the user does not expect now. Return takes the last button, which changes
+    /// nothing, because the user may be typing.
+    fn ask_later(&mut self, title: &str, text: &str, buttons: Vec<(&'static str, ModalAction)>) {
+        let last = buttons.len() - 1;
+        self.ask_with(title, text, buttons, last);
+    }
+
+    fn ask_with(
+        &mut self,
+        title: &str,
+        text: &str,
+        buttons: Vec<(&'static str, ModalAction)>,
+        default: usize,
+    ) {
+        let modal = Modal {
             title: title.to_owned(),
             text: text.to_owned(),
             buttons,
-        });
+            default,
+        };
+
+        if self.modal.is_some() {
+            self.waiting.push_back(modal);
+        } else {
+            self.modal = Some(modal);
+        }
+
         self.redraw();
+    }
+
+    /// Whether files are being replaced or deleted in the background.
+    fn is_changing(&self) -> bool {
+        Arc::strong_count(&self.changing) > 1
     }
 
     fn show_error(&mut self, title: &str, error: &str) {
@@ -1244,11 +1297,18 @@ impl App {
 
     /// Saves a tab, or asks first when something would be lost. Ends in `saved`.
     fn save_tab(&mut self, index: usize, request: SaveRequest) {
-        let Some(tab) = self.tabs.get_mut(index) else {
+        let Some(tab) = self.tabs.get(index) else {
             return;
         };
 
         let id = tab.id;
+        let is_removed = |gone: &PathBuf| tab.path.as_ref().is_some_and(|p| p.starts_with(gone));
+
+        if self.is_changing() && self.removing.as_ref().is_some_and(is_removed) {
+            self.say("This file is being deleted.");
+            self.stay_open();
+            return;
+        }
 
         match &tab.view {
             View::Editor(editor) if !request.to_utf8 && !editor.buffer.fits_encoding() => {
@@ -1408,7 +1468,7 @@ impl App {
         match result {
             Ok(stamp) => {
                 let lang = Lang::detect(&path, &self.first_line(index));
-                let is_settings = path == crate::settings::path();
+                let is_settings = path == files::real_case(&crate::settings::path());
                 let tab = &mut self.tabs[index];
                 tab.disk = stamp;
                 tab.title = file_title(&path);
@@ -1481,9 +1541,7 @@ impl App {
                     return;
                 };
 
-                editor.buffer.reload(&text);
-                editor.buffer.encoding = encoding;
-                editor.buffer.bom = bom;
+                editor.buffer.reload(&text, encoding, bom);
                 tab.disk = stamp;
                 tab.base_wanted = true;
             }
@@ -1502,6 +1560,7 @@ impl App {
             return;
         }
 
+        let path = &files::real_case(path);
         self.root = Some(path.to_owned());
         self.settings.remember_folder(path);
         self.sidebar.set_status(None);
@@ -1752,7 +1811,7 @@ impl App {
     /// Opens a place and remembers the current one for "Go back".
     pub fn jump(&mut self, path: &Path, line: usize, column: usize) {
         self.remember_place();
-        self.open(path, Some((line, column..column)));
+        self.open(path, Some((line, Spot::Bytes(column..column))));
     }
 
     fn go_back(&mut self, forward: bool) {
@@ -1774,7 +1833,7 @@ impl App {
             to.push(place);
         }
 
-        self.open(&path, Some((line, column..column)));
+        self.open(&path, Some((line, Spot::Bytes(column..column))));
     }
 
     fn go_to_definition(&mut self, at: Option<usize>) {
@@ -1875,7 +1934,7 @@ impl App {
                     self.remember_place();
                     self.open(
                         &path,
-                        place.map(|(line, column)| (line - 1, column - 1..column - 1)),
+                        place.map(|(line, column)| (line - 1, Spot::Column(column - 1))),
                     );
                 }
             }
@@ -1893,7 +1952,7 @@ impl App {
                 if let (Some((line, column)), Some((path, ..))) = (palette.symbol(index), self.place()) {
                     self.jump(&path, line, column);
                 } else if let (Some((line, column)), Some(editor)) = (palette.symbol(index), self.editor()) {
-                    editor.go_to(line, column);
+                    editor.go_to(line, Spot::Bytes(column..column));
                 }
             }
             PaletteKind::Line => {
@@ -1903,8 +1962,11 @@ impl App {
                 };
 
                 match self.tabs.get_mut(self.active).map(|t| &mut t.view) {
-                    Some(View::Editor(editor)) => editor.go_to(line - 1, column - 1),
-                    Some(View::Grid(grid)) => grid.select(line as u64 - 1, 0),
+                    Some(View::Editor(editor)) => editor.go_to(line - 1, Spot::Column(column - 1)),
+                    Some(View::Grid(grid)) => {
+                        let last = grid.column_count().saturating_sub(1);
+                        grid.select(line as u64 - 1, (column - 1).min(last));
+                    }
                     _ => {}
                 }
             }
@@ -1932,9 +1994,18 @@ impl App {
             return;
         };
 
+        let unsaved: HashMap<PathBuf, String> = self
+            .tabs
+            .iter()
+            .filter(|t| !t.is_diff)
+            .filter_map(|t| match (&t.view, &t.path) {
+                (View::Editor(e), Some(path)) if e.buffer.is_dirty() => Some((path.clone(), e.buffer.text())),
+                _ => None,
+            })
+            .collect();
         let proxy = self.proxy.clone();
         spawn("search", move || {
-            let result = search::search(&root, &query, &cancel, &|found| {
+            let result = search::search(&root, &query, &unsaved, &cancel, &|found| {
                 proxy.send(Msg::Found(job, found));
             });
             proxy.send(Msg::SearchDone(job, result.err()));
@@ -2261,7 +2332,12 @@ impl App {
             Cmd::MoveLineDown => buffer.move_lines(true),
             Cmd::Duplicate => buffer.duplicate(false),
             Cmd::DuplicateAbove => buffer.duplicate(true),
-            Cmd::SelectAllOccurrences => buffer.select_all_occurrences(),
+            Cmd::SelectAllOccurrences => {
+                if !buffer.select_all_occurrences() {
+                    self.say(&format!("Only {MAX_CARETS} places are selected. There are more."));
+                    return;
+                }
+            }
             Cmd::SelectLine => buffer.select_lines(),
             Cmd::JoinLines => buffer.join_lines(),
             Cmd::SortLines => buffer.sort_lines(),
@@ -2382,7 +2458,7 @@ impl App {
         for tab in &mut self.tabs {
             if let View::Editor(editor) = &mut tab.view {
                 editor.update_found(None);
-                editor.scope = None;
+                editor.buffer.scope = None;
             }
         }
     }
@@ -2488,7 +2564,8 @@ impl App {
         };
 
         self.redraw();
-        let Some(&(_, action)) = modal.buttons.get(index) else {
+        self.modal = self.waiting.pop_front();
+        let Some((_, action)) = modal.buttons.into_iter().nth(index) else {
             return;
         };
 
@@ -2497,11 +2574,12 @@ impl App {
         match action {
             ModalAction::Cancel => {
                 self.deleting = None;
+                self.plan = None;
                 self.stay_open();
             }
             ModalAction::Delete => self.delete(),
             ModalAction::ReplaceInProject => self.replace_in_project(),
-            ModalAction::Update => self.install_update(),
+            ModalAction::Update(release) => self.install_update(release),
             ModalAction::ShowRelease => self.window.open_link(crate::update::PAGE),
             ModalAction::Restart => {
                 self.restarts = true;
@@ -2552,6 +2630,12 @@ impl App {
         let is_saving = |t: &Tab| matches!(&t.view, View::Grid(g) if g.is_saving());
 
         if self.modal.is_some() || !self.closing.is_empty() || self.tabs.iter().any(is_saving) {
+            return;
+        }
+
+        // Half of the files would be changed. The end of that work calls this again.
+        if self.is_changing() {
+            self.say("Kilat closes when all files are changed.");
             return;
         }
 
@@ -2622,7 +2706,7 @@ impl App {
         self.settings.files.extend(files);
         let is_saving = |t: &Tab| matches!(&t.view, View::Grid(g) if g.is_saving());
 
-        self.settings.save() && failed.is_empty() && !self.tabs.iter().any(is_saving)
+        self.settings.save() && failed.is_empty() && !self.is_changing() && !self.tabs.iter().any(is_saving)
     }
 
     // ---- Input
@@ -2686,7 +2770,7 @@ impl App {
                     let cancel = modal.buttons.iter().position(|b| b.1 == ModalAction::Cancel);
                     self.modal_button(cancel.unwrap_or(modal.buttons.len() - 1));
                 }
-                VK_RETURN => self.modal_button(0),
+                VK_RETURN => self.modal_button(modal.default),
                 _ => {}
             }
 
@@ -2840,10 +2924,10 @@ impl App {
                 self.sidebar.step(PAGE);
             }
             VK_HOME => {
-                self.sidebar.step(isize::MIN);
+                self.sidebar.go_to_end(false);
             }
             VK_END => {
-                self.sidebar.step(isize::MAX);
+                self.sidebar.go_to_end(true);
             }
             VK_LEFT | VK_RIGHT => self.sidebar.arrow(key == VK_RIGHT),
             VK_RETURN => {
@@ -3403,9 +3487,11 @@ impl App {
             Action::FindInSelection => {
                 if let Some(editor) = self.editor() {
                     let range = editor.buffer.primary().range();
-                    let scope = Some(range).filter(|r| editor.scope.is_none() && !r.is_empty());
+                    let scope = Some(range).filter(|r| editor.buffer.scope.is_none() && !r.is_empty());
                     editor.set_scope(scope);
                 }
+
+                self.update_find();
             }
             Action::ToggleSearchReplace => {
                 self.sidebar.show_replace = !self.sidebar.show_replace;
@@ -3427,6 +3513,7 @@ impl App {
                 self.remember_place();
                 self.open(&path, None);
             }
+            Action::ShowChanges(change) => self.show_diff(&change.path, Some(change.old)),
             Action::Show(path) => self.window.show_in_explorer(&path),
             Action::CopyPath(path, relative) => self.copy_path(&path, relative),
             Action::File(op, path) => self.start_file_op(op, path),
@@ -3482,7 +3569,7 @@ impl App {
             SidebarMode::Search => {
                 if let Some((path, line, range)) = self.sidebar.click_match(row) {
                     self.remember_place();
-                    self.open(&path, Some((line, range)));
+                    self.open(&path, Some((line, Spot::Bytes(range))));
                 }
             }
             SidebarMode::Changes => {
@@ -3511,7 +3598,13 @@ impl App {
 
         if let Drag::View = drag {
             match self.tab_mut().map(|t| &mut t.view) {
-                Some(View::Editor(editor)) => editor.mouse_up(),
+                Some(View::Editor(editor)) => {
+                    editor.mouse_up();
+
+                    if editor.buffer.sels().len() == MAX_CARETS {
+                        self.say(&format!("Only {MAX_CARETS} rows are selected."));
+                    }
+                }
                 Some(View::Doc(doc)) => doc.mouse_up(),
                 Some(View::Grid(grid)) => grid.mouse_up(),
                 _ => {}

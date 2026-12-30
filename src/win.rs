@@ -361,6 +361,7 @@ impl Window {
             let item: IShellItem = SHCreateItemFromParsingName(&HSTRING::from(path), None)?;
             work.DeleteItem(&item, None)?;
             work.PerformOperations()?;
+            anyhow::ensure!(!work.GetAnyOperationsAborted()?.as_bool(), "Windows stopped it.");
         }
 
         Ok(())
@@ -619,12 +620,14 @@ pub fn run(settings: Settings, paths: Vec<PathBuf>) -> anyhow::Result<()> {
             app.window.restart_blink();
             app.check_for_update(false);
         });
-        crate::update::clean_up();
+        std::thread::spawn(crate::update::clean_up);
 
         message_loop(hwnd);
+        crate::update::stop();
 
         if let Some(exe) = with_app(|app| app.restart.take().filter(|_| app.restarts)).flatten() {
-            std::process::Command::new(exe).spawn()?;
+            // Another window may still be open, and it is the old version.
+            std::process::Command::new(exe).arg("--new-window").spawn()?;
         }
     }
 
@@ -1087,6 +1090,13 @@ fn handle(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
 
             // Windows then tells the user that Kilat still has something open.
             LRESULT((ready == Some(true)) as isize)
+        }
+        WM_ENDSESSION => {
+            if wparam.0 != 0 {
+                crate::update::stop();
+            }
+
+            done
         }
         WM_CLOSE => {
             let quit = with_app(|app| {

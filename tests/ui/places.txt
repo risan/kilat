@@ -50,3 +50,25 @@ run Change indentation
 type 2 spaces
 key enter
 expect   a\nb\nc\nd\n
+# A column counts characters.
+write app/letters.txt \xC3\xA9x\n
+open app/letters.txt
+settle
+key ctrl+g
+type 1:2
+key enter
+type -
+expect é-x\n
+# Another window or the user changed the file: that stays.
+run Close all tabs
+write data/settings.txt updates=0\ntab_width=3\n
+run Open settings
+settle
+key ctrl+f
+type updates=0
+key enter
+expect-line 6
+key esc
+run Close all tabs
+open app/one.txt
+settle

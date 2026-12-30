@@ -84,8 +84,10 @@ pub struct Sidebar {
     pub scroll: Scroll,
     rows: Vec<TreeRow>,
     open: HashSet<PathBuf>,
-    /// Changes with `rows` and `open`, so that an old reading of the folders can be told apart.
+    /// Changes with `rows` and `open` and with each reading, so that an old one can be told apart.
     tree_job: u64,
+    /// The reading in the background that was asked for last.
+    last_read: u64,
     selected: Option<PathBuf>,
     /// The selected row in the list of changes.
     change: Option<usize>,
@@ -124,6 +126,7 @@ impl Sidebar {
             rows: Vec::new(),
             open: HashSet::new(),
             tree_job: 0,
+            last_read: 0,
             selected: None,
             change: None,
             changes: 0,
@@ -169,11 +172,19 @@ impl Sidebar {
     }
 
     /// What a thread needs to read the tree, and the number for `set_tree`.
-    pub fn tree(&self) -> (u64, HashSet<PathBuf>) {
+    pub fn tree(&mut self) -> (u64, HashSet<PathBuf>) {
+        self.tree_job += 1;
+        self.last_read = self.tree_job;
+
         (self.tree_job, self.open.clone())
     }
 
-    /// False when a folder was opened or closed meanwhile.
+    /// Whether no newer reading is on its way.
+    pub fn is_last_read(&self, job: u64) -> bool {
+        self.last_read == job
+    }
+
+    /// False when the folders were read again, opened or closed meanwhile.
     pub fn set_tree(&mut self, job: u64, rows: Vec<TreeRow>) -> bool {
         if job != self.tree_job {
             return false;
@@ -208,6 +219,7 @@ impl Sidebar {
     /// A file or folder got another path.
     pub fn moved(&mut self, from: &Path, to: &Path) {
         let new = |path: &Path| crate::app::moved_path(path, from, to).unwrap_or_else(|| path.to_owned());
+        self.tree_job += 1;
         self.open = self.open.iter().map(|p| new(p)).collect();
         self.selected = self.selected.as_deref().map(new);
     }
@@ -273,6 +285,15 @@ impl Sidebar {
         self.reveal = true;
 
         true
+    }
+
+    /// Selects the first or the last row.
+    pub fn go_to_end(&mut self, last: bool) {
+        if let Some(row) = self.row_count().checked_sub(1) {
+            self.sort_found();
+            self.set_current(if last { row } else { 0 });
+            self.reveal = true;
+        }
     }
 
     /// The right arrow key opens a folder or enters it. The left one closes it, or goes to the
@@ -432,11 +453,24 @@ impl Sidebar {
         self.error = error;
     }
 
-    /// The files with matches, when the search found all of them.
-    pub fn all_found(&self) -> Option<Vec<PathBuf>> {
-        let complete = !self.searching && self.error.is_none() && self.matches < MAX_MATCHES;
+    /// The files with matches, when the search is done. The error is a text for the user.
+    pub fn all_found(&self) -> Result<&[FileMatches], String> {
+        if self.searching || self.error.is_some() {
+            return Err("Wait for the search, or search again.".to_owned());
+        }
 
-        complete.then(|| self.found.iter().map(|f| f.path.clone()).collect())
+        if self.matches >= MAX_MATCHES {
+            return Err("There are too many matches to replace all at once.".to_owned());
+        }
+
+        // The question before a replacement has to name what will change.
+        match self.found.iter().find(|f| f.cut) {
+            Some(file) => Err(format!(
+                "{} has too many matches. Open it and replace them there.",
+                file_title(&file.path)
+            )),
+            None => Ok(&self.found),
+        }
     }
 
     pub fn match_count(&self) -> usize {

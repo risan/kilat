@@ -9,3 +9,16 @@ newest 0.0.1
 expect-question 
 newest nonsense
 expect-question No answer about new versions
+key enter
+expect-question 
+# It came up by itself, so Return installs nothing.
+newest 999.0.0
+expect-question Kilat 999.0.0 is available
+newest nonsense
+expect-question Kilat 999.0.0 is available
+key enter
+# A second question waits for the answer to the first one.
+expect-question No answer about new versions
+key enter
+expect-question 
+expect-toast Kilat 0.1.0 is the newest version.

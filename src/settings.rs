@@ -29,6 +29,8 @@ pub struct Settings {
     pub active: usize,
     /// x, y, width, height, and 1 when maximized.
     pub window: Option<[i32; 5]>,
+    /// What the file said when it was read or written last, to see what changed here since then.
+    base: Option<Box<Settings>>,
 }
 
 impl Default for Settings {
@@ -49,8 +51,21 @@ impl Default for Settings {
             files: Vec::new(),
             active: 0,
             window: None,
+            base: None,
         }
     }
+}
+
+/// Copies the settings that are not about one window, where `$when` is true for the two values.
+macro_rules! copy_preferences {
+    ($from:expr => $to:expr, $when:expr) => {
+        copy_preferences!($from => $to, $when, theme font font_size wrap tab_width updates update_checked update_found)
+    };
+    ($from:expr => $to:expr, $when:expr, $($name:ident)*) => {
+        $(if $when.$name != $from.$name {
+            $to.$name = $from.$name.clone();
+        })*
+    };
 }
 
 pub fn path() -> PathBuf {
@@ -100,7 +115,42 @@ impl Settings {
             }
         }
 
+        settings.base = Some(Box::new(settings.clone()));
+
         settings
+    }
+
+    /// Takes over everything that is not about one window.
+    pub fn take_preferences(&mut self, new: Settings) {
+        copy_preferences!(new => self, self);
+        self.base = Some(Box::new(Settings { base: None, ..new }));
+    }
+
+    /// The file as it is now, with the preferences that changed here.
+    fn merged(&self) -> Settings {
+        let base = self.base.as_deref().cloned().unwrap_or_default();
+        let mut new = Self::load();
+        copy_preferences!(self => new, base);
+
+        new
+    }
+
+    /// Writes the preferences only: the session in the file may be the one of another window. False
+    /// when the settings could not be written.
+    pub fn save_preferences(&mut self) -> bool {
+        // Without a file there is nothing to merge with.
+        let new = if path().exists() {
+            self.merged()
+        } else {
+            self.clone()
+        };
+        let is_written = new.write();
+
+        if is_written {
+            self.take_preferences(new);
+        }
+
+        is_written
     }
 
     /// A folder was opened.
@@ -110,8 +160,16 @@ impl Settings {
         self.recent.truncate(10);
     }
 
-    /// False when the settings could not be written.
-    pub fn save(&self) -> bool {
+    /// Writes everything. False when the settings could not be written.
+    pub fn save(&mut self) -> bool {
+        if path().exists() {
+            self.take_preferences(self.merged());
+        }
+
+        self.write()
+    }
+
+    fn write(&self) -> bool {
         let mut text = format!(
             "theme={}\nfont={}\nfont_size={}\nwrap={}\ntab_width={}\nupdates={}\nupdate_checked={}\n\
              update_found={}\nsidebar={}\nsidebar_width={}\nactive={}\n",
@@ -155,5 +213,35 @@ impl Settings {
             "light" => false,
             _ => crate::win::system_is_dark(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_window_changes_only_what_the_user_changed_there() {
+        let mut settings = Settings::default();
+        let mut new = settings.clone();
+        new.updates = false;
+        new.files.push("a".into());
+        settings.take_preferences(new);
+        // The session belongs to the window.
+        assert!(!settings.updates && settings.files.is_empty());
+
+        settings.theme = "light".into();
+        let base = settings.base.clone().unwrap();
+        // Another window changed two settings, and one of them was changed here too.
+        let mut disk = Settings {
+            theme: "dark".into(),
+            wrap: true,
+            ..Settings::default()
+        };
+        copy_preferences!(settings => disk, base);
+        assert_eq!(
+            (disk.theme.as_str(), disk.wrap, disk.updates),
+            ("light", true, true)
+        );
     }
 }

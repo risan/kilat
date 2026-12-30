@@ -13,14 +13,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::*;
 
 pub fn run(script: &Path) -> Result<()> {
     let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
-    let mut app = App::new(
-        Window::none(),
-        Settings {
-            theme: "dark".into(),
-            ..Settings::default()
-        },
-        1.25,
-    )?;
+    let mut settings = Settings::default();
+    settings.theme = "dark".into();
+    let mut app = App::new(Window::none(), settings, 1.25)?;
     app.resize(1500, 940);
     let folder = script.parent().unwrap_or(Path::new("."));
 

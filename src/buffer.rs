@@ -49,6 +49,15 @@ pub struct Edit {
     pub text: String,
 }
 
+/// A place in a line.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Spot {
+    /// Bytes from the start of the line, which may go beyond its end.
+    Bytes(Range<usize>),
+    /// Characters before the place, as the user counts them.
+    Column(usize),
+}
+
 /// Lines `line..line + removed` became `line..line + inserted`. Line `line` itself always changed.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LineChange {
@@ -69,6 +78,17 @@ struct Group {
     before: Vec<Sel>,
     after: Vec<Sel>,
     typing: bool,
+    /// The format on the other side of this step, when the step changes it.
+    format: Option<Format>,
+}
+
+/// What a file has besides its text.
+#[derive(Clone, Debug, PartialEq)]
+struct Format {
+    encoding: &'static Encoding,
+    bom: bool,
+    eol: &'static str,
+    indent: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -83,7 +103,7 @@ pub enum Motion {
     End,
 }
 
-const MAX_CARETS: usize = 10_000;
+pub const MAX_CARETS: usize = 10_000;
 
 pub struct Buffer {
     rope: Rope,
@@ -100,6 +120,8 @@ pub struct Buffer {
     pub indent: String,
     /// The columns that a tab takes on the screen.
     pub tab_width: usize,
+    /// The part of the text that a search is limited to. It moves along with the text around it.
+    pub scope: Option<Range<usize>>,
     /// Consumed by the view to update its caches.
     pub line_changes: Vec<LineChange>,
 }
@@ -129,6 +151,17 @@ pub fn decode(bytes: &[u8]) -> Option<(String, &'static Encoding, bool)> {
             Some((text.into_owned(), WINDOWS_1252, false))
         }
     }
+}
+
+/// Decodes with an encoding that the user chose. None when a save would change the bytes, also when
+/// they are no valid text in this encoding.
+pub fn decode_as(bytes: &[u8], encoding: &'static Encoding) -> Option<(String, bool)> {
+    let without_bom = bytes.strip_prefix(b"\xEF\xBB\xBF").filter(|_| encoding == UTF_8);
+    let body = without_bom.unwrap_or(bytes);
+    let text = encoding.decode_without_bom_handling_and_without_replacement(body)?;
+    let (back, _, has_unknown) = encoding.encode(&text);
+
+    (!has_unknown && *back == *body).then(|| (text.into_owned(), without_bom.is_some()))
 }
 
 fn detect_eol(text: &str) -> &'static str {
@@ -224,6 +257,7 @@ impl Buffer {
             eol: detect_eol(text),
             indent: detect_indent(text, lang),
             tab_width: 4,
+            scope: None,
             line_changes: Vec::new(),
         }
     }
@@ -451,7 +485,22 @@ impl Buffer {
             removed: memchr::memchr_iter(b'\n', removed.as_bytes()).count() + 1,
             inserted: memchr::memchr_iter(b'\n', text.as_bytes()).count() + 1,
         });
-        self.rope.replace(range, text);
+        self.rope.replace(range.clone(), text);
+
+        if let Some(scope) = &mut self.scope {
+            // Text that replaces an end of the scope is outside of it.
+            let moved = |at: usize, inside: usize| {
+                if at <= range.start {
+                    at
+                } else if range.end <= at {
+                    at - range.len() + text.len()
+                } else {
+                    inside
+                }
+            };
+            scope.start = moved(scope.start, range.start + text.len());
+            scope.end = moved(scope.end, range.start).max(scope.start);
+        }
 
         removed
     }
@@ -460,8 +509,13 @@ impl Buffer {
     pub fn apply(&mut self, edits: Vec<Edit>, after: Vec<Sel>, typing: bool) {
         if edits.iter().all(|e| e.range.is_empty() && e.text.is_empty()) {
             self.set_sels(after);
-            return;
+        } else {
+            self.apply_with(edits, after, typing, None);
         }
+    }
+
+    fn apply_with(&mut self, edits: Vec<Edit>, after: Vec<Sel>, typing: bool, format: Option<Format>) {
+        let format = format.map(|format| self.swap_format(format));
 
         let before = self.sels.clone();
         let mut changes = Vec::with_capacity(edits.len());
@@ -507,7 +561,28 @@ impl Buffer {
             before,
             after,
             typing,
+            format,
         });
+    }
+
+    fn format(&self) -> Format {
+        Format {
+            encoding: self.encoding,
+            bom: self.bom,
+            eol: self.eol,
+            indent: self.indent.clone(),
+        }
+    }
+
+    /// Takes over a format and returns the one before.
+    fn swap_format(&mut self, format: Format) -> Format {
+        let old = self.format();
+        self.encoding = format.encoding;
+        self.bom = format.bom;
+        self.eol = format.eol;
+        self.indent = format.indent;
+
+        old
     }
 
     pub fn undo(&mut self) -> bool {
@@ -523,6 +598,7 @@ impl Buffer {
         }
 
         group.typing = false;
+        group.format = group.format.map(|format| self.swap_format(format));
         self.version += 1;
         self.set_sels(group.before.clone());
         self.redo.push(group);
@@ -531,9 +607,11 @@ impl Buffer {
     }
 
     pub fn redo(&mut self) -> bool {
-        let Some(group) = self.redo.pop() else {
+        let Some(mut group) = self.redo.pop() else {
             return false;
         };
+
+        group.format = group.format.map(|format| self.swap_format(format));
 
         for change in &group.changes {
             self.splice(
@@ -550,11 +628,18 @@ impl Buffer {
     }
 
     /// Replaces the whole text after a change on disk, as an undo step that counts as saved.
-    pub fn reload(&mut self, text: &str) {
+    pub fn reload(&mut self, text: &str, encoding: &'static Encoding, bom: bool) {
         let old = self.text();
-        self.eol = detect_eol(text);
+        let format = Format {
+            encoding,
+            bom,
+            eol: detect_eol(text),
+            indent: self.indent.clone(),
+        };
 
-        if old != text {
+        if old == text {
+            self.swap_format(format);
+        } else {
             let mut start = old.bytes().zip(text.bytes()).take_while(|(a, b)| a == b).count();
 
             while !old.is_char_boundary(start) || !text.is_char_boundary(start) {
@@ -577,7 +662,7 @@ impl Buffer {
                 range: start..old.len() - tail,
                 text: text[start..text.len() - tail].to_owned(),
             };
-            self.apply(vec![edit], sels, false);
+            self.apply_with(vec![edit], sels, false, Some(format));
         }
 
         self.mark_saved();
@@ -938,6 +1023,11 @@ impl Buffer {
     }
 
     pub fn word_range(&self, at: usize) -> Range<usize> {
+        self.word_near(at, usize::MAX)
+    }
+
+    /// The same, but it reads at most so many letters to each side.
+    pub fn word_near(&self, at: usize, most: usize) -> Range<usize> {
         let line = self.line_of(at);
         let (start, end) = (self.line_start(line), self.line_end(line));
         let at = at.min(end);
@@ -961,6 +1051,7 @@ impl Buffer {
             .byte_slice(start..at)
             .chars()
             .rev()
+            .take(most)
             .take_while(|c| class(*c) == kind)
             .map(char::len_utf8)
             .sum();
@@ -968,6 +1059,7 @@ impl Buffer {
             .rope
             .byte_slice(at..end)
             .chars()
+            .take(most)
             .take_while(|c| class(*c) == kind)
             .map(char::len_utf8)
             .sum();
@@ -1360,26 +1452,36 @@ impl Buffer {
         }
     }
 
-    /// Selects every place with the text of the selection, or with the word at the caret.
-    pub fn select_all_occurrences(&mut self) {
+    /// Selects every place with the text of the selection, or with the word at the caret. False when
+    /// there are more than `MAX_CARETS`.
+    pub fn select_all_occurrences(&mut self) -> bool {
         if self.primary().is_empty() {
             self.select_next_occurrence();
         }
 
-        let primary = self.primary();
-        let needle = self.slice(primary.range());
+        let own = self.primary().range();
 
-        if needle.is_empty() {
-            return;
+        if own.is_empty() {
+            return true;
         }
 
-        let mut sels: Vec<Sel> = memchr::memmem::find_iter(self.text().as_bytes(), needle.as_bytes())
+        let text = self.text();
+        let needle = &text.as_bytes()[own.clone()];
+        let places = |part: Range<usize>| {
+            memchr::memmem::find_iter(&text.as_bytes()[part.clone()], needle)
+                .map(move |at| Sel::new(part.start + at, part.start + at + needle.len()))
+        };
+        // Around the selection, which stays: a place that overlaps it is another one.
+        let mut sels: Vec<Sel> = places(0..own.start)
+            .chain(places(own.end..text.len()))
             .take(MAX_CARETS)
-            .map(|at| Sel::new(at, at + needle.len()))
-            .filter(|sel| sel.range() != primary.range())
             .collect();
-        sels.push(Sel::new(primary.range().start, primary.range().end));
+        let is_all = sels.len() < MAX_CARETS;
+        sels.truncate(MAX_CARETS - 1);
+        sels.push(Sel::new(own.start, own.end));
         self.set_sels(sels);
+
+        is_all
     }
 
     /// Selects whole lines; the next call adds the line below.
@@ -1479,7 +1581,6 @@ impl Buffer {
             .map(|sel| self.lines_of(sel))
             .map(|lines| self.line_start(lines.start)..self.line_end(lines.end - 1))
             .collect();
-        ranges.dedup_by(|b, a| b.start < a.end);
 
         if ranges.is_empty() {
             let mut last = self.line_count() - 1;
@@ -1492,27 +1593,45 @@ impl Buffer {
             ranges.push(0..self.line_end(last));
         }
 
-        let eol = self.eol;
         self.rewrite(ranges, |text| {
-            let mut lines: Vec<&str> = text.lines().collect();
-            lines.sort_by_cached_key(|line| line.to_lowercase());
+            let (mut lines, mut ends) = (Vec::new(), Vec::new());
 
-            lines.join(eol)
+            for line in text.split('\n') {
+                let bare = line.strip_suffix('\r').unwrap_or(line);
+                lines.push(bare);
+                ends.push(&line[bare.len()..]);
+            }
+
+            lines.sort_by_cached_key(|line| line.to_lowercase());
+            // The line endings stay where they are: a file can have both kinds.
+            let lines: Vec<String> = lines
+                .iter()
+                .zip(ends)
+                .map(|(l, end)| format!("{l}{end}"))
+                .collect();
+
+            lines.join("\n")
         });
     }
 
     /// Replaces ranges, which must be sorted, with a change of their text, and selects the result.
-    fn rewrite(&mut self, ranges: Vec<Range<usize>>, change: impl Fn(&str) -> String) {
+    fn rewrite(&mut self, mut ranges: Vec<Range<usize>>, change: impl Fn(&str) -> String) {
+        // Two selections in one line, or two carets in one word.
+        ranges.dedup_by(|next, last| {
+            let overlaps = next.start < last.end;
+
+            if overlaps {
+                last.end = last.end.max(next.end);
+            }
+
+            overlaps
+        });
+
         let mut edits: Vec<Edit> = Vec::new();
         let mut after = Vec::new();
         let mut shift = 0isize;
 
         for range in ranges {
-            // Two carets in one word.
-            if edits.last().is_some_and(|last| range.start < last.range.end) {
-                continue;
-            }
-
             let text = change(&self.slice(range.clone()));
             let start = (range.start as isize + shift) as usize;
             after.push(Sel::new(start, start + text.len()));
@@ -1549,7 +1668,10 @@ impl Buffer {
             .sels
             .iter()
             .map(|sel| match self.matching_bracket(sel.head) {
-                Some((open, close)) if sel.head.abs_diff(open) <= 1 => Sel::caret(close),
+                // The bracket behind the caret counts first: in `()` it may be next to both.
+                Some((open, close)) if sel.head == open || (sel.head == open + 1 && sel.head != close) => {
+                    Sel::caret(close)
+                }
                 Some((open, _)) => Sel::caret(open),
                 None => *sel,
             })
@@ -1559,8 +1681,8 @@ impl Buffer {
 
     /// Changes all line endings.
     pub fn set_eol(&mut self, eol: &'static str) {
-        self.eol = eol;
-        self.convert(|text| text.replace("\r\n", "\n").replace('\n', eol));
+        let format = Format { eol, ..self.format() };
+        self.convert(format, |text| text.replace("\r\n", "\n").replace('\n', eol));
     }
 
     /// Changes the indentation of all lines from tabs to spaces or back.
@@ -1570,8 +1692,11 @@ impl Buffer {
         } else {
             self.indent.len()
         };
-        self.indent = indent.to_owned();
-        self.convert(|text| {
+        let format = Format {
+            indent: indent.to_owned(),
+            ..self.format()
+        };
+        self.convert(format, |text| {
             let mut out = String::with_capacity(text.len());
 
             for line in text.split_inclusive('\n') {
@@ -1589,11 +1714,12 @@ impl Buffer {
     }
 
     /// Changes the whole text and keeps the caret where it was.
-    fn convert(&mut self, change: impl Fn(&str) -> String) {
+    fn convert(&mut self, format: Format, change: impl Fn(&str) -> String) {
         let old = self.text();
         let new = change(&old);
 
         if old == new {
+            self.swap_format(format);
             return;
         }
 
@@ -1602,15 +1728,20 @@ impl Buffer {
             range: 0..old.len(),
             text: new,
         };
-        self.apply(vec![edit], vec![Sel::caret(caret)], false);
+        self.apply_with(vec![edit], vec![Sel::caret(caret)], false, Some(format));
     }
 
-    /// The file is written in this encoding from now on.
+    /// The file is written in this encoding from now on. This is a step that undo takes back.
     pub fn set_encoding(&mut self, encoding: &'static Encoding, bom: bool) {
-        self.encoding = encoding;
-        self.bom = bom;
-        // No step of the undo history has this number: the file on the disk is another one.
-        self.saved_id = u64::MAX;
+        let format = Format {
+            encoding,
+            bom,
+            ..self.format()
+        };
+
+        if format != self.format() {
+            self.apply_with(Vec::new(), self.sels.clone(), false, Some(format));
+        }
     }
 
     /// The text for the clipboard. Without a selection it is the whole line.
@@ -1783,6 +1914,17 @@ mod tests {
         assert_eq!(ranges(&b), [0..2, 4..6, 7..9]);
         assert_eq!(b.primary().range(), 0..2);
 
+        // A place that overlaps the selection is left out.
+        let mut b = with("aaa aaaa", &[(1, 3)]);
+        assert!(b.select_all_occurrences());
+        assert_eq!(ranges(&b), [1..3, 4..6, 6..8]);
+        let mut b = with(&"a ".repeat(MAX_CARETS), &[(0, 1)]);
+        assert!(b.select_all_occurrences());
+        assert_eq!(b.sels().len(), MAX_CARETS);
+        let mut b = with(&"a ".repeat(MAX_CARETS + 1), &[(0, 1)]);
+        assert!(!b.select_all_occurrences());
+        assert_eq!((b.sels().len(), b.primary().range()), (MAX_CARETS, 0..1));
+
         let mut b = with("ab\ncd\nef", &[(4, 4)]);
         b.select_lines();
         assert_eq!(ranges(&b), vec![3..6]);
@@ -1824,6 +1966,24 @@ mod tests {
         b.sort_lines();
         assert_eq!(b.text(), "a\nb\nc\n");
 
+        for (text, sorted) in [
+            ("b\na\n\n", "\na\nb\n"),
+            ("c\n\nb\r\na", "\na\nb\r\nc"),
+            ("\n\n", "\n\n"),
+        ] {
+            let mut b = with(text, &[(0, 0)]);
+            b.sort_lines();
+            assert_eq!(b.text(), sorted);
+        }
+
+        // Both selections touch the line `c`.
+        let mut b = with("d\nccc\nb\na", &[(0, 3), (4, 7)]);
+        b.sort_lines();
+        assert_eq!(b.text(), "b\nccc\nd\na");
+        let mut b = with("abc def", &[(1, 1), (2, 6)]);
+        b.change_text(str::to_uppercase);
+        assert_eq!(b.text(), "ABC DEf");
+
         let mut b = with("a \n\t\nb\t c", &[(3, 3)]);
         b.trim_trailing_spaces();
         assert_eq!((b.text().as_str(), b.primary().head), ("a\n\nb\t c", 2));
@@ -1836,6 +1996,110 @@ mod tests {
         assert_eq!(b.primary().head, 6);
         b.go_to_bracket();
         assert_eq!(b.primary().head, 1);
+
+        let mut b = with("x()[]", &[(2, 2)]);
+
+        for head in [1, 2, 1] {
+            b.go_to_bracket();
+            assert_eq!(b.primary().head, head);
+        }
+
+        b.set_caret(5);
+        b.go_to_bracket();
+        assert_eq!(b.primary().head, 3);
+    }
+
+    #[test]
+    fn the_scope_moves_with_the_text() {
+        let edit = |range, text: &str| Edit {
+            range,
+            text: text.into(),
+        };
+        let mut b = with("a\na\na\n", &[(0, 0)]);
+        b.scope = Some(0..4);
+        b.apply_around(vec![edit(0..1, "aaa"), edit(2..3, "aaa")]);
+        assert_eq!(b.scope, Some(0..8));
+        b.undo();
+        assert_eq!(b.scope, Some(0..4));
+        b.redo();
+        assert_eq!(b.scope, Some(0..8));
+
+        for (range, text, scope) in [
+            (0..0, "xx", 5..8),
+            (0..2, "", 1..4),
+            (2..4, "xyz", 5..7),
+            (5..7, "xyz", 3..5),
+            (6..6, "new", 3..6),
+            (3..3, "new", 3..9),
+            (0..8, "xyz", 3..3),
+            (3..6, "", 3..3),
+        ] {
+            let mut b = with("12345678", &[(0, 0)]);
+            b.scope = Some(3..6);
+            b.apply_around(vec![edit(range.clone(), text)]);
+            assert_eq!(b.scope, Some(scope), "{range:?}");
+        }
+    }
+
+    #[test]
+    fn undo_brings_the_format_back() {
+        let mut b = with("a\r\n  b", &[(0, 0)]);
+        b.eol = "\r\n";
+        b.indent = "  ".into();
+        b.set_eol("\n");
+        b.set_indent("\t");
+        b.undo();
+        b.undo();
+        assert_eq!((b.eol, b.indent.as_str(), b.is_dirty()), ("\r\n", "  ", false));
+        b.set_caret(1);
+        b.newline();
+        assert_eq!(b.text(), "a\r\n\r\n  b");
+        b.undo();
+        b.set_eol("\n");
+        b.undo();
+        b.redo();
+        assert_eq!((b.eol, b.text().as_str()), ("\n", "a\n  b"));
+
+        let mut b = with("\u{e9}", &[(0, 0)]);
+        b.set_encoding(UTF_8, false);
+        assert!(!b.is_dirty());
+        b.set_encoding(UTF_8, true);
+        assert!(b.is_dirty());
+        b.undo();
+        assert_eq!((b.bom, b.is_dirty()), (false, false));
+        // Read again with another encoding: undo brings the old text and its encoding.
+        b.reload("\u{41}", WINDOWS_1252, false);
+        assert!(!b.is_dirty());
+        b.undo();
+        assert_eq!(
+            (b.encode().unwrap(), b.is_dirty()),
+            ("\u{e9}".as_bytes().to_vec(), true)
+        );
+    }
+
+    #[test]
+    fn reads_again_only_what_a_save_would_keep() {
+        use encoding_rs::{SHIFT_JIS, WINDOWS_1251};
+        let bytes = b"\xEF\xBB\xBF\xC3\xA9";
+        assert_eq!(decode_as(bytes, UTF_8), Some(("\u{e9}".into(), true)));
+        assert_eq!(decode_as(b"\xC3\xA9", UTF_8), Some(("\u{e9}".into(), false)));
+        assert_eq!(decode_as(b"caf\xE9", UTF_8), None);
+        assert_eq!(
+            decode_as(b"\xCF\xF0", WINDOWS_1251),
+            Some(("\u{41f}\u{440}".into(), false))
+        );
+        assert_eq!(
+            decode_as(b"\x82\xA0", SHIFT_JIS),
+            Some(("\u{3042}".into(), false))
+        );
+        assert_eq!(decode_as(b"\x82", SHIFT_JIS), None);
+
+        for encoding in [WINDOWS_1251, WINDOWS_1252] {
+            let (text, bom) = decode_as(bytes, encoding).unwrap();
+            let mut b = buffer("");
+            b.reload(&text, encoding, bom);
+            assert_eq!(b.encode().unwrap(), bytes);
+        }
     }
 
     #[test]
@@ -2012,7 +2276,7 @@ mod tests {
     fn reload_changes_only_the_middle_and_counts_as_saved() {
         let mut b = buffer("aaa é bbb");
         b.set_caret(1);
-        b.reload("aaa è bbb");
+        b.reload("aaa è bbb", UTF_8, false);
         assert_eq!(
             (b.text().as_str(), b.is_dirty(), b.primary().head),
             ("aaa è bbb", false, 1)
@@ -2175,7 +2439,7 @@ mod tests {
     #[test]
     fn a_reload_takes_over_the_line_ending() {
         let mut b = buffer("a\nb\n");
-        b.reload("a\r\nb\r\n");
+        b.reload("a\r\nb\r\n", UTF_8, false);
         b.newline();
         assert!(b.text().contains("\r\n") && !b.text().replace("\r\n", "").contains('\n'));
     }

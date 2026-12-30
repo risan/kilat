@@ -4,6 +4,7 @@ use super::*;
 use crate::ui::palette::Choice;
 use crate::update;
 use encoding_rs::*;
+use kilat_core::buffer::decode_as;
 
 const DOWNLOADING: &str = "Downloading the new version…";
 
@@ -139,13 +140,16 @@ impl App {
         }
 
         match read_text(path) {
-            Ok((stamp, Some(bytes))) => {
-                let (text, bom) = encoding.decode_with_bom_removal(&bytes);
-                editor.buffer.reload(&text);
-                editor.buffer.encoding = encoding;
-                editor.buffer.bom = encoding == UTF_8 && bom;
-                tab.disk = stamp;
-            }
+            Ok((stamp, Some(bytes))) => match decode_as(&bytes, encoding) {
+                Some((text, bom)) => {
+                    editor.buffer.reload(&text, encoding, bom);
+                    tab.disk = stamp;
+                }
+                None => self.say(&format!(
+                    "This file is not {}: a save would change some of its bytes.",
+                    encoding.name()
+                )),
+            },
             _ => self.say("The file could not be read."),
         }
     }
@@ -163,23 +167,51 @@ impl App {
     }
 
     pub(super) fn open_settings(&mut self) {
-        if self.settings.save() {
-            self.open(&crate::settings::path(), None);
-        } else {
+        let path = files::real_case(&crate::settings::path());
+
+        // The file has to show what counts now. While it is open here, it is up to the user.
+        if !self.tabs.iter().any(|t| t.path.as_ref() == Some(&path)) && !self.save_preferences() {
             self.say("The settings could not be written.");
+            return;
         }
+
+        self.open(&path, None);
+    }
+
+    /// Writes changed settings, and takes over those that another window or the user changed.
+    fn save_preferences(&mut self) -> bool {
+        let wrap = self.settings.wrap;
+        let is_written = self.settings.save_preferences();
+        self.apply_settings(wrap);
+
+        is_written
     }
 
     /// The user changed the settings by hand.
     pub(super) fn reload_settings(&mut self) {
         let new = Settings::load();
-        self.settings.theme = new.theme;
-        self.settings.font = new.font;
-        self.settings.wrap = new.wrap;
-        self.settings.updates = new.updates;
+        let wrap = self.settings.wrap;
+        self.settings.sidebar = new.sidebar;
+        self.settings.sidebar_width = new.sidebar_width;
+        self.sidebar.width = new.sidebar_width;
+        self.settings.take_preferences(new);
+        self.apply_settings(wrap);
+    }
+
+    fn apply_settings(&mut self, old_wrap: bool) {
+        let wrap = self.settings.wrap;
+
+        for tab in &mut self.tabs {
+            if let View::Editor(editor) = &mut tab.view
+                && wrap != old_wrap
+            {
+                editor.set_wrap(wrap || matches!(editor.lang(), Lang::Markdown | Lang::Plain));
+            }
+        }
+
         self.ui.text.mono_family = self.settings.font.clone();
-        self.set_tab_width(new.tab_width);
-        self.zoom(new.font_size);
+        self.set_tab_width(self.settings.tab_width);
+        self.zoom(self.settings.font_size);
         self.apply_theme();
     }
 
@@ -193,12 +225,19 @@ impl App {
         }
 
         if !by_user {
+            if !self.settings.updates || update::due(self.settings.update_checked).is_none() {
+                return;
+            }
+
+            // Another window may have checked meanwhile.
+            self.save_preferences();
             let due = update::due(self.settings.update_checked);
             let Some(now) = due.filter(|_| self.settings.updates) else {
                 return;
             };
 
             self.settings.update_checked = now;
+            self.save_preferences();
         }
 
         let proxy = self.proxy.clone();
@@ -215,7 +254,7 @@ impl App {
                 self.release = is_newer.then_some(release);
 
                 if by_user && is_newer {
-                    self.offer_update();
+                    self.offer_release(true);
                 } else if by_user {
                     self.say(&format!(
                         "Kilat {} is the newest version.",
@@ -253,33 +292,45 @@ impl App {
             return;
         }
 
-        let Some(release) = &self.release else {
+        if self.release.is_some() {
+            self.offer_release(false);
+        } else {
             // Known from the last session, so the details are missing.
             self.check_for_update(true);
+        }
+    }
+
+    /// `later` is for an answer that took a while.
+    fn offer_release(&mut self, later: bool) {
+        let Some(release) = self.release.clone().filter(|_| !self.installing) else {
             return;
         };
 
         let title = format!("Kilat {} is available", release.version);
-        self.ask(
-            &title,
-            &format!(
-                "You have {}. Kilat downloads the new version and replaces its program file.",
-                env!("CARGO_PKG_VERSION")
-            ),
-            vec![
-                ("Update now", ModalAction::Update),
-                ("What is new", ModalAction::ShowRelease),
-                ("Later", ModalAction::Cancel),
-            ],
+        let text = format!(
+            "You have {}. Kilat downloads the new version and replaces its program file.",
+            env!("CARGO_PKG_VERSION")
         );
+        let buttons = vec![
+            ("Update now", ModalAction::Update(release)),
+            ("What is new", ModalAction::ShowRelease),
+            ("Later", ModalAction::Cancel),
+        ];
+
+        if later {
+            self.ask_later(&title, &text, buttons);
+        } else {
+            self.ask(&title, &text, buttons);
+        }
     }
 
-    pub(super) fn install_update(&mut self) {
+    pub(super) fn install_update(&mut self, release: update::Release) {
         // Tests never use the network.
-        let Some(release) = self.release.take().filter(|_| !self.window.is_script()) else {
+        if self.window.is_script() || self.installing || self.restart.is_some() {
             return;
-        };
+        }
 
+        self.release = None;
         self.installing = true;
         self.say(DOWNLOADING);
         let proxy = self.proxy.clone();
@@ -300,7 +351,7 @@ impl App {
             }
             Err(error) => {
                 self.release = Some(release);
-                self.ask(
+                self.ask_later(
                     "Kilat could not update itself",
                     &format!("{error:#}. You can download the new version yourself."),
                     vec![

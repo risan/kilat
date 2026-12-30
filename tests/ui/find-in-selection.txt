@@ -21,3 +21,19 @@ key alt+c
 key tab
 key ctrl+enter
 expect bb\nbb\nbb\nbb\n
+# The place moves with the text, also through undo.
+write b.txt a\na\na\n
+key esc
+open b.txt
+settle
+key shift+down
+key shift+down
+key ctrl+h
+type a
+key tab
+type aaa
+key ctrl+enter
+expect aaa\naaa\na\n
+key esc
+key ctrl+z
+expect a\na\na\n

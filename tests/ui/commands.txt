@@ -55,6 +55,7 @@ down 420 60 alt shift
 move 445 85 alt shift
 up 445 85
 type _
+expect let_ = [1];\nlet_ = 2;\n
 key ctrl+z
 expect let b = [1];\nlet a = 2;\n
 # Find in the selected lines only.
@@ -64,3 +65,12 @@ key ctrl+home
 key ctrl+shift+end
 key ctrl+n
 key ctrl+w
+# A row that is too short for the block stays as it is.
+write short.txt abcd\nx\nabcd\n
+open short.txt
+settle
+down 440 60 alt shift
+move 700 110 alt shift
+up 700 110
+key ctrl+x
+settle

@@ -49,19 +49,28 @@ impl App {
         let over_sidebar = self.is_over_sidebar(x) && y >= self.title_height();
         let groups = match action {
             Some(Action::View) => {
+                self.focus = Focus::View;
                 let ui = &mut self.ui;
 
                 // The menu is about the place under the mouse, or about the selection there.
-                if let Some(View::Editor(editor)) = self.tabs.get_mut(self.active).map(|t| &mut t.view) {
-                    let at = editor.offset_at(ui, x, y);
-                    let selected = |s: &Sel| !s.is_empty() && s.range().contains(&at);
+                match self.tabs.get_mut(self.active).map(|t| &mut t.view) {
+                    Some(View::Editor(editor)) => {
+                        let at = editor.offset_at(ui, x, y);
+                        let selected = |s: &Sel| !s.is_empty() && s.range().contains(&at);
 
-                    if !editor.buffer.sels().iter().any(selected) {
-                        editor.buffer.set_caret(at);
+                        if !editor.buffer.sels().iter().any(selected) {
+                            editor.buffer.set_caret(at);
+                        }
                     }
+                    Some(View::Grid(grid)) => {
+                        if !grid.right_click(ui, x, y) {
+                            self.show_notice();
+                            return;
+                        }
+                    }
+                    _ => {}
                 }
 
-                self.focus = Focus::View;
                 self.view_menu()
             }
             Some(Action::SelectTab(index) | Action::CloseTab(index)) => {
@@ -129,10 +138,20 @@ impl App {
 
                 groups
             }
-            Some((View::Grid(_), _)) => vec![
-                items(&[Cmd::Copy, Cmd::Paste, Cmd::SelectAll]),
-                items(&[Cmd::OpenAsText, Cmd::ShowInExplorer]),
-            ],
+            Some((View::Grid(grid), _)) => {
+                let mut edit = vec![Cmd::Copy, Cmd::SelectAll];
+                let mut file = vec![Cmd::ShowInExplorer];
+
+                if grid.is_editable() {
+                    edit.insert(1, Cmd::Paste);
+                }
+
+                if !grid.is_workbook() {
+                    file.insert(0, Cmd::OpenAsText);
+                }
+
+                vec![items(&edit), items(&file)]
+            }
             Some((View::Doc(_), _)) => {
                 vec![items(&[Cmd::Copy, Cmd::SelectAll]), items(&[Cmd::ShowInExplorer])]
             }
@@ -197,7 +216,7 @@ impl App {
                     return Vec::new();
                 };
 
-                let mut first = vec![MenuItem::new("Show changes", Action::SidebarRow(row))];
+                let mut first = vec![MenuItem::new("Show changes", Action::ShowChanges(change.clone()))];
 
                 if change.status != Status::Deleted {
                     first.push(MenuItem::new("Open file", Action::Open(change.path.clone())));
@@ -239,7 +258,15 @@ impl App {
                 } else {
                     "This place has no Recycle Bin, so it is gone for good."
                 };
-                self.deleting = Some(path);
+
+                match Identity::of(&path) {
+                    Ok(now) => self.deleting = Some((path, now)),
+                    Err(error) => {
+                        self.show_error("That was not deleted", &error.to_string());
+                        return;
+                    }
+                }
+
                 self.ask(
                     &format!("Delete {name}?"),
                     text,
@@ -295,13 +322,7 @@ impl App {
             return Ok(());
         }
 
-        let inside = |t: &Tab| t.path.as_deref().is_some_and(|p| p.starts_with(from));
-        let is_busy = |t: &Tab| matches!(&t.view, View::Grid(g) if g.is_dirty() || g.is_saving());
-
-        // A table with changes reads the rest of its rows from the file.
-        if self.tabs.iter().any(|t| inside(t) && is_busy(t)) {
-            return Err(io::Error::other("Save the open table first."));
-        }
+        self.check_free(from)?;
 
         files::rename(from, to)?;
 
@@ -341,36 +362,72 @@ impl App {
         Ok(())
     }
 
+    /// An error while other work needs the files in a folder.
+    fn check_free(&self, path: &Path) -> io::Result<()> {
+        let inside = |t: &Tab| t.path.as_deref().is_some_and(|p| p.starts_with(path));
+        let is_busy = |t: &Tab| matches!(&t.view, View::Grid(g) if g.is_dirty() || g.is_saving());
+
+        if self.is_changing() {
+            return Err(io::Error::other("Wait until the other files are changed."));
+        }
+
+        // A table with changes reads the rest of its rows from the file.
+        if self.tabs.iter().any(|t| inside(t) && is_busy(t)) {
+            return Err(io::Error::other("Save the open table first."));
+        }
+
+        Ok(())
+    }
+
     pub(super) fn delete(&mut self) {
-        let Some(path) = self.deleting.take() else {
+        let Some((path, wanted)) = self.deleting.take() else {
             return;
         };
 
-        let (window, proxy) = (self.window, self.proxy.clone());
+        if let Err(error) = self.check_free(&path) {
+            self.show_error("That was not deleted", &error.to_string());
+            return;
+        }
+
+        self.removing = Some(path.clone());
+        let (window, proxy, changing) = (self.window, self.proxy.clone(), self.changing.clone());
         spawn("delete", move || {
-            let result = window.delete(&path);
+            let result = match Identity::of(&path) {
+                Ok(now) if now == wanted => window.delete(&path),
+                Ok(_) => Err(anyhow::anyhow!("Another program changed it.")),
+                Err(error) => Err(error.into()),
+            };
+            drop(changing);
             proxy.send(Msg::Deleted(path, result));
         });
     }
 
     pub(super) fn deleted(&mut self, path: &Path, result: Result<()>) {
-        if let Err(error) = result {
-            self.show_error("That was not deleted", &format!("{error:#}"));
+        self.removing = None;
+
+        match result {
+            // Unsaved text stays open.
+            Ok(()) => {
+                let is_gone = |t: &Tab| {
+                    let path = t.path.as_deref().filter(|p| p.starts_with(path));
+
+                    path.is_some_and(files::is_gone)
+                };
+                let gone: Vec<u64> = self.tabs.iter().filter(|t| is_gone(t)).map(|t| t.id).collect();
+                self.close_tabs(|tab| gone.contains(&tab.id));
+            }
+            Err(error) => self.show_error("That was not deleted", &format!("{error:#}")),
         }
 
-        // Unsaved text stays open, and so does a file that is still there.
-        let gone: Vec<u64> = self
-            .tabs
-            .iter()
-            .filter(|t| {
-                t.path
-                    .as_deref()
-                    .is_some_and(|p| p.starts_with(path) && !p.exists())
-            })
-            .map(|t| t.id)
-            .collect();
-        self.close_tabs(|tab| gone.contains(&tab.id));
         self.disk_changed();
+        self.go_on_quitting();
+    }
+
+    /// The window waited for the end of a change.
+    fn go_on_quitting(&mut self) {
+        if self.quitting && self.modal.is_none() {
+            self.try_quit();
+        }
     }
 
     /// Kilat itself changed files.
@@ -402,7 +459,7 @@ impl App {
         if self.sidebar.set_tree(job, rows) {
             // The rows moved, so a click means nothing before they are drawn again.
             self.ui.hits.clear();
-        } else {
+        } else if self.sidebar.is_last_read(job) {
             self.refresh_tree();
         }
     }
@@ -446,9 +503,17 @@ impl App {
 
     /// Asks before many files change.
     pub(super) fn ask_replace(&mut self) {
-        let Some(files) = self.sidebar.all_found() else {
-            self.say("Wait for the search, or search for something with fewer matches.");
+        if self.is_changing() {
+            self.say("Wait until the other files are changed.");
             return;
+        }
+
+        let files = match self.sidebar.all_found() {
+            Ok(files) => files.to_vec(),
+            Err(reason) => {
+                self.say(&reason);
+                return;
+            }
         };
 
         if files.is_empty() {
@@ -457,10 +522,18 @@ impl App {
         }
 
         let matches = count(self.sidebar.match_count(), "match", "matches");
+        let title = format!("Replace {matches} in {}?", count(files.len(), "file", "files"));
+        self.plan = Plan::new(&self.sidebar.options, self.sidebar.replace.text.clone(), files);
+
+        if self.plan.is_none() {
+            self.say("This pattern works for a search, but not for a replacement.");
+            return;
+        }
+
         self.ask(
-            &format!("Replace {matches} in {}?", count(files.len(), "file", "files")),
-            "Files that are open here change in their tab, where you can undo and save. \
-             The others change on the disk, and Kilat cannot undo that.",
+            &title,
+            "Text that is open in a tab changes there, where you can undo and save. \
+             The other files change on the disk, and Kilat cannot undo that.",
             vec![
                 ("Replace all", ModalAction::ReplaceInProject),
                 ("Cancel", ModalAction::Cancel),
@@ -469,53 +542,44 @@ impl App {
     }
 
     pub(super) fn replace_in_project(&mut self) {
-        let Some(files) = self.sidebar.all_found() else {
+        let Some(plan) = self.plan.take() else {
             return;
         };
 
-        let query = &self.sidebar.options;
-        let Ok(pattern) = regex::Regex::new(&query.pattern()) else {
-            return;
-        };
-
-        let replacer = Replacer {
-            pattern,
-            with: self.sidebar.replace.text.clone(),
-            expand: query.regex,
-        };
         let mut done = Replaced::default();
         let mut closed = Vec::new();
 
-        for path in files {
-            let tab = self
-                .tabs
-                .iter_mut()
-                .find(|t| t.path.as_ref() == Some(&path) && !t.is_diff);
+        for (index, file) in plan.files.iter().enumerate() {
+            let mut tabs = self.tabs.iter_mut().filter(|t| !t.is_diff);
+            let tab = tabs.find(|t| t.path.as_ref() == Some(&file.path));
 
             match tab.map(|t| &mut t.view) {
                 Some(View::Editor(editor)) => {
-                    match replacer.edits(&editor.buffer.text(), editor.buffer.eol, None) {
-                        Some(edits) => {
-                            done.count(edits.len());
-                            editor.buffer.apply_around(edits);
-                        }
-                        None => done.failed.push(path),
+                    let edits = plan.edits(&editor.buffer.text(), editor.buffer.eol, file);
+
+                    if let Ok(edits) = edits {
+                        editor.buffer.apply_around(edits);
+                        done.add(file);
+                    } else {
+                        done.failed.push(file.path.clone());
                     }
                 }
-                Some(View::Grid(grid)) if grid.is_dirty() || grid.is_saving() => done.failed.push(path),
-                _ => closed.push(path),
+                // A table has no undo for a change of its file.
+                Some(View::Grid(_)) => done.failed.push(file.path.clone()),
+                _ => closed.push(index),
             }
         }
 
-        let proxy = self.proxy.clone();
+        let (proxy, changing) = (self.proxy.clone(), self.changing.clone());
         spawn("replace", move || {
-            for path in closed {
-                match replacer.replace_in_file(&path) {
-                    Ok(count) => done.count(count),
-                    Err(_) => done.failed.push(path),
+            for file in closed.into_iter().map(|index| &plan.files[index]) {
+                match plan.replace_in_file(file) {
+                    Ok(()) => done.add(file),
+                    Err(_) => done.failed.push(file.path.clone()),
                 }
             }
 
+            drop(changing);
             proxy.send(Msg::Replaced(done));
         });
     }
@@ -538,12 +602,16 @@ impl App {
             let names = names.join(", ");
             self.show_error(
                 "Some files did not change",
-                &format!("{text} Not changed: {names}{more}."),
+                &format!(
+                    "{text} Not changed: {names}{more}. They are open as a table, cannot be written, \
+                     or changed after the search."
+                ),
             );
         }
 
         self.check_disk();
         self.start_search();
+        self.go_on_quitting();
     }
 }
 
@@ -556,8 +624,8 @@ pub struct Replaced {
 }
 
 impl Replaced {
-    fn count(&mut self, matches: usize) {
-        self.matches += matches;
-        self.files += (matches > 0) as usize;
+    fn add(&mut self, file: &FileMatches) {
+        self.matches += file.matches.len();
+        self.files += 1;
     }
 }

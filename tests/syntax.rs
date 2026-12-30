@@ -901,7 +901,7 @@ fn powershell() {
 #[test]
 fn languages_that_are_tables() {
     type Case = (Lang, &'static str, &'static [(&'static str, Kind)]);
-    let cases: [Case; 12] = [
+    let cases: [Case; 16] = [
         (
             Lang::Cpp,
             "#include <map>\nauto s = R\"(a \"b\")\"; n = 1'000; p->run(); std::vector<int> v;",
@@ -1005,6 +1005,32 @@ fn languages_that_are_tables() {
             ],
         ),
         (
+            Lang::Dockerfile,
+            "from a as b\nonbuild run echo copy\nHEALTHCHECK CMD x",
+            &[
+                ("from", Keyword),
+                ("as", Keyword),
+                ("run", Keyword),
+                ("copy", Variable),
+                ("CMD", Keyword),
+            ],
+        ),
+        (
+            Lang::Terraform,
+            "a = 1#b\nc = 2",
+            &[("1", Number), ("#b", Comment), ("2", Number)],
+        ),
+        (
+            Lang::Ruby,
+            "x=1#b\ny=2",
+            &[("1", Number), ("#b", Comment), ("2", Number)],
+        ),
+        (
+            Lang::Dart,
+            "a = r'\\' + 1; b = r'''c\nd\\''' + 2;",
+            &[("1", Number), ("2", Number)],
+        ),
+        (
             Lang::Terraform,
             "resource \"a\" \"b\" { count = \"${var.c}\" }",
             &[
@@ -1029,6 +1055,25 @@ fn languages_that_are_tables() {
     for (lang, text, expected) in cases {
         check(lang, text, expected);
     }
+}
+
+#[test]
+fn block_comments_may_nest() {
+    for lang in [Lang::Kotlin, Lang::Swift, Lang::Dart] {
+        check(
+            lang,
+            "/* a /* b\n */ c */ 1 /** d */ 2 /**/ 3",
+            &[
+                (" */ c */", Comment),
+                ("1", Number),
+                ("/** d */", DocComment),
+                ("2", Number),
+                ("3", Number),
+            ],
+        );
+    }
+
+    check(Lang::Java, "/* a /* b */ 1", &[("1", Number)]);
 }
 
 #[test]

@@ -473,8 +473,10 @@ pub fn draw_welcome(ui: &mut Ui, area: Rect, recent: &[PathBuf]) {
 pub struct Modal {
     pub title: String,
     pub text: String,
-    /// The first one is the default. Escape is the one that cancels, or the last one.
+    /// Escape is the one that cancels, or the last one.
     pub buttons: Vec<(&'static str, ModalAction)>,
+    /// The button that Return presses.
+    pub default: usize,
 }
 
 impl Modal {
@@ -510,7 +512,7 @@ impl Modal {
             let width = ui.text.width(font, name).ceil() as i32 + ui.px(28.0);
             let button = buttons.cut_left(width);
             buttons.cut_left(ui.px(8.0));
-            ui.text_button(button, name, i == 0, Action::ModalButton(i));
+            ui.text_button(button, name, i == self.default, Action::ModalButton(i));
         }
     }
 }
@@ -557,7 +559,7 @@ impl FindBar {
 
         self.query_options.text = self.query.text.clone();
 
-        match Regex::new(&self.query_options.pattern()) {
+        match self.query_options.compile_for_text() {
             Ok(pattern) => self.pattern = Some(pattern),
             Err(_) => self.error = true,
         }
@@ -566,7 +568,7 @@ impl FindBar {
     pub fn draw(&mut self, app: &mut App, area: Rect) {
         let focus = app.focus;
         let in_selection = match app.tab().map(|t| &t.view) {
-            Some(View::Editor(editor)) => Some(editor.scope.is_some()),
+            Some(View::Editor(editor)) => Some(editor.buffer.scope.is_some()),
             _ => None,
         };
         let is_editor = in_selection.is_some();

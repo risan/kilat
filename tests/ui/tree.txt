@@ -82,3 +82,27 @@ settle
 expect-gone app/moved/other.md
 expect-tabs 0
 expect-file app/moved/c.txt deep\n
+# The file changed while the question was open.
+write app/x.txt one\n
+check-disk
+key ctrl+shift+e
+key ctrl+shift+e
+key end
+key del
+expect-question Delete x.txt?
+write app/x.txt other\n
+key enter
+settle
+expect-question That was not deleted
+key enter
+expect-file app/x.txt other\n
+# A menu is about its tab.
+open app/x.txt
+settle
+right-click 600 100
+open app/moved/c.txt
+settle
+key ctrl+home
+type 1
+expect 1deep\n
+key ctrl+z

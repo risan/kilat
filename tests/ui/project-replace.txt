@@ -52,3 +52,15 @@ key f4
 expect-title open.txt
 key shift+f4
 expect-title three.md
+# Unsaved text is searched, and a file that changed after the search stays.
+key ctrl+1
+expect-title open.txt
+key ctrl+end
+type needle
+run Replace in project
+type needle
+settle
+expect-found 3 matches in 2 files
+write app/three.md needle needle\n
+key ctrl+shift+alt+enter
+expect-question 
