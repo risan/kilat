@@ -1,0 +1,129 @@
+"""Makes the program icon and the pictures of the homepage from art/out. Needs Pillow."""
+
+import io
+import struct
+from pathlib import Path
+
+from PIL import Image, ImageDraw, ImageFilter
+
+ART = Path(__file__).parent
+OUT = ART / "out"
+SITE = ART.parent / "site" / "public"
+SIZE = 1024
+TOP, BOTTOM = (82, 40, 96), (30, 14, 40)
+LIME = (214, 246, 92)
+
+
+def read(name):
+    return Image.open(OUT / f"{name}.png")
+
+
+def resized(image, width, height):
+    return image.resize((width, height), Image.LANCZOS)
+
+
+def cropped(name):
+    image = read(name)
+
+    return image.crop(image.getbbox())
+
+
+def save(image, name, quality=88):
+    image.save(SITE / "img" / f"{name}.webp", quality=quality, method=6)
+
+
+def circle_light(x, y, radius, strength):
+    mask = Image.new("L", (SIZE, SIZE), 0)
+    box = [int(v * SIZE) for v in (x - radius, y - radius, x + radius, y + radius)]
+    ImageDraw.Draw(mask).ellipse(box, fill=int(255 * strength))
+
+    return mask.filter(ImageFilter.GaussianBlur(SIZE * 0.12))
+
+
+def tile(zoom, dx=0.0, dy=0.0, light=(0.5, 0.7, 0.3, 0.75), shadow=0.2):
+    """The firefly on a dark tile with round corners."""
+    image = Image.new("RGB", (SIZE, SIZE))
+    draw = ImageDraw.Draw(image)
+
+    for y in range(SIZE):
+        draw.line((0, y, SIZE, y), fill=tuple(int(a + (b - a) * y / SIZE) for a, b in zip(TOP, BOTTOM)))
+
+    image.paste(LIME, (0, 0, SIZE, SIZE), circle_light(*light))
+    width = int(SIZE * zoom)
+    firefly = resized(read("logo"), width, width)
+    left, top = (int((SIZE - width) / 2 + d * SIZE) for d in (dx, dy))
+    dark = Image.new("L", (SIZE, SIZE), 0)
+    alpha = firefly.getchannel("A").point(lambda v: int(v * shadow))
+    dark.paste(alpha, (left + int(SIZE * 0.012), top + int(SIZE * 0.03)))
+    image.paste(tuple(int(c * 0.25) for c in BOTTOM), (0, 0, SIZE, SIZE), dark.filter(ImageFilter.GaussianBlur(SIZE * 0.02)))
+    image.paste(firefly, (left, top), firefly)
+
+    corners = Image.new("L", (SIZE * 2, SIZE * 2), 0)
+    ImageDraw.Draw(corners).rounded_rectangle((0, 0, SIZE * 2 - 1, SIZE * 2 - 1), SIZE * 0.44, fill=255)
+    result = Image.new("RGBA", (SIZE, SIZE))
+    result.paste(image, (0, 0), resized(corners, SIZE, SIZE))
+
+    return result
+
+
+BIG = tile(1.06)
+# Small icons show the firefly larger, without the ends of its antennae.
+SMALL = tile(1.3, dy=-0.09)
+TINY = tile(1.42, dx=0.01, dy=-0.12, light=(0.5, 0.75, 0.3, 0.6), shadow=0.1)
+
+
+def icon(size):
+    source = TINY if size <= 24 else SMALL if size <= 48 else BIG
+
+    return resized(source, size, size)
+
+
+def save_ico(path, sizes):
+    images = []
+
+    for size in sizes:
+        data = io.BytesIO()
+        icon(size).save(data, "PNG", optimize=True)
+        images.append(data.getvalue())
+
+    offset = 6 + 16 * len(sizes)
+    head = struct.pack("<HHH", 0, 1, len(sizes))
+
+    for size, data in zip(sizes, images):
+        head += struct.pack("<BBBBHHII", size % 256, size % 256, 0, 0, 1, 32, len(data), offset)
+        offset += len(data)
+
+    path.write_bytes(head + b"".join(images))
+
+
+save_ico(ART.parent / "assets" / "kilat.ico", (16, 20, 24, 32, 40, 48, 64, 128, 256))
+save_ico(SITE / "favicon.ico", (16, 32, 48))
+icon(192).save(SITE / "icon-192.png", optimize=True)
+square = Image.new("RGB", (SIZE, SIZE), (56, 28, 70))
+square.paste(BIG, (0, 0), BIG)
+resized(square, 180, 180).save(SITE / "apple-touch-icon.png", optimize=True)
+read("preview").convert("RGB").save(SITE / "img" / "og.png", optimize=True)
+
+save(resized(read("logo"), 800, 800), "firefly")
+mark = cropped("logo")
+side = max(mark.size)
+centered = Image.new("RGBA", (side, side))
+centered.paste(mark, ((side - mark.width) // 2, (side - mark.height) // 2))
+save(resized(centered, 160, 160), "mark", 90)
+
+flight = Image.new("RGBA", (240 * 6, 240))
+
+for i in range(6):
+    flight.paste(resized(read(f"fly-{i}"), 240, 240), (i * 240, 0))
+
+save(flight, "fly", 84)
+
+for path in OUT.glob("beetle-*.png"):
+    save(resized(read(path.stem), 280, 280), path.stem.removeprefix("beetle-"), 86)
+
+jar = cropped("jar")
+save(resized(jar, 480, 480 * jar.height // jar.width), "jar")
+
+for name, height in {"printer": 300, "city": 420, "ship": 330, "finish": 340, "last": 340, "tree": 200, "cloud": 110}.items():
+    image = cropped(name)
+    save(resized(image, round(image.width * height / image.height), height), name, 86)
