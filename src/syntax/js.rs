@@ -199,6 +199,12 @@ fn less(lx: &mut Lexer) {
     let next = lx.at(lx.pos + 1);
     let lang = lx.top.lang;
 
+    if next == b'<' {
+        lx.take(2, Kind::Operator);
+        lx.top.prev = Prev::Op;
+        return;
+    }
+
     if lang != Lang::TypeScript
         && lx.top.prev != Prev::Value
         && (starts_ident(next) || next == b'>')
@@ -211,7 +217,7 @@ fn less(lx: &mut Lexer) {
     }
 
     // `Array<T>` against `a < b`.
-    if is_typed(lang) && !is_space(next) && next != b'=' && next != b'<' {
+    if is_typed(lang) && !is_space(next) && next != b'=' {
         lx.top.prev = Prev::Op;
         lx.take(1, Kind::Punctuation);
         return;
@@ -474,7 +480,12 @@ fn contextual_keyword(lx: &mut Lexer, word: &[u8], end: usize, next_at: usize) -
     let typed = is_typed(lx.top.lang);
 
     match word {
-        b"async" if name_next || next == b'(' && spaced => return Some(Prev::Op),
+        b"async" if name_next || next == b'(' && spaced => {
+            // `async delete() {}` in a class names a method, whatever the word is.
+            let member = matches!(lx.top.flags & BRACE, OBJECT | CLASS) && lx.top.parens == 0;
+            let method = member && lx.top.prev == Prev::Start && !lx.starts_with(next_at, b"function");
+            return Some(if method { Prev::Start } else { Prev::Op });
+        }
         b"of" if after_value && !matches!(next, b',' | b')' | b';' | b'=' | b'.' | b':' | 0) => {
             return Some(Prev::Op);
         }

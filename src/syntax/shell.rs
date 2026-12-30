@@ -39,7 +39,9 @@ pub fn code(lx: &mut Lexer) {
 
                 lx.spaces();
             }
-            b'#' if lx.pos == 0 || is_space(lx.at(lx.pos - 1)) => lx.line_comment(),
+            b'#' if lx.top.flags & PARAMETER == 0 && (lx.pos == 0 || is_space(lx.at(lx.pos - 1))) => {
+                lx.line_comment();
+            }
             b'\'' => {
                 argument(lx);
                 lx.take(1, Kind::String);
@@ -126,6 +128,11 @@ fn dollar(lx: &mut Lexer, lonely: Kind) {
     let next = lx.at(lx.pos + 1);
 
     match next {
+        // `$'a\n'` knows escapes, unlike other strings in single quotes.
+        b'\'' if lonely == Kind::Operator => {
+            lx.take(1, Kind::String);
+            lx.quoted();
+        }
         b'(' => {
             lx.take(2, Kind::Punctuation);
             lx.push(Frame::base(Lang::Shell).flags(HOLE));
