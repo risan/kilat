@@ -1,4 +1,4 @@
-// Draws all objects into art/out. `npm run render` draws all, `npm run render logo map` only these.
+// Draws all objects into art/out. `npm run render` draws all, `npm run render logo land` only these.
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { extname, join, normalize } from "node:path";

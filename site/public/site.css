@@ -1,6 +1,6 @@
 @font-face { font-family: Bricolage; font-weight: 700 750; font-display: swap; src: url(/fonts/bricolage-700-750.woff2) format("woff2"); }
 @font-face { font-family: Onest; font-weight: 400 700; font-display: swap; src: url(/fonts/onest-400-700.woff2) format("woff2"); }
-@font-face { font-family: Cascadia; font-weight: 400; font-display: swap; src: url(/fonts/cascadia-400.woff2) format("woff2"); }
+@font-face { font-family: Cascadia; font-weight: 400; font-display: swap; src: url(/fonts/kilat-code-400.woff2) format("woff2"); }
 
 :root {
   --ink: #1f1429;
@@ -182,7 +182,7 @@ td:nth-child(2) { text-align: left; }
 .giga { container-type: inline-size; overflow: clip; padding: 4.5rem 0 3.5rem; background: #ffd8c7; }
 .giga > .wrap:first-child { display: flex; flex-wrap: wrap; align-items: end; justify-content: space-between; gap: 1.4rem 3rem; }
 .giga .intro { max-width: 46rem; }
-.scene { --km: 5.6rem; --fly: 30%; --night: 0; position: relative; height: 31rem; margin-top: 2rem; }
+.scene { --km: 5.6rem; --fly: 30%; --high: 15.5rem; --night: 0; position: relative; height: 31rem; margin-top: 2rem; }
 .scene > *, .world > *, .sky > * { position: absolute; }
 .sky { inset: 0; overflow: hidden; background: linear-gradient(var(--sky, #7cc1f6), var(--low, #fff1e0) 62%); }
 .sky img { left: -9rem; top: 2.2rem; width: 8rem; translate: 48rem; opacity: calc(.95 - .8 * var(--night)); }
@@ -260,8 +260,9 @@ td:nth-child(2) { text-align: left; }
 @keyframes strip { to { transform: translateX(-100%); } }
 .back i { scale: -1 1; }
 :is(.still, .away) *, :is(.still, .away) ::before, :is(.still, .away) ::after { animation-play-state: paused !important; }
+.still *, .still ::before { transition: none !important; }
 @media (scripting: enabled) {
-  .giga:not(.near) *, .giga:not(.near) ::before { background-image: none !important; mask-image: none !important; }
+  .scene:not(.near) *, .scene:not(.near) ::before { background-image: none !important; mask-image: none !important; }
 }
 @keyframes bob { from { translate: 0 -.25rem; } to { translate: 0 .35rem; } }
 .scene > .wrap { inset: 1.5rem 0 auto; height: 100%; pointer-events: none; }
@@ -355,10 +356,17 @@ footer p { margin: .8rem 0 1.4rem; font-size: 1.0625rem; }
   .win[data-scene="search"] { grid-template-columns: 1fr 0; }
   .folder { display: none; }
   .bug { width: 5rem; height: 5rem; margin: -2.5rem 0 0 -2.5rem; }
-  .scene { --km: 3.6rem; --fly: 22%; height: 33rem; }
+  .scene { --km: 3.6rem; --fly: 22%; --high: 7.6rem; height: 33rem; }
+  .moon { top: 9rem; }
+  .sky img { margin-top: 6rem; }
+  .sign[data-km="42.2"] { left: calc(42.2 * var(--km) + 4.6rem); }
   .sign[data-km="74.1"] { left: calc(74.1 * var(--km) + 4rem); bottom: 18.4rem; }
   .swell { top: 2rem; height: calc(100% - 2rem); }
+  .count { display: grid; grid-template-columns: 1fr 1fr; width: 100%; }
+  .count p { grid-template: "name" "time" "place" / minmax(0, 1fr); align-content: start; }
   .count b { min-width: 0; font-size: 1.5rem; }
+  .count span { font-size: .8125rem; }
+  .count img, .face { display: none; }
   #csv .cells > div { grid-template-columns: 6.6em 10.8em 6em 1fr; }
   #csv .cells span:is(:nth-child(2), :nth-child(5)) { display: none; }
   #excel { flex-direction: column; }
@@ -387,7 +395,7 @@ footer p { margin: .8rem 0 1.4rem; font-size: 1.0625rem; }
 [hidden], html:not(.js) :is(.pause, .bug, .act, .glass, #speed .intro > p, .count, .scene .sheet, #km, .moon) { display: none; }
 
 /* Without the script, nothing moves. */
-html:not(.js) .scene *, html:not(.js) .scene ::before { animation: none; }
+html:not(.js) *, html:not(.js) ::before { animation: none !important; }
 html:not(.js) .sun { translate: 60cqw 3rem; }
 
 /* The table shows only the columns that have room. */
@@ -407,7 +415,8 @@ html:not(.js) .sun { translate: 60cqw 3rem; }
 }
 
 @media (max-width: 72rem) {
-  .road li:nth-child(3) { display: none; }
+  .road ol { display: flex; justify-content: space-between; }
+  .road li:nth-child(n) { position: static; translate: none; }
 }
 
 @media (max-width: 44rem) {

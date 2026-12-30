@@ -14,7 +14,7 @@ const POSTS = [
   [3.4, -1.7],
 ];
 
-let seed = 11;
+let seed; // Each picture with random parts sets its own.
 
 function random() {
   seed = (seed * 16807) % 2147483647;
@@ -73,6 +73,7 @@ function house(group, x, y, z, size = 1) {
 
 /** The white cliffs of Dover. The sea starts at x = 4. */
 export function england() {
+  seed = 11;
   const group = new T.Group();
   const top = (x) => 7.6 + 1.1 * wave(x, 1, 0.6) + 0.5 * wave(x, 4) - (x > 1 ? (x - 1) ** 2 * 0.12 : 0);
   const chalk = matte(0xfffaf0);
@@ -126,6 +127,7 @@ export function shore() {
 
 /** The hills of France. They repeat, so everything near an end is there twice. */
 export function land() {
+  seed = 11;
   const group = new T.Group();
   const all = [-8, TILE + 8];
   slice(group, matte(GRASS[1]), all, backHill, [-4.5, 5]);

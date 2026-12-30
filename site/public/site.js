@@ -1,6 +1,8 @@
 const $ = (query, root = document) => root.querySelector(query);
 const all = (query, root = document) => [...root.querySelectorAll(query)];
-const still = matchMedia("(prefers-reduced-motion: reduce)").matches;
+const calmer = matchMedia("(prefers-reduced-motion: reduce)");
+const still = calmer.matches;
+calmer.addEventListener("change", () => location.reload());
 document.documentElement.classList.add("js");
 
 /* One clock for all animations. It stands still while the visitor has paused the page. */
@@ -9,6 +11,7 @@ let paused = false;
 let stoppedAt = 0;
 let lost = 0;
 const waiting = [];
+const BREAK = 100; // ms. A longer time between two frames is a break, as in a hidden tab.
 const clock = () => (paused ? stoppedAt : performance.now()) - lost;
 const resumed = () => new Promise((done) => (paused ? waiting.push(done) : done()));
 
@@ -17,29 +20,50 @@ async function sleep(ms) {
   await resumed();
 }
 
-async function nextFrame() {
+/** Waits for the next frame, and returns the time since the last one. A break does not count. */
+async function nextFrame(seen) {
+  const before = clock();
   await new Promise(requestAnimationFrame);
   await resumed();
+  await seen();
+
+  return Math.min(BREAK, clock() - before);
 }
 
-/* A part of the page loads its moving pictures when it comes near, and moves only while you can see it. */
+/** Makes a function that waits until the element is on the screen. */
+function gate(element) {
+  const queue = [];
+  let open = false;
+  new IntersectionObserver((entries) => {
+    open = entries.at(-1).isIntersecting;
 
-const parts = [".hero", ".giga", "footer"].map((name) => $(name));
-const near = new IntersectionObserver((entries) => {
-  for (const { target, isIntersecting } of entries) {
-    if (isIntersecting) {
-      target.classList.add("near");
-      near.unobserve(target);
+    if (open) {
+      queue.splice(0).forEach((done) => done());
     }
-  }
-}, { rootMargin: "500px" });
+  }).observe(element);
+
+  return () => new Promise((done) => (open ? done() : queue.push(done)));
+}
+
+/* The styles move a part of the page only while you can see it. */
+
 const seen = new IntersectionObserver((entries) => {
   entries.forEach(({ target, isIntersecting }) => target.classList.toggle("away", !isIntersecting));
 });
-parts.forEach((part) => {
-  near.observe(part);
-  seen.observe(part);
-});
+[".hero", ".scene", "footer"].forEach((name) => seen.observe($(name)));
+
+/* The pictures of the walk load together when it comes near, also the ones that are far to the right. */
+
+const near = new IntersectionObserver((entries) => {
+  if (entries.some((entry) => entry.isIntersecting)) {
+    near.disconnect();
+    $(".scene").classList.add("near");
+    all(".scene img").forEach((img) => {
+      img.loading = "eager";
+    });
+  }
+}, { rootMargin: "500px" });
+near.observe($(".scene"));
 
 /* The rows of the made-up table. The same number always gives the same row. */
 
@@ -109,6 +133,7 @@ function drawRows(cells, first, count) {
 
 const win = $(".win");
 const demo = $(".demo");
+const demoSeen = gate(demo);
 const bug = $(".bug");
 const info = $(".info");
 const buttons = all(".steps button");
@@ -144,6 +169,7 @@ function player(mine) {
 
   const wait = async (ms) => {
     await sleep(ms);
+    await demoSeen();
     check();
   };
 
@@ -247,15 +273,15 @@ const steps = {
     const from = place.y;
     bug.classList.add("run");
 
-    const start = clock();
-    let part = 0;
+    let passed = 0;
 
-    while (part < 1) {
-      part = still ? 1 : Math.min(1, (clock() - start) / 2200);
+    while (passed < 2200) {
+      passed = still ? 2200 : Math.min(2200, passed + await nextFrame(demoSeen));
+      const part = passed / 2200;
       const eased = part * part * (3 - 2 * part);
       jump(eased);
       put(place.x, from + eased * road);
-      await wait(16);
+      await wait(0);
     }
 
     bug.classList.remove("run");
@@ -370,6 +396,7 @@ function setPaused(value) {
     }
   } else {
     lost += performance.now() - stoppedAt;
+    requestAnimationFrame(startJars);
 
     if (run?.playState === "paused") {
       run.play();
@@ -381,7 +408,9 @@ function setPaused(value) {
   $("span", pause).textContent = paused ? "Play animations" : "Pause animations";
   $("path", pause).setAttribute("d", paused ? PLAY : PAUSE);
 
-  if (!paused) {
+  if (paused) {
+    setPlace(at); // The table shows the row of the counter.
+  } else {
     waiting.splice(0).forEach((done) => done());
     playNext();
   }
@@ -428,7 +457,9 @@ const jars = all(".jar").map((li) => {
   return jar;
 });
 let lit = false;
-let begin = null; // The start of the race.
+let race = Infinity; // The time since the start of the race.
+let drawnAt = 0;
+let jarFrame = 0;
 const SLOWER = 10;
 
 /** Moves a light a little away from the pointer, and back. Each light has its own fear and its own way out. */
@@ -464,12 +495,13 @@ function sizeJars() {
 
 function drawJars() {
   const now = clock();
+  race += Math.min(BREAK, now - drawnAt);
+  drawnAt = now;
 
   for (const jar of jars) {
-    const passed = begin === null ? Infinity : (now - begin) / SLOWER;
-    const ready = passed >= +jar.li.dataset.ms;
+    const passed = race / SLOWER;
 
-    if (begin !== null && !ready) {
+    if (passed < +jar.li.dataset.ms) {
       jar.light = 0;
       jar.label.innerHTML = `${Math.floor(passed)} <small>ms</small>`;
       jar.counts = true;
@@ -495,24 +527,31 @@ function drawJars() {
     }
   }
 
+  // Without motion, only a race needs more pictures.
+  if (lit && !paused && (!still || jars.some((jar) => jar.light < 1))) {
+    jarFrame = requestAnimationFrame(drawJars);
+  }
+}
+
+function startJars() {
   if (lit) {
-    requestAnimationFrame(drawJars);
+    cancelAnimationFrame(jarFrame);
+    sizeJars();
+    drawJars();
   }
 }
 
 new IntersectionObserver(([entry]) => {
-  const start = entry.isIntersecting && !lit;
   lit = entry.isIntersecting;
-
-  if (start) {
-    sizeJars();
-    requestAnimationFrame(drawJars);
-  }
+  startJars();
 }).observe($(".jars"));
+addEventListener("resize", startJars);
 
 $("#start").addEventListener("click", () => {
   setPaused(false);
-  begin = clock();
+  race = 0;
+  drawnAt = clock();
+  startJars();
 });
 
 /* The walk along one gigabyte of paper. The walker stays in place, and the world moves. --km is the length of 1 km. */
@@ -522,6 +561,7 @@ const FINISH = 42.2;
 const REST = 43; // Just behind the ribbon.
 const PACE = 5; // km in an hour
 const scene = $(".scene");
+const sceneSeen = gate(scene);
 const worlds = all(".world");
 const hills = $(".hills");
 const swell = $(".swell");
@@ -568,7 +608,7 @@ function setTime(hour) {
 
   // The sun goes down at 19:15.
   const way = (hour - 6.5) / 12.75;
-  sun.style.translate = `${6 + way * 74}cqw ${17 - 15.5 * Math.sin(Math.min(1.1, way) * Math.PI)}rem`;
+  sun.style.translate = `${6 + way * 74}cqw calc(17rem - ${Math.sin(Math.min(1.1, way) * Math.PI)} * var(--high))`;
 }
 
 for (let i = 0; i < 34; i++) {
@@ -590,12 +630,15 @@ function sendGuide(ahead) {
 
   guide.classList.toggle("ahead", ahead);
   guide.classList.toggle("back", !ahead);
-  guide.classList.toggle("dash", !still);
+  guide.classList.toggle("dash", !still && !paused);
 }
 
-guide.addEventListener("transitionend", () => guide.classList.remove("dash", "back"));
+const landGuide = () => guide.classList.remove("dash", "back");
+guide.addEventListener("transitionend", landGuide);
+guide.addEventListener("transitioncancel", landGuide);
 
-function setPlace(km) {
+/** `exact` also draws the light and the table. They need more work, so between two stops every third frame does. */
+function setPlace(km, exact = true) {
   at = km;
   const row = Math.min(ROWS, 1 + Math.round(km / END * ROWS));
   const minutes = Math.round((8 + km / PACE) * 60);
@@ -610,8 +653,7 @@ function setPlace(km) {
   });
   sendGuide(km > 0);
 
-  // The light and the table need more work, and change slowly enough for every third frame.
-  if (!walking || performance.now() - drawn > 45) {
+  if (exact || performance.now() - drawn > 45) {
     drawn = performance.now();
     setTime(8 + km / PACE);
     drawRows(paperRows, Math.min(row, ROWS - 3), 4);
@@ -648,44 +690,48 @@ async function walkTo(to) {
   nameButton();
   scene.classList.toggle("turned", to < at);
 
-  // After the marathon, a short rest: time to see how the ribbon breaks.
-  for (const stop of at < FINISH && to > REST ? [REST, to] : [to]) {
-    const from = at;
-    const time = 700 + Math.abs(stop - from) * 125;
-    let begun = clock();
-    let part = 0;
-    scene.classList.add("walks");
+  /** Calls `draw` with the part of the time that has passed. Returns false when another walk has begun. */
+  const during = async (ms, draw) => {
+    let passed = 0;
 
-    while (part < 1) {
-      await nextFrame();
-      const left = clock();
-
-      while ($(".giga.away") && !still) {
-        await sleep(200);
-      }
-
-      begun += clock() - left;
+    while (passed < ms) {
+      passed = still ? ms : Math.min(ms, passed + await nextFrame(sceneSeen));
 
       if (mine !== walk) {
-        return;
+        return false;
       }
 
-      part = still ? 1 : Math.min(1, (clock() - begun) / time);
-      // Slower at both ends.
-      setPlace(part === 1 ? stop : from + (stop - from) * (part - Math.sin(part * Math.PI * 2) / 8));
+      draw(passed / ms);
     }
 
-    if (stop !== to && !still) {
-      scene.classList.remove("walks");
-      await sleep(1000);
+    return true;
+  };
 
-      if (mine !== walk) {
-        return;
-      }
+  const go = (from, stop) => {
+    scene.classList.add("walks");
+
+    // Slower at both ends.
+    return during(700 + Math.abs(stop - from) * 125, (part) => (
+      part === 1 ? setPlace(stop) : setPlace(from + (stop - from) * (part - Math.sin(part * Math.PI * 2) / 8), false)
+    ));
+  };
+
+  if (at < FINISH && to > REST) {
+    // After the marathon, a short rest: time to see how the ribbon breaks.
+    if (!await go(at, REST)) {
+      return;
+    }
+
+    scene.classList.remove("walks");
+
+    if (!await during(1000, () => {})) {
+      return;
     }
   }
 
-  stand();
+  if (await go(at, to)) {
+    stand();
+  }
 }
 
 slider.addEventListener("input", () => {
@@ -706,7 +752,12 @@ walkButton.addEventListener("click", () => {
   setPaused(false);
 
   if (at === END) {
+    // The firefly is at the start at once, so that you see it leave.
+    guide.style.transition = "none";
     setPlace(0);
+    landGuide();
+    void guide.offsetWidth;
+    guide.style.transition = "";
   }
 
   walkTo(END);
@@ -783,7 +834,7 @@ if (!still) {
     clearTimeout(calm);
     calm = setTimeout(() => pet.classList.remove("awake"), 500);
   });
-  footer.addEventListener("pointerleave", () => look(0, 0));
+  footer.addEventListener("pointerleave", () => paused || look(0, 0));
 }
 
 /* A link to an answer also opens it. */
