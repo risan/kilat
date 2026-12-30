@@ -3,7 +3,7 @@
 use super::detect::by_tag;
 use super::lexer::{Frame, Lexer, Mode, Term, is_digit, is_ident, is_space, starts_ident};
 use super::{Kind, Lang, html, js};
-use memchr::{memchr, memchr_iter};
+use memchr::{memchr, memchr_iter, memrchr};
 
 /// Only the first line of a file can open front matter.
 pub const FIRST_LINE: u8 = 1;
@@ -123,17 +123,31 @@ pub fn text(lx: &mut Lexer) {
         return;
     }
 
-    Inline::default().run(lx);
+    let mut inline = std::mem::take(&mut lx.inline);
+    inline.run(lx);
+    lx.inline = inline;
 }
 
 /// Quotes, lists, headings and rules. True when that was the whole line.
 fn block_start(lx: &mut Lexer) -> bool {
+    // A rule is one mark, or what the line under the head of a table is made of, up to the end of
+    // the line. `is_rule` at each mark of a list would read a long line once for each.
+    let line = lx.src.trim_ascii_end();
+    let tail =
+        |part: &dyn Fn(u8) -> bool| line.len() - line.iter().rev().take_while(|byte| part(**byte)).count();
+    let last = line.last().copied().unwrap_or_default();
+    let one_mark = tail(&|byte| byte == last || is_space(byte));
+    let table = tail(&|byte| matches!(byte, b'|' | b'-' | b':' | b' '));
+    // Where the last of the two signs that such a line needs comes first.
+    let needed = memrchr(b'|', line).min(memrchr(b'-', line));
+
     loop {
         lx.spaces();
         let byte = lx.at(lx.pos);
         let gap = lx.pos + 1 >= lx.src.len() || is_space(lx.at(lx.pos + 1));
+        let may_be_rule = lx.pos >= one_mark || lx.pos >= table && needed.is_some_and(|at| lx.pos <= at);
 
-        if is_rule(lx.rest()) {
+        if may_be_rule && is_rule(lx.rest()) {
             let kind = if byte == b'=' {
                 Kind::Heading
             } else {
@@ -205,25 +219,28 @@ fn is_rule(line: &[u8]) -> bool {
     }
 }
 
-/// The state of the text between two block marks, which ends with the line.
+/// The state of the text between two block marks, which ends with the line. An HTML tag in it is
+/// read by the HTML lexer, and what was searched before must not be searched again after it.
 #[derive(Default)]
-struct Inline {
+pub struct Inline {
     /// The character that opened `**strong**` or `__strong__`.
     strong: Option<u8>,
     emphasis: Option<u8>,
-    table: bool,
+    table: Option<bool>,
     /// Runs of this many backticks, or of these stars, have no partner on the line.
     /// Without this a long line of openers would be searched once for each.
     lonely_ticks: u32,
     lonely_marks: u8,
-    /// Where the next `]` is.
+    /// Where the next `]` and the next `>` are.
     bracket: usize,
+    angle: usize,
     no_tag: bool,
 }
 
 impl Inline {
-    fn run(mut self, lx: &mut Lexer) {
-        self.table = lx.src.trim_ascii_start().starts_with(b"|");
+    fn run(&mut self, lx: &mut Lexer) {
+        self.table
+            .get_or_insert_with(|| lx.src.trim_ascii_start().starts_with(b"|"));
 
         while lx.pos < lx.src.len() && matches!(lx.top.mode, Mode::Markdown | Mode::MarkdownFence) {
             let rest = lx.rest();
@@ -271,7 +288,7 @@ impl Inline {
             }
             b'<' if starts_ident(next) || matches!(next, b'/' | b'!') => self.angle(lx),
             b'&' => js::entity(lx),
-            b'|' if self.table => lx.take(1, Kind::Punctuation),
+            b'|' if self.table == Some(true) => lx.take(1, Kind::Punctuation),
             b'h' if (lx.starts_with(lx.pos, b"http://") || lx.starts_with(lx.pos, b"https://"))
                 && (lx.pos == 0 || !is_ident(lx.at(lx.pos - 1))) =>
             {
@@ -396,7 +413,11 @@ impl Inline {
             return;
         }
 
-        let Some(at) = memchr(b'>', lx.rest()) else {
+        if self.angle <= lx.pos {
+            self.angle = memchr(b'>', lx.rest()).map_or(usize::MAX, |at| lx.pos + at);
+        }
+
+        if self.angle == usize::MAX {
             self.no_tag = true;
 
             if line_start || lx.starts_with(lx.pos, b"<!--") {
@@ -406,8 +427,9 @@ impl Inline {
             }
 
             return;
-        };
+        }
 
+        let at = self.angle - lx.pos;
         let inside = &lx.rest()[1..at];
         let address = inside
             .iter()
