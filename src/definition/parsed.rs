@@ -3,7 +3,7 @@
 use super::tokens::Token;
 use super::{Def, DefKind};
 use crate::syntax::Kind;
-use std::cell::{Cell, OnceCell};
+use std::cell::Cell;
 use std::collections::HashSet;
 use std::ops::Range;
 
@@ -105,8 +105,6 @@ impl Place {
 pub struct Reader<'a> {
     pub text: &'a str,
     pub tokens: &'a [Token],
-    /// Only some languages ask for it.
-    line_starts: OnceCell<Vec<u32>>,
     /// For each opening bracket the index of its partner, or the count of tokens.
     pairs: Vec<u32>,
     pub out: Parsed,
@@ -121,7 +119,6 @@ impl<'a> Reader<'a> {
         let mut reader = Self {
             text,
             tokens,
-            line_starts: OnceCell::new(),
             pairs: vec![tokens.len() as u32; tokens.len()],
             out: Parsed::default(),
             budget: Cell::new(LOOK_AHEAD * tokens.len() + 10_000),
@@ -271,15 +268,6 @@ impl<'a> Reader<'a> {
         self.tokens.get(index).map_or(0, |token| token.line as usize)
     }
 
-    /// The byte where the line of this token starts.
-    pub fn line_start(&self, index: usize) -> usize {
-        let starts = self.line_starts.get_or_init(|| {
-            let ends = memchr::memchr_iter(b'\n', self.text.as_bytes());
-            std::iter::once(0).chain(ends.map(|at| at as u32 + 1)).collect()
-        });
-        starts[self.line(index)] as usize
-    }
-
     /// The index of the bracket that closes the one at `index`.
     pub fn close(&self, index: usize) -> usize {
         self.pairs.get(index).map_or(self.len(), |pair| *pair as usize)
@@ -296,6 +284,23 @@ impl<'a> Reader<'a> {
             local: false,
             owner: None,
         }
+    }
+
+    /// `..a.b` or `App\Models\User` from `start`, with `sign` between the names, and the index
+    /// after it.
+    pub fn path(&self, start: usize, sign: u8) -> (&'a str, usize) {
+        let mut index = start;
+
+        while self.is(index, sign) || self.is_name(index) && (index == start || self.is(index - 1, sign)) {
+            index += 1;
+        }
+
+        let path = if index > start {
+            &self.text[self.span(start, index - 1)]
+        } else {
+            ""
+        };
+        (path, index)
     }
 
     /// After `<...>` when there is one at `index`, else `index`.

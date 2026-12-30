@@ -1354,3 +1354,114 @@ fn a_list_of_heads_in_a_macro_leaves_the_rest_of_the_file_alone() {
     let root = write_project("heads", &[("a.rs", &script)]);
     check(&root, "a.rs", &[("    |wanted;", &["a.rs:1003"])]);
 }
+
+#[test]
+fn python_statements_go_on_in_strings_and_brackets() {
+    use DefKind::*;
+
+    let expected = [("A", Type), ("f", Method), ("g", Method)];
+    let method = |body: &str| format!("class A:\n    def f{body}\n\n    def g(self):\n        pass\n");
+
+    for body in [
+        "(self):\n        q = \"\"\"\nSELECT 1\n\"\"\"\n        y = 2",
+        "(self):\n        \"\"\"Doc\nnot indented\n\"\"\"\n        y = 2",
+        "(self):\n        q = f\"\"\"\n{self}\n\"\"\"\n        y = 2",
+        "(self):\n        q = 'a \\\nb'\n        y = 2",
+        "(self):\n        q = 1 + \\\n2\n        y = 2",
+        "(\n        self,\n    ) -> None:\n        y = 2",
+    ] {
+        check_outline(Lang::Python, &method(body), &expected);
+    }
+
+    // A call that is still typed must not take the rest of the file.
+    check_outline(
+        Lang::Python,
+        "def f():\n    g(\n\ndef h():\n    pass\n",
+        &[("f", Function), ("h", Function)],
+    );
+    // A backslash in a comment joins nothing.
+    check_outline(
+        Lang::Python,
+        "class A:\n    def f(self):\n        pass  # \\\n    def g(self):\n        pass\n",
+        &expected,
+    );
+    let root = write_project(
+        "python-blocks",
+        &[(
+            "a.py",
+            "def f():\n    wanted = 1\n    q = g(\"\"\"\nx\n\"\"\",\n2)\n    return wanted\n",
+        )],
+    );
+    check(&root, "a.py", &[("return |wanted", &["a.py:2"])]);
+}
+
+#[test]
+fn rust_variants_with_attributes_are_found() {
+    use DefKind::*;
+
+    check_outline(
+        Lang::Rust,
+        "enum E {\n    #[error(\"x\")]\n    First,\n    #[default]\n    Second(u8),\n    /// doc\n    #[cfg_attr(a, serde(rename = \"t\"))]\n    Third { a: u8 },\n    Last,\n}\n",
+        &[
+            ("E", Type),
+            ("First", Constant),
+            ("Second", Constant),
+            ("Third", Constant),
+            ("Last", Constant),
+        ],
+    );
+}
+
+/// The folders above the project say nothing about which of its files are tests or builds.
+#[test]
+fn builds_come_last_also_in_a_project_below_such_a_folder() {
+    let root = write_project(
+        "examples/ordered",
+        &[
+            ("dist/out.ts", "export function wanted() {}"),
+            ("dist/use.ts", "wanted();"),
+            ("src/a/b/real.ts", "export function wanted() {}"),
+        ],
+    );
+    check(
+        &root,
+        "dist/use.ts",
+        &[("want|ed()", &["src/a/b/real.ts:1", "dist/out.ts:1"])],
+    );
+}
+
+#[test]
+fn from_dot_import_stays_in_the_package() {
+    let root = write_project(
+        "python-dot",
+        &[
+            ("pkg.py", "db = 1\n"),
+            ("pkg/__init__.py", ""),
+            ("pkg/db.py", ""),
+            ("pkg/views.py", "from . import db\n"),
+        ],
+    );
+    check(&root, "pkg/views.py", &[("import d|b", &["pkg/db.py:1"])]);
+}
+
+#[test]
+fn a_path_back_into_the_file_reads_its_unsaved_text() {
+    let root = write_project(
+        "unsaved",
+        &[
+            ("Cargo.toml", "[package]\nname = \"p\"\n"),
+            (
+                "src/store.rs",
+                "pub struct Store;\nimpl Store {\n    pub fn open() {}\n}\n",
+            ),
+        ],
+    );
+    let root = Path::new(&root);
+    let text = "\n\npub struct Store;\nimpl Store {\n    pub fn open() {}\n}\nfn f() {\n    self::Store::open();\n}\n";
+    let path = root.join("src/store.rs");
+    let at = text.find("open();").unwrap();
+    let found = find(Some(root), &path, Lang::Rust, text, at, &AtomicBool::new(false));
+
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].line, 4);
+}

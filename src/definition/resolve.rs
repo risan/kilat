@@ -149,14 +149,11 @@ fn config_alias(
         .and_then(|options| options.get("paths"))
         .map_or(&[][..], Json::entries)
     {
-        let (before, after) = pattern.split_once('*').unwrap_or((pattern, ""));
-
-        let middle = if pattern.contains('*') {
-            module
+        let middle = match pattern.split_once('*') {
+            Some((before, after)) => module
                 .strip_prefix(before)
-                .and_then(|rest| rest.strip_suffix(after))
-        } else {
-            (module == pattern).then_some("")
+                .and_then(|rest| rest.strip_suffix(after)),
+            None => (module == pattern).then_some(""),
         };
 
         if let Some(middle) = middle {
@@ -407,13 +404,18 @@ pub fn python_module(project: &Project, file: &Path, module: &str) -> Option<Pat
 
     let guess = |folder: &Path| {
         let path = folder.join(&path);
+        // `from . import x` names a folder only, and no extension goes on that.
+        let module = |extension| (!name.is_empty()).then(|| path.with_extension(extension));
         let candidates = [
-            path.with_extension("py"),
-            path.join("__init__.py"),
-            path.with_extension("pyi"),
-            path.join("__init__.pyi"),
+            module("py"),
+            Some(path.join("__init__.py")),
+            module("pyi"),
+            Some(path.join("__init__.pyi")),
         ];
-        candidates.iter().find_map(|path| project.file(path))
+        candidates
+            .into_iter()
+            .flatten()
+            .find_map(|path| project.file(&path))
     };
 
     if dots > 0 {

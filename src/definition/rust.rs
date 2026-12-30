@@ -1,7 +1,7 @@
 //! Rust.
 
 use super::DefKind;
-use super::parsed::{MAX_MODULE, Place, Reader};
+use super::parsed::{Import, MAX_MODULE, Place, Reader};
 use crate::syntax::Kind;
 use std::ops::Range;
 
@@ -83,9 +83,8 @@ fn keyword(reader: &mut Reader, index: usize, place: &Place, stack: &mut Vec<(us
             }
         }
         "mod" if reader.is_name(name) => {
-            reader.add(name, DefKind::Type, place);
-
             if reader.is(name + 1, b'{') {
+                reader.add(name, DefKind::Type, place);
                 let close = reader.close(name + 1);
                 let scope = reader.span(name + 1, close);
                 stack.push((
@@ -98,8 +97,7 @@ fn keyword(reader: &mut Reader, index: usize, place: &Place, stack: &mut Vec<(us
             } else {
                 // `mod name;` leads to a file.
                 let module = format!("self::{}", reader.word(name));
-                let last = reader.out.decls.len() - 1;
-                reader.out.decls[last].import = Some(super::parsed::Import { module, name: None });
+                reader.add(name, DefKind::Type, place).import = Some(Import { module, name: None });
             }
         }
         "impl" => {
@@ -142,9 +140,8 @@ fn use_tree(reader: &mut Reader, tokens: Range<usize>, prefix: &str, place: &Pla
             reader.add_import(index + 1, &path, None, place);
             return index + 2;
         } else if reader.is(index, b'*') {
-            // A glob brings unknown names; the empty name marks it.
-            let module = path.clone();
-            reader.add_import(index, &module, Some("*"), place);
+            // A glob brings unknown names; the name `*` marks it.
+            reader.add_import(index, &path, Some("*"), place);
             return index + 1;
         } else if reader.sign(index) == 0 {
             let word = reader.word(index);
@@ -161,12 +158,8 @@ fn use_tree(reader: &mut Reader, tokens: Range<usize>, prefix: &str, place: &Pla
             let last = !reader.are(index + 1, b"::") && reader.word(index + 1) != "as";
 
             if last {
-                if this {
-                    // `use a::b::{self}`: the token does not name it, so its own text would not match.
-                    reader.add_import(index, &path, Some("self"), place);
-                } else {
-                    reader.add_import(index, &path, None, place);
-                }
+                // `use a::b::{self}`: the token does not name it, so its own text would not match.
+                reader.add_import(index, &path, this.then_some("self"), place);
 
                 return index + 1;
             }
@@ -269,7 +262,11 @@ fn shape(reader: &mut Reader, keyword: usize, place: &Place) -> Option<(usize, P
             let mut index = open + 1;
 
             while index < close {
-                if reader.is_name(index) && matches!(reader.sign(index - 1), b'{' | b',' | b']') {
+                // `#[default]` is one attribute token, and more of them when it has strings in it.
+                let attribute = |at| reader.kind(at) == Some(Kind::Attribute);
+                let starts = matches!(reader.sign(index - 1), b'{' | b',' | b']') || attribute(index - 1);
+
+                if starts && reader.is_name(index) && !attribute(index) {
                     reader.add_member(index, DefKind::Constant, &inner);
                 }
 

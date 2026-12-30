@@ -57,7 +57,7 @@ pub struct Location {
 /// All definitions in a file, in order. Also feeds the "go to symbol" list.
 /// Variables inside functions are left out.
 pub fn outline(lang: Lang, text: &str) -> Vec<Def> {
-    Source::new(Path::new(""), lang, text.to_owned()).parsed.outline()
+    source::parse(lang, text, &tokens::read(lang, text)).outline()
 }
 
 /// The byte range of the name at `offset` (`$name` in PHP, `foo-bar` in CSS), or None.
