@@ -10,6 +10,29 @@ use std::f32::consts::{FRAC_PI_2, TAU};
 
 /// A larger picture than a whole screen is not kept.
 const MAX_PIXELS: i64 = 8 << 20;
+/// Of all charts that are on the screen together. A file can put hundreds on one spot, and each
+/// would keep its picture.
+pub const SHOWN_PIXELS: i64 = 4 * MAX_PIXELS;
+
+/// Takes the pixels of a chart from `room`, unless it has too few left.
+pub fn takes_room(room: &mut i64, width: i32, height: i32) -> bool {
+    let pixels = (i64::from(width.max(0)) * i64::from(height.max(0))).min(MAX_PIXELS);
+    if pixels > *room {
+        return false;
+    }
+
+    *room -= pixels;
+    true
+}
+
+/// Says where a chart is that there is no room for.
+pub fn draw_left_out(ui: &mut Ui, rect: Rect) {
+    let font = ui.small_font();
+    let mut place = rect.inset(ui.px(6.0));
+    let row = place.cut_top(ui.px(18.0));
+    let color = ui.theme.muted;
+    ui.label(font, row, "Not drawn: too many charts", color);
+}
 
 /// The colours of Office, for series without their own.
 const COLORS: [u32; 8] = [
@@ -111,6 +134,16 @@ fn draw(ui: &mut Ui, rect: Rect, view: &ChartView) {
         let title = area.cut_top(ui.px(24.0));
         ui.label_centered(bold, title, &chart.title, theme.text);
         area.cut_top(ui.px(4.0));
+    }
+
+    if let Some(note) = chart.unsupported {
+        if chart.plots.iter().all(|p| p.series.is_empty()) {
+            ui.label_centered(font, area, note, theme.muted);
+            return;
+        }
+
+        let row = area.cut_bottom(ui.px(18.0));
+        ui.label_centered(font, row, note, theme.muted);
     }
 
     let round = chart
@@ -236,6 +269,23 @@ fn draw_ring(ui: &mut Ui, area: Rect, series: &Series, (hole, radius): (f32, f32
     let mut angle = -FRAC_PI_2;
     let point = |angle: f32, r: f32| (center.0 + angle.cos() * r, center.1 + angle.sin() * r);
     let gap = ui.theme.popup;
+    let slice = |from: f32, to: f32| {
+        let steps = ((to - from) * radius / 3.0).ceil().clamp(2.0, 400.0) as usize;
+        let arc =
+            move |r: f32| (0..=steps).map(move |s| point(from + (to - from) * s as f32 / steps as f32, r));
+        let mut shape: Vec<_> = arc(radius).collect();
+
+        if hole > 0.0 {
+            shape.extend(arc(hole).rev());
+        } else {
+            shape.push(center);
+        }
+
+        (shape, arc(hole).collect::<Vec<_>>())
+    };
+    // Slices that are thinner than a pixel cannot be told apart, and a series can have millions.
+    // Neighbouring ones are drawn as one grey slice.
+    let mut thin_from = None;
 
     for (i, value) in series.values.iter().enumerate() {
         let part = (size(value) / total) as f32;
@@ -245,23 +295,23 @@ fn draw_ring(ui: &mut Ui, area: Rect, series: &Series, (hole, radius): (f32, f32
         }
 
         let end = angle + part * TAU;
-        let steps = ((end - angle) * radius / 3.0).ceil().clamp(2.0, 400.0) as usize;
-        let arc =
-            |r: f32| (0..=steps).map(move |s| point(angle + (end - angle) * s as f32 / steps as f32, r));
-        let mut shape: Vec<_> = arc(radius).collect();
 
-        if hole > 0.0 {
-            shape.extend(arc(hole).rev());
-        } else {
-            shape.push(center);
+        if part * TAU * radius < 1.0 {
+            thin_from.get_or_insert(angle);
+            angle = end;
+            continue;
         }
 
+        if let Some(from) = thin_from.take() {
+            ui.canvas.polygons(&[slice(from, angle).0], ui.theme.muted);
+        }
+
+        let (shape, inside) = slice(angle, end);
         ui.canvas.polygons(&[shape], point_color(series, i));
         let edges = [point(angle, hole), point(angle, radius)];
         ui.canvas.polyline(&edges, 1.5 * ui.scale, gap);
 
         if hole > 0.0 {
-            let inside: Vec<_> = arc(hole).collect();
             ui.canvas.polyline(&inside, 1.5 * ui.scale, gap);
         }
 
@@ -278,6 +328,10 @@ fn draw_ring(ui: &mut Ui, area: Rect, series: &Series, (hole, radius): (f32, f32
         }
 
         angle = end;
+    }
+
+    if let Some(from) = thin_from {
+        ui.canvas.polygons(&[slice(from, angle).0], ui.theme.muted);
     }
 }
 
@@ -574,6 +628,28 @@ fn draw_scatter(
             if drawn.insert((at.0 as i32, at.1 as i32)) {
                 ui.canvas.circle(at, 3.5 * ui.scale, color);
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::doc::tests::ui;
+    use super::*;
+
+    #[test]
+    fn slices_that_are_too_thin_are_drawn_as_one() {
+        let mut ui = ui(400, 400);
+        let series = Series {
+            values: vec![Some(1.0); 100_000],
+            ..Series::default()
+        };
+        let font = ui.small_font();
+        draw_ring(&mut ui, Rect::new(0, 0, 400, 400), &series, (0.0, 190.0), font);
+        let grey = ui.theme.muted;
+
+        for (x, y) in [(300, 200), (200, 300), (100, 200), (200, 100)] {
+            assert_eq!(ui.canvas.pixels()[y * 400 + x], grey, "at {x},{y}");
         }
     }
 }
