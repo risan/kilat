@@ -142,16 +142,18 @@ fn is_declaration(lx: &Lexer, start: usize) -> bool {
 
 fn selector(lx: &mut Lexer, byte: u8) {
     let next = lx.at(lx.pos + 1);
-    let end = escaped_end(lx, lx.pos + 1);
+    // Asked only where a name is read: a long `1-1-1` would else be scanned from each of its bytes.
+    let end = || escaped_end(lx, lx.pos + 1);
 
     match byte {
         b'.' if is_digit(next) => number(lx),
-        b'.' | b'#' | b'%' if end > lx.pos + 1 => lx.to(end, Kind::Attribute),
+        b'.' | b'#' | b'%' if end() > lx.pos + 1 => lx.to(end(), Kind::Attribute),
         b':' => {
             let start = lx.pos + if next == b':' { 2 } else { 1 };
             lx.to(lx.dashed_end(start), Kind::Keyword);
         }
         b'&' => {
+            let end = end();
             lx.take(1, Kind::SpecialVariable);
             lx.to(end, Kind::Attribute);
         }
@@ -167,7 +169,7 @@ fn selector(lx: &mut Lexer, byte: u8) {
         _ if is_ident(byte) => {
             // The value in `[type=text]`.
             let value = lx.pos > 0 && lx.at(lx.pos - 1) == b'=';
-            lx.to(end, if value { Kind::String } else { Kind::Tag });
+            lx.to(end(), if value { Kind::String } else { Kind::Tag });
         }
         _ => lx.char(Kind::Text),
     }
@@ -206,7 +208,7 @@ fn number(lx: &mut Lexer) {
 
 fn value(lx: &mut Lexer, byte: u8) {
     let next = lx.at(lx.pos + 1);
-    let end = lx.dashed_end(lx.pos + 1);
+    let end = || lx.dashed_end(lx.pos + 1);
     let prelude = lx.top.flags & STATE == PRELUDE;
 
     match byte {
@@ -216,14 +218,15 @@ fn value(lx: &mut Lexer, byte: u8) {
             lx.take(1, Kind::Number);
             number(lx);
         }
-        b'#' if end > lx.pos + 1 => {
+        b'#' if end() > lx.pos + 1 => {
+            let end = end();
             let hex = lx.src[lx.pos + 1..end].iter().all(u8::is_ascii_hexdigit);
             lx.to(end, if hex { Kind::Number } else { Kind::Attribute });
         }
-        b'.' | b'%' if prelude && starts_ident(next) => lx.to(end, Kind::Attribute),
-        b'$' | b'@' if end > lx.pos + 1 => lx.to(end, Kind::Variable),
-        b'-' if next == b'-' => lx.to(end, Kind::Variable),
-        b'!' if starts_ident(next) => lx.to(end, Kind::Keyword),
+        b'.' | b'%' if prelude && starts_ident(next) => lx.to(end(), Kind::Attribute),
+        b'$' | b'@' if end() > lx.pos + 1 => lx.to(end(), Kind::Variable),
+        b'-' if next == b'-' => lx.to(end(), Kind::Variable),
+        b'!' if starts_ident(next) => lx.to(end(), Kind::Keyword),
         b'(' => {
             lx.top.open();
             lx.take(1, Kind::Punctuation);
@@ -236,7 +239,7 @@ fn value(lx: &mut Lexer, byte: u8) {
         b'+' | b'*' | b'/' | b'=' | b'<' | b'>' | b'%' | b'&' | b'|' | b'~' | b'!' => {
             lx.take(1, Kind::Operator);
         }
-        _ if is_ident(byte) || byte == b'-' && is_ident(next) => name(lx, end, prelude),
+        _ if is_ident(byte) || byte == b'-' && is_ident(next) => name(lx, end(), prelude),
         b'-' => lx.take(1, Kind::Operator),
         _ => lx.char(Kind::Text),
     }

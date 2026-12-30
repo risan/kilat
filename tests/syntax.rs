@@ -946,6 +946,75 @@ fn long_lines_take_linear_time() {
     assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
 }
 
+/// Shapes where each mark, anchor, number or region looked through the rest of the line.
+#[test]
+fn a_line_is_searched_only_once() {
+    let cases = [
+        (Lang::Markdown, "- ", "x"),
+        (Lang::Markdown, " *", "x"),
+        (Lang::Markdown, "- | ", "x"),
+        (Lang::Markdown, "<a ", ">"),
+        (Lang::Markdown, "<a ` ", ">"),
+        (Lang::Yaml, "*a ", ""),
+        (Lang::Yaml, "[&a,", ""),
+        (Lang::Css, "1-", ""),
+        (Lang::Scss, "a:1-", ""),
+        (Lang::Php, "{{ a }} ?", ""),
+        (Lang::Php, "<script></script>?", ""),
+    ];
+
+    for (lang, part, tail) in cases {
+        let line = format!("{}{tail}", part.repeat((1 << 20) / part.len()));
+        let mut spans = Vec::new();
+        let start = std::time::Instant::now();
+        Highlighter::new(lang).line(StateId(0), &line, &mut spans);
+        // Once for each takes many seconds; once takes milliseconds.
+        assert!(
+            start.elapsed().as_secs() < 3,
+            "{lang:?} {part:?} {:?}",
+            start.elapsed()
+        );
+        assert_covers(&line, &spans);
+    }
+}
+
+#[test]
+fn the_state_after_a_long_line_needs_no_spans() {
+    let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/code/lang");
+
+    // Lines of real files in a row, so that states with open comments and strings are met.
+    for entry in std::fs::read_dir(folder).unwrap() {
+        let path = entry.unwrap().path();
+        let lang = Lang::detect(&path, "");
+        let text = std::fs::read_to_string(&path).unwrap();
+        let (mut full, mut short) = (Highlighter::new(lang), Highlighter::new(lang));
+        let (mut a, mut b) = (StateId(0), StateId(0));
+        let mut spans = Vec::new();
+
+        for line in text.lines() {
+            a = full.line(a, line, &mut spans);
+            b = short.state_after(b, line);
+            assert_eq!(a, b, "{}: {line}", path.display());
+        }
+
+        // The whole file as one line too: what starts a line is asked in the middle of it then.
+        let line = text.replace('\n', " ");
+        assert_eq!(
+            full.line(StateId(0), &line, &mut spans),
+            short.state_after(StateId(0), &line),
+            "{}",
+            path.display()
+        );
+    }
+
+    let mut highlighter = Highlighter::new(Lang::TypeScript);
+    let mut spans = Vec::new();
+    let long = format!("{}/* open", "a;".repeat(1 << 20));
+    let inside = highlighter.state_after(StateId(0), &long);
+    assert_ne!(inside, StateId(0));
+    assert_eq!(highlighter.line(inside, "*/", &mut spans), StateId(0));
+}
+
 /// Cuts, doubles and overwrites pieces of the samples; the seed is fixed, so a failure repeats.
 #[test]
 fn survives_broken_code() {
