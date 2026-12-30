@@ -141,7 +141,7 @@ Node 20.11, and Python 3.9 with Pillow 8.2, or newer ones:
 cd art
 npm ci
 npx playwright install chromium
-npm run render       # draws all 19 pictures into art/out, in a few minutes
+npm run render       # draws all 82 pictures into art/out, in a few minutes
 python3 pictures.py  # makes the icon and the files of the homepage from them
 ```
 
