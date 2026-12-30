@@ -40,11 +40,11 @@ Measured with `scripts/measure.ps1` on one PC on 30 December 2026: a small proje
 all processes of each program, second and later starts. Zed was still working in the background when
 its memory was read.
 
-| | Text visible | Private memory | Peak |
-|---|---|---|---|
-| Kilat | 59–63 ms | 3 MB | 3 MB |
-| Sublime Text | 220–229 ms | 55–56 MB | 65 MB |
-| Zed | 497–527 ms | 261–465 MB | 422–587 MB |
+| | Text visible | Private memory |
+|---|---|---|
+| Kilat | 59–63 ms | 3 MB |
+| Sublime Text | 220–229 ms | 55–56 MB |
+| Zed | 497–527 ms | 261–465 MB |
 
 The first start after a while takes longer: 0.5 s, 1.3 s and 1.8 s.
 

@@ -43,36 +43,48 @@ public static class Win {
 "@
 [Win]::Aware()
 
-function Family([int]$id) {
+# Adds the processes that the known ones started. A child whose parent ended already still counts.
+function Update-Family($ids) {
     $all = Get-CimInstance Win32_Process -Property ProcessId, ParentProcessId
-    $ids = [System.Collections.Generic.HashSet[uint32]]::new(); [void]$ids.Add($id)
     do { $n = $ids.Count; foreach ($p in $all) { if ($ids.Contains($p.ParentProcessId)) { [void]$ids.Add($p.ProcessId) } } } while ($ids.Count -ne $n)
-    , $ids
+}
+
+# The memory of all processes together, at this moment.
+function Measure-Private($ids) {
+    (Get-Process -Id @($ids) -ErrorAction SilentlyContinue | Measure-Object PrivateMemorySize64 -Sum).Sum / 1MB
 }
 
 for ($run = 1; $run -le $Runs; $run++) {
     $watch = [Diagnostics.Stopwatch]::StartNew()
     $process = if ($Arguments) { Start-Process $Exe $Arguments -PassThru } else { Start-Process $Exe -PassThru }
     $ids = [System.Collections.Generic.HashSet[uint32]]::new(); [void]$ids.Add($process.Id)
-    $window = [IntPtr]::Zero; $shown = 0; $text = 0; $looked = 0
+    $window = [IntPtr]::Zero; $shown = 0; $text = 0; $looked = 0; $peak = 0
     while ($watch.ElapsedMilliseconds -lt 15000 -and $text -eq 0) {
         # Some programs open their window in a second process.
-        if ($window -eq [IntPtr]::Zero -and $watch.ElapsedMilliseconds - $looked -gt 1000) { $ids = Family $process.Id; $looked = $watch.ElapsedMilliseconds }
+        if ($window -eq [IntPtr]::Zero -and $watch.ElapsedMilliseconds - $looked -gt 1000) { Update-Family $ids; $looked = $watch.ElapsedMilliseconds }
         if ($window -eq [IntPtr]::Zero) { $window = [Win]::Find($ids); if ($window -ne [IntPtr]::Zero) { $shown = $watch.ElapsedMilliseconds } }
         elseif ([Win]::Edges($window) -gt 150) { $text = $watch.ElapsedMilliseconds }
         Start-Sleep -Milliseconds 1
     }
     if ($text -eq 0) { "{0}: FAILED, no text within 15 s" -f $run }
-    Start-Sleep -Milliseconds $Settle
-    $ids = Family $process.Id
+    # The highest sum at one moment. Before the text shows, one process alone tells its own peak.
+    $end = $watch.ElapsedMilliseconds + $Settle; $looked = -1000
+    while ($watch.ElapsedMilliseconds -lt $end) {
+        if ($watch.ElapsedMilliseconds - $looked -gt 1000) { Update-Family $ids; $looked = $watch.ElapsedMilliseconds }
+        $peak = [Math]::Max($peak, (Measure-Private $ids))
+        Start-Sleep -Milliseconds 20
+    }
     $family = Get-Process -Id @($ids) -ErrorAction SilentlyContinue
+    if (@($family).Count -eq 1) { $peak = [Math]::Max($peak, @($family)[0].PeakPagedMemorySize64 / 1MB) }
     $before = ($family | Measure-Object CPU -Sum).Sum
     Start-Sleep -Milliseconds 3000
     $family | ForEach-Object { $_.Refresh() }
     $after = ($family | Measure-Object CPU -Sum).Sum
-    $peak = ($family | Measure-Object PeakPagedMemorySize64 -Sum).Sum / 1MB
-    if ($text -ne 0) { "{0}: window {1} ms, text {2} ms, private {3:n1} MB (peak {8:n1}), working set {4:n1} MB, processes {5}, CPU to start {6:n2} s, idle CPU {7:n0} ms in 3 s" -f $run, $shown, $text,
-        (($family | Measure-Object PrivateMemorySize64 -Sum).Sum / 1MB), (($family | Measure-Object WorkingSet64 -Sum).Sum / 1MB), @($family).Count, $before, (($after - $before) * 1000), $peak }
+    $idle = ($after - $before) * 1000
+    # A program that still works, for example on an index, is not measured at rest.
+    $state = if ($idle -gt 300) { "STILL BUSY" } else { "at rest" }
+    if ($text -ne 0) { "{0}: window {1} ms, text {2} ms, private {3:n1} MB (peak {8:n1}), working set {4:n1} MB, processes {5}, CPU to start {6:n2} s, CPU in the next 3 s {7:n0} ms, {9}" -f $run, $shown, $text,
+        (($family | Measure-Object PrivateMemorySize64 -Sum).Sum / 1MB), (($family | Measure-Object WorkingSet64 -Sum).Sum / 1MB), @($family).Count, $before, $idle, $peak, $state }
     if ($Shot -and $run -eq $Runs) { [Win]::Save($window, $Shot) }
     if ($window -ne [IntPtr]::Zero) { [void][Win]::PostMessage($window, 0x10, [IntPtr]::Zero, [IntPtr]::Zero) }
     if (-not $process.WaitForExit(4000)) { $family | Stop-Process -Force -ErrorAction SilentlyContinue }

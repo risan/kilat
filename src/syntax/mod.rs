@@ -182,9 +182,18 @@ impl Highlighter {
     /// `spans` and returns the state for the next line. The first line starts in `StateId(0)`.
     pub fn line(&mut self, state: StateId, line: &str, spans: &mut Vec<Span>) -> StateId {
         spans.clear();
+        self.lex(state, line, spans, true)
+    }
 
+    /// The same state as from `line`, for a line that is too long to colour: the time is linear in
+    /// the length, and the memory that it takes does not grow with it.
+    pub fn state_after(&mut self, state: StateId, line: &str) -> StateId {
+        self.lex(state, line, &mut Vec::new(), false)
+    }
+
+    fn lex(&mut self, state: StateId, line: &str, spans: &mut Vec<Span>, keep: bool) -> StateId {
         if self.lang == Lang::Plain {
-            if !line.is_empty() {
+            if keep && !line.is_empty() {
                 spans.push(Span {
                     end: line.len() as u32,
                     kind: Kind::Text,
@@ -194,6 +203,14 @@ impl Highlighter {
             return StateId(0);
         }
 
-        lexer::line(&mut self.stack, self.lang, self.doc_details, state, line, spans)
+        lexer::line(
+            &mut self.stack,
+            self.lang,
+            self.doc_details,
+            state,
+            line,
+            spans,
+            keep,
+        )
     }
 }

@@ -395,12 +395,17 @@ pub struct Lexer<'a> {
     parent: u32,
     stack: &'a mut Stack,
     spans: &'a mut Vec<Span>,
+    /// False when only the state after the line is wanted: then no more than two spans are held.
+    keep: bool,
     /// Another region started or ended, so `src` is out of date.
     region_changed: bool,
     pub root: Lang,
     pub doc_details: bool,
     /// Set when a search ran into the end of the line, so that it isn't tried again and again.
     pub no_regex: bool,
+    /// The next `<?` of a PHP file, so that a line with many regions is searched only once.
+    open_tag: Option<usize>,
+    pub inline: markdown::Inline,
     /// A heredoc that starts on the next line.
     pub heredoc: Option<Frame>,
 }
@@ -412,6 +417,7 @@ pub fn line(
     state: StateId,
     line: &str,
     spans: &mut Vec<Span>,
+    keep: bool,
 ) -> StateId {
     let id = if (state.0 as usize) < stack.nodes.len() {
         state.0
@@ -428,10 +434,13 @@ pub fn line(
         parent,
         stack,
         spans,
+        keep,
         region_changed: false,
         root: lang,
         doc_details,
         no_regex: false,
+        open_tag: None,
+        inline: Default::default(),
         heredoc: None,
     };
     lexer.run();
@@ -484,11 +493,13 @@ impl<'a> Lexer<'a> {
         let region = self.region();
         let mut end = self.line.len();
 
-        if self.root == Lang::Php
-            && region.is_none_or(|frame| frame.mode != Mode::Php)
-            && let Some(at) = php::find_open_tag(&self.line[self.pos..])
-        {
-            end = self.pos + at;
+        if self.root == Lang::Php && region.is_none_or(|frame| frame.mode != Mode::Php) {
+            if self.open_tag.is_none_or(|at| at < self.pos) {
+                let found = php::find_open_tag(&self.line[self.pos..]);
+                self.open_tag = Some(found.map_or(self.line.len(), |at| self.pos + at));
+            }
+
+            end = self.open_tag.unwrap_or(end);
         }
 
         let term = region.map_or(Term::None, |frame| frame.term);
@@ -653,12 +664,17 @@ impl<'a> Lexer<'a> {
 
         self.pos = end;
 
+        let full = !self.keep && self.spans.len() > 1;
+        let span = Span {
+            end: end as u32,
+            kind,
+        };
+
+        // `at_line_start` only asks whether there is none, one, or more.
         match self.spans.last_mut() {
-            Some(last) if last.kind == kind => last.end = end as u32,
-            _ => self.spans.push(Span {
-                end: end as u32,
-                kind,
-            }),
+            Some(last) if last.kind == kind => last.end = span.end,
+            Some(last) if full => *last = span,
+            _ => self.spans.push(span),
         }
     }
 

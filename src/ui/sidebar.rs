@@ -270,13 +270,13 @@ impl Sidebar {
 
     pub fn summary(&self) -> String {
         match &self.error {
-            Some(_) => "This is not a valid pattern.".to_owned(),
+            Some(error) => error.clone(),
             None if self.options.text.is_empty() => String::new(),
             None if self.found.is_empty() && self.searching => "Searching…".to_owned(),
             None if self.found.is_empty() => "Nothing found.".to_owned(),
             None => {
                 let more = if self.matches >= MAX_MATCHES || self.found.iter().any(|f| f.cut) {
-                    "more than "
+                    "at least "
                 } else {
                     ""
                 };

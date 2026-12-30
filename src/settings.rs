@@ -80,7 +80,8 @@ impl Settings {
         settings
     }
 
-    pub fn save(&self) {
+    /// False when the settings could not be written.
+    pub fn save(&self) -> bool {
         let mut text = format!(
             "theme={}\nfont={}\nfont_size={}\nwrap={}\nsidebar={}\nsidebar_width={}\nactive={}\n",
             self.theme,
@@ -106,7 +107,8 @@ impl Settings {
 
         let folder = folder();
         let _ = std::fs::create_dir_all(&folder);
-        let _ = kilat_core::files::write(&folder.join("settings.txt"), Expect::Anything, text.as_bytes());
+
+        kilat_core::files::write(&folder.join("settings.txt"), Expect::Anything, text.as_bytes()).is_ok()
     }
 
     pub fn is_dark(&self) -> bool {

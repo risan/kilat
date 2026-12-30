@@ -16,6 +16,8 @@ const MAX_COLORED_LINE: usize = 20_000;
 /// In still longer lines a comment may start without being noticed.
 const MAX_LEXED_LINE: usize = 1 << 20;
 pub const MAX_FOUND: usize = 100_000;
+/// The most text after a replacement.
+const MAX_REPLACED: usize = 256 << 20;
 /// Time per frame to colour lines above the screen, after a jump far down.
 const LEX_BUDGET: Duration = Duration::from_millis(6);
 
@@ -41,6 +43,8 @@ pub struct Editor {
     pub hunks_version: Option<u64>,
     pub found: Vec<Range<usize>>,
     found_for: Option<(u64, String)>,
+    /// Finds the matches after the first `MAX_FOUND`.
+    found_with: Option<Regex>,
     /// The name under the mouse while Ctrl is down.
     pub link: Option<Range<usize>>,
     /// The part that was selected first, while the mouse extends by words or lines.
@@ -84,6 +88,7 @@ impl Editor {
             hunks_version: None,
             found: Vec::new(),
             found_for: None,
+            found_with: None,
             link: None,
             drag_unit: None,
             reveal: None,
@@ -123,6 +128,14 @@ impl Editor {
         self.buffer
             .set_caret((start + column).min(self.buffer.line_end(line)));
         self.reveal = Some(Reveal::Center);
+    }
+
+    /// Selects bytes that count from the start of a line. They may go beyond its end.
+    pub fn select_in_line(&mut self, line: usize, bytes: Range<usize>) {
+        let line = line.min(self.buffer.line_count() - 1);
+        let start = self.buffer.line_start(line);
+        let place = |byte: usize| self.buffer.boundary((start + byte).min(self.buffer.len()));
+        self.select(place(bytes.start)..place(bytes.end));
     }
 
     pub fn select(&mut self, range: Range<usize>) {
@@ -545,6 +558,7 @@ impl Editor {
                 .map(|m| m.range()),
         );
         self.found_for = Some(key);
+        self.found_with = Some(pattern.clone());
     }
 
     /// Selects the next match after the caret, or the one before it.
@@ -565,7 +579,14 @@ impl Editor {
         } else {
             (self.found.partition_point(|m| m.start < sel.start) + count - 1) % count
         };
-        let range = self.found[index].clone();
+        let mut range = self.found[index].clone();
+
+        if count == MAX_FOUND
+            && let Some(other) = self.find_beyond(&sel, forward)
+        {
+            range = other;
+        }
+
         let row = self.first_row(self.buffer.line_of(range.start).min(self.buffer.line_count() - 1));
         let y = row as f64 * self.row_height as f64;
         let visible =
@@ -575,6 +596,52 @@ impl Editor {
         if visible {
             self.reveal = Some(Reveal::Near);
         }
+    }
+
+    /// The next match when it is not in the list of the first `MAX_FOUND`.
+    fn find_beyond(&self, sel: &Range<usize>, forward: bool) -> Option<Range<usize>> {
+        let pattern = self.found_with.as_ref()?;
+        let last = self.found.last()?;
+        let is_past = if forward {
+            sel.end > last.start
+        } else {
+            sel.start > last.end
+        };
+        let wraps_back = !forward && sel.start <= self.found[0].start;
+
+        if !is_past && !wraps_back {
+            return None;
+        }
+
+        let text = self.buffer.text();
+        let mut at = if forward { sel.end } else { last.end };
+        let mut hit = None;
+
+        // `find_at` still sees the text before `at`, which matters for word borders.
+        while let Some(found) = pattern.find_at(&text, at) {
+            if !forward && !wraps_back && found.start() >= sel.start {
+                break;
+            }
+
+            if found.is_empty() {
+                let next = text[found.end()..].chars().next();
+                let Some(next) = next else {
+                    break;
+                };
+
+                at = found.end() + next.len_utf8();
+                continue;
+            }
+
+            hit = Some(found.range());
+            at = found.end();
+
+            if forward {
+                break;
+            }
+        }
+
+        hit
     }
 
     /// The number of the selected match, starting at 1.
@@ -587,8 +654,9 @@ impl Editor {
     }
 
     /// Replaces the selected match, or all of them. With `expand`, for a regular expression, `$1`
-    /// and `\n` have their meaning; otherwise the new text is taken as it is.
-    pub fn replace(&mut self, pattern: &Regex, with: &str, expand: bool, all: bool) -> usize {
+    /// and `\n` have their meaning; otherwise the new text is taken as it is. None when the text would
+    /// become too large; then nothing changes.
+    pub fn replace(&mut self, pattern: &Regex, with: &str, expand: bool, all: bool) -> Option<usize> {
         let selected = self.buffer.primary().range();
         let text = self.buffer.text();
         let with = if expand {
@@ -596,24 +664,33 @@ impl Editor {
         } else {
             with.to_owned()
         };
-        let edits: Vec<Edit> = pattern
-            .captures_iter(&text)
-            .filter(|c| !c[0].is_empty() && (all || c.get_match().range() == selected))
-            .map(|c| {
-                let mut new = String::new();
+        let mut edits: Vec<Edit> = Vec::new();
+        let mut size = text.len();
 
-                if expand {
-                    c.expand(&with, &mut new);
-                } else {
-                    new.push_str(&with);
-                }
+        for found in pattern.captures_iter(&text) {
+            let range = found.get_match().range();
 
-                Edit {
-                    range: c.get_match().range(),
-                    text: new,
-                }
-            })
-            .collect();
+            if range.is_empty() || (!all && range != selected) {
+                continue;
+            }
+
+            let mut new = String::new();
+
+            if expand {
+                found.expand(&with, &mut new);
+            } else {
+                new.push_str(&with);
+            }
+
+            size += new.len();
+
+            if size > MAX_REPLACED {
+                return None;
+            }
+
+            edits.push(Edit { range, text: new });
+        }
+
         let count = edits.len();
 
         if count > 0 {
@@ -625,7 +702,7 @@ impl Editor {
             }
         }
 
-        count
+        Some(count)
     }
 
     /// Jumps to the next or previous group of changed lines.

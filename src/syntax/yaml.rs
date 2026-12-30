@@ -30,7 +30,7 @@ pub fn code(lx: &mut Lexer) {
             b'-' | b'?' if gap && lx.top.prev == Prev::Start => lx.take(1, Kind::Punctuation),
             b'"' | b'\'' if fresh => string_start(lx, byte),
             b'&' | b'*' if fresh && !gap => {
-                lx.to(scalar_end(lx).min(space_or_end(lx)), Kind::Variable);
+                lx.to(scalar_end(lx, true), Kind::Variable);
             }
             b'!' if fresh => lx.to(space_or_end(lx), Kind::Type),
             b'|' | b'>' if fresh && !flow => {
@@ -70,8 +70,9 @@ fn space_or_end(lx: &Lexer) -> usize {
     lx.pos + rest.iter().position(|byte| is_space(*byte)).unwrap_or(rest.len())
 }
 
-/// The end of a scalar without quotes: a key ends at its colon, a value at a comment.
-fn scalar_end(lx: &Lexer) -> usize {
+/// The end of a scalar without quotes: a key ends at its colon, a value at a comment. The name of
+/// an anchor also ends at a space.
+fn scalar_end(lx: &Lexer, anchor: bool) -> usize {
     let flow = lx.top.parens > 0;
     let key = lx.top.prev == Prev::Start;
     let mut index = lx.pos + 1;
@@ -84,7 +85,7 @@ fn scalar_end(lx: &Lexer) -> usize {
             b':' => gap && (key || flow),
             b'#' => is_space(lx.at(index - 1)),
             b',' | b'}' | b']' | b'{' | b'[' => flow,
-            _ => false,
+            _ => anchor && is_space(byte),
         };
 
         if ends {
@@ -98,7 +99,7 @@ fn scalar_end(lx: &Lexer) -> usize {
 }
 
 fn scalar(lx: &mut Lexer) {
-    let end = scalar_end(lx);
+    let end = scalar_end(lx, false);
     let word = lx.src[lx.pos..end].trim_ascii_end();
     let key = lx.top.prev == Prev::Start && lx.at(end) == b':';
 
