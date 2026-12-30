@@ -7,14 +7,18 @@ use std::io::{Read, Write};
 use std::path::Path;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::Mutex;
-use std::sync::mpsc::{Receiver, channel};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
+use std::time::{Duration, Instant};
 
 /// How long a command may be silent.
 const PATIENCE: Duration = Duration::from_secs(30);
 /// WSL sometimes fails to start a program when the computer is very busy. A new try then works.
 const START_PATIENCE: Duration = Duration::from_secs(3);
 const START_TRIES: usize = 3;
+/// How often a running command looks at `cancel`, and how long it may go on after that.
+const STEP: Duration = Duration::from_millis(50);
+const GRACE: Duration = Duration::from_millis(700);
 const MAX_IDLE: usize = 2;
 
 static IDLE: Mutex<Vec<(String, Shell)>> = Mutex::new(Vec::new());
@@ -70,35 +74,56 @@ impl Shell {
         })
     }
 
-    /// The exit code and the output of a command, or None when the shell does not answer.
-    fn run(&mut self, line: &str, patience: Duration) -> Option<(i32, Vec<u8>)> {
+    /// Runs a command and gives its output to `found`, piece by piece. Returns the exit code, or
+    /// None when the shell does not answer or `cancel` was set. The shell is of no use after that.
+    fn run(
+        &mut self,
+        line: &str,
+        patience: Duration,
+        cancel: &AtomicBool,
+        mut found: impl FnMut(&[u8]),
+    ) -> Option<i32> {
         let mark = self.mark.trim();
         writeln!(self.input, "({line}) </dev/null; printf '\\n%s %d\\n' {mark} $?").ok()?;
         self.input.flush().ok()?;
         let finder = memchr::memmem::Finder::new(&self.mark);
-        let mut output = Vec::new();
+        let started = Instant::now();
+        let mut last = started;
+        // What may be the start of the mark.
+        let mut rest = Vec::new();
 
         loop {
-            let from = output.len().saturating_sub(self.mark.len());
-            output.extend(self.output.recv_timeout(patience).ok()?);
+            match self.output.recv_timeout(STEP) {
+                Ok(bytes) => {
+                    rest.extend(bytes);
+                    last = Instant::now();
+                }
+                Err(RecvTimeoutError::Timeout) if last.elapsed() < patience => {}
+                Err(_) => return None,
+            }
 
-            if let Some(at) = finder.find(&output[from..]) {
-                let end = from + at;
+            // A new shell costs time too, so a command that is nearly done may finish.
+            if cancel.load(Ordering::Relaxed) && started.elapsed() > GRACE {
+                return None;
+            }
+
+            if let Some(end) = finder.find(&rest) {
+                let code = &rest[end + self.mark.len()..];
 
                 // The code can arrive later than the mark.
-                while !output[end + 1..].contains(&b'\n') {
-                    output.extend(self.output.recv_timeout(patience).ok()?);
+                if code.contains(&b'\n') {
+                    let code = str::from_utf8(code).ok()?.trim().parse().ok()?;
+                    found(&rest[..end]);
+
+                    return Some(code);
                 }
 
-                let code = str::from_utf8(&output[end + self.mark.len()..])
-                    .ok()?
-                    .trim()
-                    .parse()
-                    .ok()?;
-                output.truncate(end);
-
-                return Some((code, output));
+                continue;
             }
+
+            let sure = rest.len().saturating_sub(self.mark.len());
+            found(&rest[..sure]);
+            rest.drain(..sure);
         }
     }
 }
@@ -107,16 +132,15 @@ pub fn quote(text: &str) -> String {
     format!("'{}'", text.replace('\'', r"'\''"))
 }
 
-/// Runs git in a WSL folder. None when the folder is not in WSL or WSL does not answer.
-pub fn git(folder: &Path, args: &[&str]) -> Option<(i32, Vec<u8>)> {
-    let (_, inside) = wsl_path(folder)?;
-    let args: Vec<String> = args.iter().map(|a| quote(a)).collect();
-
-    run(folder, &inside, &format!("exec git {}", args.join(" ")))
-}
-
-/// Runs a shell command in the folder `inside` of the distribution that has `place`.
-pub fn run(place: &Path, inside: &str, script: &str) -> Option<(i32, Vec<u8>)> {
+/// Runs a shell command in the folder `inside` of the distribution that has `place`. `found` gets
+/// the output piece by piece. None when `place` is not in WSL or WSL does not answer.
+pub fn stream(
+    place: &Path,
+    inside: &str,
+    script: &str,
+    cancel: &AtomicBool,
+    found: impl FnMut(&[u8]),
+) -> Option<i32> {
     let (distro, _) = wsl_path(place).filter(|_| cfg!(windows))?;
     let idle = {
         let mut shells = IDLE.lock().unwrap();
@@ -130,46 +154,87 @@ pub fn run(place: &Path, inside: &str, script: &str) -> Option<(i32, Vec<u8>)> {
             command.args(["-d", &distro, "--exec", "sh"]);
             let mut shell = Shell::start(command)?;
 
-            shell.run("true", START_PATIENCE).map(|_| shell)
+            shell
+                .run("true", START_PATIENCE, &AtomicBool::new(false), |_| ())
+                .map(|_| shell)
         })?,
     };
-    let result = shell.run(&format!("cd {} && {script}", quote(inside)), PATIENCE)?;
+    let code = shell.run(
+        &format!("cd {} && {script}", quote(inside)),
+        PATIENCE,
+        cancel,
+        found,
+    )?;
     let mut shells = IDLE.lock().unwrap();
 
     if shells.len() < MAX_IDLE {
         shells.push((distro, shell));
     }
 
-    Some(result)
+    Some(code)
+}
+
+/// The same with all the output at once.
+pub fn run(place: &Path, inside: &str, script: &str) -> Option<(i32, Vec<u8>)> {
+    let mut output = Vec::new();
+    let code = stream(place, inside, script, &AtomicBool::new(false), |bytes| {
+        output.extend_from_slice(bytes)
+    })?;
+
+    Some((code, output))
 }
 
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
+    fn run(shell: &mut Shell, line: &str) -> Option<(i32, Vec<u8>)> {
+        let mut output = Vec::new();
+        let code = shell.run(line, PATIENCE, &AtomicBool::new(false), |b| {
+            output.extend_from_slice(b)
+        })?;
+
+        Some((code, output))
+    }
+
     #[test]
     fn one_shell_answers_many_commands() {
         let mut shell = Shell::start(Command::new("sh")).unwrap();
-        assert_eq!(shell.run("printf 'a\\0b'", PATIENCE), Some((0, b"a\0b".to_vec())));
-        assert_eq!(shell.run("exit 3", PATIENCE), Some((3, Vec::new())));
+        assert_eq!(run(&mut shell, "printf 'a\\0b'"), Some((0, b"a\0b".to_vec())));
+        assert_eq!(run(&mut shell, "exit 3"), Some((3, Vec::new())));
         let odd = "it's $HOME; `ls` \"x\" \\";
         assert_eq!(
-            shell.run(&format!("printf %s {}", quote(odd)), PATIENCE),
+            run(&mut shell, &format!("printf %s {}", quote(odd))),
             Some((0, odd.into()))
         );
-        let (code, output) = shell.run("head -c 300000 /dev/zero", PATIENCE).unwrap();
+        let (code, output) = run(&mut shell, "head -c 300000 /dev/zero").unwrap();
         assert_eq!((code, output.len()), (0, 300_000));
         assert_eq!(
-            shell.run("cat", PATIENCE),
+            run(&mut shell, "cat"),
             Some((0, Vec::new())),
             "a command cannot read the next one"
         );
     }
 
     #[test]
+    fn output_arrives_while_the_command_runs_and_a_cancel_ends_it() {
+        let mut shell = Shell::start(Command::new("sh")).unwrap();
+        let cancel = AtomicBool::new(false);
+        let started = Instant::now();
+        let long = "head -c 1000 /dev/zero; sleep 20";
+        let code = shell.run(long, PATIENCE, &cancel, |bytes| {
+            if !bytes.is_empty() {
+                cancel.store(true, Ordering::Relaxed);
+            }
+        });
+        assert_eq!(code, None);
+        assert!(cancel.load(Ordering::Relaxed) && started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
     fn a_dead_shell_is_noticed() {
         let mut shell = Shell::start(Command::new("true")).unwrap();
         shell.process.wait().unwrap();
-        assert_eq!(shell.run("echo", PATIENCE), None);
+        assert_eq!(run(&mut shell, "echo"), None);
     }
 }

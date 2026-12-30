@@ -1,6 +1,7 @@
 //! Project-wide search, the file list and fuzzy matching.
 
-use crate::{files, git, wsl};
+use crate::files::wsl_path;
+use crate::{buffer, git};
 use ignore::{WalkBuilder, WalkState};
 use regex::bytes::{Regex, RegexBuilder};
 use regex_syntax::hir::{Hir, HirKind};
@@ -10,9 +11,11 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::sync_channel;
 
 const MAX_FILE: u64 = 20 << 20;
 pub const MAX_MATCHES: usize = 20_000;
+const MAX_IN_FILE: usize = 1000;
 pub const MAX_FILES: usize = 500_000;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -36,7 +39,8 @@ impl Query {
             text
         };
 
-        format!("(?m){}{text}", if self.case { "" } else { "(?i)" })
+        // R: a line may end with \r\n too.
+        format!("(?mR){}{text}", if self.case { "" } else { "(?i)" })
     }
 
     /// A text that every line with a match contains, in upper or lower case. Empty when there is
@@ -79,7 +83,8 @@ impl Query {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Match {
-    /// Zero-based line and the byte range in that line.
+    /// Zero-based line and the byte range from its start, in the text as the editor shows it. The
+    /// range of a match over several lines goes beyond the end of the line.
     pub line: usize,
     pub range: Range<usize>,
     /// Part of the line, and where the match is in it.
@@ -91,6 +96,8 @@ pub struct Match {
 pub struct FileMatches {
     pub path: PathBuf,
     pub matches: Vec<Match>,
+    /// There are more matches than `matches` holds.
+    pub cut: bool,
 }
 
 fn walker(root: &Path) -> WalkBuilder {
@@ -107,7 +114,9 @@ fn walker(root: &Path) -> WalkBuilder {
 
 /// All files below `root` that git does not ignore, relative to it and sorted.
 pub fn list_files(root: &Path, cancel: &AtomicBool) -> Vec<String> {
-    if let Some((0, output)) = wsl::git(root, &["ls-files", "-z", "-co", "--exclude-standard"]) {
+    if wsl_path(root).is_some()
+        && let Some((0, output)) = git::run(root, &["ls-files", "-z", "-co", "--exclude-standard"])
+    {
         // A path that ends with a slash is a repository inside this one.
         let mut files: Vec<String> = wsl_paths(&output)
             .filter(|p| !p.ends_with('/'))
@@ -198,30 +207,44 @@ pub fn search(
             return;
         }
 
-        let matches = search_bytes(pattern, bytes);
+        let (matches, cut) = search_bytes(pattern, bytes);
 
         if !matches.is_empty() {
             total.fetch_add(matches.len(), Ordering::Relaxed);
             found(FileMatches {
                 path: path.to_owned(),
                 matches,
+                cut,
             });
         }
     };
 
-    if let Some(files) = wsl_files_with(root, &query.needle(), true, cancel) {
-        for_each_path(&files, || {
-            let pattern = pattern.clone();
-            let mut bytes = Vec::new();
+    if wsl_path(root).is_some_and(|_| cfg!(windows)) {
+        let (sender, files) = sync_channel::<PathBuf>(1024);
+        let files = Mutex::new(files);
+        let answered = std::thread::scope(|scope| {
+            // Reading over the WSL share is mostly waiting.
+            for _ in 0..16 {
+                scope.spawn(|| {
+                    let mut bytes = Vec::new();
 
-            move |path| {
-                if !done() {
-                    check(path, &mut bytes, &pattern);
-                }
+                    while let Some(path) = { files.lock().unwrap().recv().ok() } {
+                        if !done() {
+                            check(&path, &mut bytes, &pattern);
+                        }
+                    }
+                });
             }
+
+            stream_wsl_files(root, &query.needle(), true, cancel, |path| {
+                let _ = sender.send(path);
+            })
+            .inspect(|_| drop(sender))
         });
 
-        return Ok(());
+        if answered.is_some() {
+            return Ok(());
+        }
     }
 
     walker(root).build_parallel().run(|| {
@@ -255,14 +278,28 @@ pub(crate) fn wsl_files_with(
     skip_ignored: bool,
     cancel: &AtomicBool,
 ) -> Option<Vec<PathBuf>> {
+    let mut files = Vec::new();
+    stream_wsl_files(root, text, skip_ignored, cancel, |path| files.push(path))?;
+
+    Some(files)
+}
+
+/// The same, but `found` gets each file as soon as git reports it.
+fn stream_wsl_files(
+    root: &Path,
+    text: &str,
+    skip_ignored: bool,
+    cancel: &AtomicBool,
+    mut found: impl FnMut(PathBuf),
+) -> Option<()> {
     // One at a time: while the user types, all but the last search are cancelled.
     static TURN: Mutex<()> = Mutex::new(());
 
-    files::wsl_path(root).filter(|_| cfg!(windows))?;
+    wsl_path(root).filter(|_| cfg!(windows))?;
     let _turn = TURN.lock().unwrap();
 
     if cancel.load(Ordering::Relaxed) {
-        return Some(Vec::new());
+        return Some(());
     }
 
     let mut options = vec!["grep", "--no-index", "-a", "-l", "-z", "-i"];
@@ -272,10 +309,26 @@ pub(crate) fn wsl_files_with(
     }
 
     options.extend(["-F", "-e", text]);
-    let (code, output) = wsl::git(root, &options)?;
+    let mut rest = Vec::new();
+    let mut any = false;
+    let code = git::stream_in_wsl(root, &options, cancel, |bytes| {
+        rest.extend_from_slice(bytes);
 
-    // 1 means that nothing was found.
-    (code <= 1).then(|| wsl_paths(&output).map(|p| git::join(root, p)).collect())
+        if let Some(end) = memchr::memrchr(0, &rest) {
+            for path in wsl_paths(&rest[..end]) {
+                any = true;
+                found(git::join(root, path));
+            }
+
+            rest.drain(..=end);
+        }
+    });
+
+    // 1 means that nothing was found. A higher code comes with some of the files when git could not
+    // read all of them.
+    let usable = code.is_some_and(|c| c <= 1) || any || cancel.load(Ordering::Relaxed);
+
+    usable.then_some(())
 }
 
 /// Runs work on all paths in several threads. `worker` makes the function for each thread.
@@ -312,18 +365,38 @@ fn read(path: &Path, bytes: &mut Vec<u8>) -> bool {
     };
 
     // The first part tells whether the rest is worth reading.
-    if (&mut file).take(8192).read_to_end(bytes).is_err() || memchr::memchr(0, bytes).is_some() {
+    if (&mut file).take(8192).read_to_end(bytes).is_err() {
         return false;
     }
 
-    if bytes.len() < 8192 {
-        return true;
+    let has_bom = [&b"\xFF\xFE"[..], b"\xFE\xFF", b"\xEF\xBB\xBF"]
+        .iter()
+        .any(|bom| bytes.starts_with(bom));
+
+    if !has_bom && memchr::memchr(0, bytes).is_some() {
+        return false;
     }
 
-    file.metadata().is_ok_and(|m| m.len() <= MAX_FILE) && file.read_to_end(bytes).is_ok()
+    let more = bytes.len() == 8192;
+
+    if more && (file.metadata().is_ok_and(|m| m.len() > MAX_FILE) || file.read_to_end(bytes).is_err()) {
+        return false;
+    }
+
+    // The places of the matches count in the text that the editor shows.
+    if has_bom || str::from_utf8(bytes).is_err() {
+        let Some((text, _, _)) = buffer::decode(bytes) else {
+            return false;
+        };
+
+        *bytes = text.into_bytes();
+    }
+
+    true
 }
 
-fn search_bytes(pattern: &Regex, bytes: &[u8]) -> Vec<Match> {
+/// All matches, and whether there are more.
+fn search_bytes(pattern: &Regex, bytes: &[u8]) -> (Vec<Match>, bool) {
     let mut matches = Vec::new();
     let mut line = 0;
     let mut counted = 0;
@@ -333,25 +406,25 @@ fn search_bytes(pattern: &Regex, bytes: &[u8]) -> Vec<Match> {
             continue;
         }
 
+        if matches.len() == MAX_IN_FILE {
+            return (matches, true);
+        }
+
         line += memchr::memchr_iter(b'\n', &bytes[counted..found.start()]).count();
         counted = found.start();
         let start = memchr::memrchr(b'\n', &bytes[..found.start()]).map_or(0, |i| i + 1);
         let end = memchr::memchr(b'\n', &bytes[start..]).map_or(bytes.len(), |i| start + i);
-        let range = found.start() - start..found.end().min(end) - start;
-        let (preview, in_preview) = preview(&bytes[start..end], range.clone());
+        let range = found.start() - start..found.end() - start;
+        let (preview, in_preview) = preview(&bytes[start..end], range.start..range.end.min(end - start));
         matches.push(Match {
             line,
             range,
             preview,
             in_preview,
         });
-
-        if matches.len() >= 1000 {
-            break;
-        }
     }
 
-    matches
+    (matches, false)
 }
 
 /// Cuts a line to the part around the match, without the indentation.
@@ -367,7 +440,7 @@ fn preview(line: &[u8], range: Range<usize>) -> (String, Range<usize>) {
         indent
     };
 
-    while from > 0 && line[from] & 0xC0 == 0x80 {
+    while from > 0 && line.get(from).is_some_and(|b| b & 0xC0 == 0x80) {
         from -= 1;
     }
 
@@ -375,9 +448,11 @@ fn preview(line: &[u8], range: Range<usize>) -> (String, Range<usize>) {
     let before = String::from_utf8_lossy(&line[from..range.start]);
     let hit = String::from_utf8_lossy(&line[range.start..range.end.min(to)]);
     let after = String::from_utf8_lossy(&line[range.end.min(to)..to]);
-    let at = before.len()..before.len() + hit.len();
+    let text = format!("{before}{hit}{after}").trim_end().to_owned();
+    let place = |at: usize| at.min(text.len());
+    let at = place(before.len())..place(before.len() + hit.len());
 
-    (format!("{before}{hit}{after}").trim_end().to_owned(), at)
+    (text, at)
 }
 
 /// Scores how well `query` fits `text`, where the letters must appear in order. Higher is better.
@@ -586,6 +661,61 @@ mod tests {
             [".gitignore", "src/a.js", "src/deep/b.js", "src/image.bin"]
         );
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn matches_may_be_line_ends_and_may_span_lines() {
+        let find = |text: &str, regex: &str| {
+            let query = Query {
+                text: regex.into(),
+                regex: true,
+                ..Default::default()
+            };
+            let (matches, _) = search_bytes(&query.compile().unwrap(), text.as_bytes());
+
+            matches
+                .into_iter()
+                .map(|m| (m.line, m.range, m.preview[m.in_preview].to_owned()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(find("a\n   \nb", r"\n").len(), 2);
+        assert_eq!(find("a\r\n\r\nb", r"\n").len(), 2);
+        assert_eq!(find("one\r\ntwo\r\n", "^two$"), [(1, 0..3, "two".into())]);
+        assert_eq!(find("x one\ntwo", r"one\ntwo"), [(0, 2..9, "one".into())]);
+        assert_eq!(find("one\r\n", "one.*"), [(0, 0..3, "one".into())]);
+    }
+
+    #[test]
+    fn places_are_those_in_the_editor() {
+        let dir = project("encodings");
+        std::fs::write(dir.join("bom.txt"), b"\xEF\xBB\xBFneedle1").unwrap();
+        std::fs::write(dir.join("ansi.txt"), b"\xE9 needle1").unwrap();
+        let wide: Vec<u8> = "\u{FEFF}\u{e9} needle1"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        std::fs::write(dir.join("wide.txt"), wide).unwrap();
+        let query = Query {
+            text: "needle1".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            run(&dir, query),
+            [
+                ("ansi.txt".into(), 0, 3..10),
+                ("bom.txt".into(), 0, 0..7),
+                ("wide.txt".into(), 0, 3..10)
+            ]
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_file_with_too_many_matches_says_so() {
+        let pattern = RegexBuilder::new("x").build().unwrap();
+        assert!(!search_bytes(&pattern, &b"x".repeat(MAX_IN_FILE)).1);
+        let (matches, cut) = search_bytes(&pattern, &b"x".repeat(MAX_IN_FILE + 1));
+        assert_eq!((matches.len(), cut), (MAX_IN_FILE, true));
     }
 
     #[test]

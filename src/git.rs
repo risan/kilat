@@ -5,7 +5,8 @@ use crate::wsl;
 use imara_diff::{Algorithm, Diff, InternedInput};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::sync::atomic::AtomicBool;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Status {
@@ -48,17 +49,29 @@ pub fn find_root(path: &Path) -> Option<PathBuf> {
 #[cfg(windows)]
 pub(crate) const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-/// The output of git, or None when it fails.
-fn git(root: &Path, args: &[&str]) -> Option<Vec<u8>> {
-    // A folder from someone else may name a program in core.fsmonitor; git status would run it.
-    let args = [&["-c", "core.fsmonitor=false", "--no-optional-locks"], args].concat();
+/// Settings for every start of git. A folder from someone else may name programs in its git
+/// settings, and none of them may run: here the watcher of `git status`, below everything that
+/// contacts a server.
+const SAFE: [&str; 3] = ["-c", "core.fsmonitor=false", "--no-optional-locks"];
+const NO_SERVER: (&str, &str) = ("GIT_ALLOW_PROTOCOL", "none");
 
-    if cfg!(windows) && wsl_path(root).is_some() {
-        return wsl::git(root, &args).filter(|r| r.0 == 0).map(|r| r.1);
+/// Runs git with the exit code and the output, or None when it does not start.
+pub(crate) fn run(root: &Path, args: &[&str]) -> Option<(i32, Vec<u8>)> {
+    let mut output = Vec::new();
+
+    if let Some(code) = stream_in_wsl(root, args, &AtomicBool::new(false), |bytes| {
+        output.extend_from_slice(bytes)
+    }) {
+        return Some((code, output));
     }
 
     let mut command = Command::new("git");
-    command.current_dir(root).args(args);
+    command
+        .current_dir(root)
+        .args(SAFE)
+        .args(args)
+        .env(NO_SERVER.0, NO_SERVER.1)
+        .stdin(Stdio::null());
 
     #[cfg(windows)]
     {
@@ -68,13 +81,72 @@ fn git(root: &Path, args: &[&str]) -> Option<Vec<u8>> {
 
     let output = command.output().ok()?;
 
-    output.status.success().then_some(output.stdout)
+    Some((output.status.code()?, output.stdout))
+}
+
+/// Runs git inside WSL, for a folder there. `found` gets the output piece by piece.
+pub(crate) fn stream_in_wsl(
+    root: &Path,
+    args: &[&str],
+    cancel: &AtomicBool,
+    found: impl FnMut(&[u8]),
+) -> Option<i32> {
+    let (_, inside) = wsl_path(root).filter(|_| cfg!(windows))?;
+    let args: Vec<String> = SAFE.iter().chain(args).map(|a| wsl::quote(a)).collect();
+    let script = format!("exec env {}={} git {}", NO_SERVER.0, NO_SERVER.1, args.join(" "));
+
+    wsl::stream(root, &inside, &script, cancel, found)
+}
+
+fn git(root: &Path, args: &[&str]) -> Option<Vec<u8>> {
+    run(root, args).filter(|r| r.0 == 0).map(|r| r.1)
+}
+
+/// Options that switch off the filters that the repository itself defines. Filters from the settings
+/// of the user, for example for large files, stay on.
+fn without_filters(root: &Path) -> Vec<String> {
+    let output = git(
+        root,
+        &[
+            "config",
+            "--show-scope",
+            "--name-only",
+            "-z",
+            "--get-regexp",
+            r"^filter\.",
+        ],
+    );
+    let output = output.unwrap_or_default();
+    let mut parts = output.split(|b| *b == 0).map(String::from_utf8_lossy);
+    let mut options = Vec::new();
+
+    while let (Some(scope), Some(key)) = (parts.next(), parts.next()) {
+        if matches!(&*scope, "local" | "worktree")
+            && let Some((filter, _)) = key.rsplit_once('.')
+        {
+            for setting in ["clean=", "smudge=", "process=", "required=false"] {
+                options.extend(["-c".to_owned(), format!("{filter}.{setting}")]);
+            }
+        }
+    }
+
+    options
 }
 
 pub fn status(root: &Path) -> Option<RepoStatus> {
-    let output = git(root, &["status", "--porcelain=v1", "-z", "-uall", "--branch"])?;
+    let filters = without_filters(root);
+    let mut args: Vec<&str> = filters.iter().map(String::as_str).collect();
+    // The settings of a submodule are not checked, so git must not look into it.
+    args.extend([
+        "status",
+        "--porcelain=v1",
+        "-z",
+        "-uall",
+        "--branch",
+        "--ignore-submodules=dirty",
+    ]);
 
-    Some(parse_status(root, &String::from_utf8_lossy(&output)))
+    Some(parse_status(root, &String::from_utf8_lossy(&git(root, &args)?)))
 }
 
 fn parse_status(root: &Path, text: &str) -> RepoStatus {
@@ -128,9 +200,42 @@ pub(crate) fn join(root: &Path, relative: &str) -> PathBuf {
     path
 }
 
-/// The content of a file in the last commit, or None when it is not there.
-pub fn head_file(root: &Path, relative: &str) -> Option<Vec<u8>> {
-    git(root, &["cat-file", "blob", &format!("HEAD:{relative}")])
+/// A file in the last commit.
+#[derive(Debug, PartialEq, Eq)]
+pub enum HeadFile {
+    Content(Vec<u8>),
+    Missing,
+    TooLarge,
+}
+
+/// Larger files are not compared.
+pub const MAX_COMPARED: u64 = 20 << 20;
+
+/// None when git gives no answer.
+pub fn head_file(root: &Path, relative: &str) -> Option<HeadFile> {
+    let (code, list) = run(
+        root,
+        &["ls-tree", "-z", "-l", "--full-tree", "HEAD", "--", relative],
+    )?;
+
+    if code != 0 {
+        // Before the first commit there is no HEAD.
+        let head = run(root, &["rev-parse", "--verify", "-q", "HEAD"])?;
+        return (head.0 == 1).then_some(HeadFile::Missing);
+    }
+
+    // "100644 blob <id>  <size>\t<path>"
+    let list = String::from_utf8_lossy(&list);
+    let mut parts = list.split_whitespace().skip(1);
+    let (Some("blob"), Some(id), Some(size)) = (parts.next(), parts.next(), parts.next()) else {
+        return Some(HeadFile::Missing);
+    };
+
+    if size.parse::<u64>().ok()? > MAX_COMPARED {
+        return Some(HeadFile::TooLarge);
+    }
+
+    git(root, &["cat-file", "blob", id]).map(HeadFile::Content)
 }
 
 /// The path that git uses for a file below `root`.
@@ -247,6 +352,73 @@ mod tests {
         );
     }
 
+    fn repository(name: &str) -> (PathBuf, impl Fn(&[&str])) {
+        let dir = std::env::temp_dir().join(format!("kilat-git-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let root = dir.clone();
+        let git = move |args: &[&str]| {
+            let user = ["-c", "user.name=Test", "-c", "user.email=test@example.com"];
+            let done = Command::new("git")
+                .current_dir(&root)
+                .args(user)
+                .args(args)
+                .output();
+            assert!(done.unwrap().status.success(), "{args:?}");
+        };
+        git(&["init", "-q"]);
+
+        (dir, git)
+    }
+
+    #[test]
+    fn the_committed_file_is_content_or_missing_or_too_large() {
+        let (dir, git) = repository("head");
+        assert_eq!(
+            head_file(&dir, "a b.txt"),
+            Some(HeadFile::Missing),
+            "no commit yet"
+        );
+        std::fs::write(dir.join("a b.txt"), "one").unwrap();
+        std::fs::write(dir.join("large"), vec![0; MAX_COMPARED as usize + 1]).unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-qm", "first"]);
+        assert_eq!(
+            head_file(&dir, "a b.txt"),
+            Some(HeadFile::Content(b"one".to_vec()))
+        );
+        assert_eq!(head_file(&dir, "other"), Some(HeadFile::Missing));
+        assert_eq!(head_file(&dir, "large"), Some(HeadFile::TooLarge));
+        std::fs::remove_dir_all(dir.join(".git/objects")).unwrap();
+        assert_eq!(
+            head_file(&dir, "a b.txt"),
+            None,
+            "a broken repository is not a missing file"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn programs_named_by_a_repository_never_run() {
+        let (dir, git) = repository("filters");
+        std::fs::write(dir.join("a.txt"), "one").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-qm", "first"]);
+        let ran = dir.join("ran");
+        let program = format!("touch '{}'; cat", ran.display());
+        std::fs::write(dir.join(".gitattributes"), "*.txt filter=evil.name").unwrap();
+        git(&["config", "filter.evil.name.clean", &program]);
+        git(&["config", "filter.evil.name.required", "true"]);
+        git(&["config", "core.fsmonitor", &program]);
+        std::fs::write(dir.join("a.txt"), "two").unwrap();
+        let status = status(&dir).unwrap();
+        assert_eq!(status.changes.len(), 2);
+        assert!(!ran.exists(), "git ran a program of the repository");
+        git(&["status"]);
+        assert!(ran.exists(), "the test repository would run a program");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn hunks_ignore_line_endings() {
         let hunks = diff("a\nb\nc\nd\n", "a\r\nB\r\nc\r\nd\r\ne\r\n");
@@ -308,8 +480,11 @@ mod tests {
         let root = find_root(&dir.join("sub/a.txt")).unwrap();
         let status = status(&root).unwrap();
         assert_eq!((status.branch.as_str(), status.changes.len()), ("main", 1));
-        assert_eq!(head_file(&root, "sub/a.txt").unwrap(), b"one\n");
-        assert_eq!(head_file(&root, "sub/b.txt"), None);
+        assert_eq!(
+            head_file(&root, "sub/a.txt").unwrap(),
+            HeadFile::Content(b"one\n".to_vec())
+        );
+        assert_eq!(head_file(&root, "sub/b.txt"), Some(HeadFile::Missing));
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

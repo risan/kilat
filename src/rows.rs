@@ -185,6 +185,8 @@ pub struct RowFile {
     cancel: AtomicBool,
     /// The most recently used block is the last one.
     cache: Mutex<Vec<Arc<Block>>>,
+    /// The error of the last read, when it failed.
+    unreadable: Mutex<Option<String>>,
     /// Rows changed by the user and not saved yet.
     edits: RwLock<BTreeMap<u64, Vec<String>>>,
 }
@@ -542,6 +544,7 @@ impl RowFile {
             scanned: AtomicU64::new(0),
             cancel: AtomicBool::new(false),
             cache: Mutex::default(),
+            unreadable: Mutex::default(),
             edits: RwLock::default(),
         })
     }
@@ -651,8 +654,17 @@ impl RowFile {
         self.index.read().unwrap().state == State::Done
     }
 
+    pub fn is_scanning(&self) -> bool {
+        self.index.read().unwrap().state == State::Scanning
+    }
+
+    /// Why some rows are missing or cannot be shown.
+    pub fn problem(&self) -> Option<String> {
+        self.failure().or_else(|| self.unreadable.lock().unwrap().clone())
+    }
+
     /// Why the file could not be read to its end.
-    pub fn failure(&self) -> Option<String> {
+    fn failure(&self) -> Option<String> {
         match &self.index.read().unwrap().state {
             State::Failed(error) => Some(error.clone()),
             _ => None,
@@ -661,6 +673,10 @@ impl RowFile {
 
     /// Scanned part, from 0 to 1.
     pub fn progress(&self) -> f32 {
+        if !self.is_scanning() {
+            return 1.0;
+        }
+
         self.scanned.load(Ordering::Relaxed) as f32 / self.size.max(1) as f32
     }
 
@@ -772,7 +788,9 @@ impl RowFile {
             return Ok(block);
         }
 
-        let block = Arc::new(self.read_block(row)?);
+        let block = self.read_block(row).map(Arc::new);
+        *self.unreadable.lock().unwrap() = block.as_ref().err().map(io::Error::to_string);
+        let block = block?;
         // While the scan runs, the last block grows: the new one takes the place of the old one.
         cache.retain(|b| b.end() <= block.first || b.first >= block.end());
         cache.push(block.clone());
@@ -1040,7 +1058,7 @@ impl RowFile {
         from: CellPos,
         forward: bool,
         cancel: &AtomicBool,
-    ) -> Option<CellPos> {
+    ) -> io::Result<Option<CellPos>> {
         // The number of rows, once there are more than `row` or all are known.
         let rows_past = |row: u64| {
             loop {
@@ -1069,19 +1087,23 @@ impl RowFile {
 
         loop {
             if cancel.load(Ordering::Relaxed) {
-                return None;
+                return Ok(None);
             }
 
-            if row >= rows_past(row)? {
+            let Some(rows) = rows_past(row) else {
+                return Ok(None);
+            };
+
+            if row >= rows {
                 if wrapped || !forward {
-                    return None;
+                    return Ok(None);
                 }
 
                 (row, wrapped) = (0, true);
                 continue;
             }
 
-            let block = self.read_block(row).ok()?;
+            let block = self.read_block(row)?;
             let mut hits = self.matches(&block, pattern).into_iter();
             let hit = match (forward, wrapped) {
                 (true, false) => hits.find(is_ahead),
@@ -1091,11 +1113,11 @@ impl RowFile {
             };
 
             if hit.is_some() {
-                return hit;
+                return Ok(hit);
             }
 
             if wrapped && (block.first..block.end()).contains(&from.row) {
-                return None;
+                return Ok(None);
             }
 
             if forward {
@@ -1103,8 +1125,12 @@ impl RowFile {
             } else if block.first > 0 {
                 row = block.first - 1;
             } else {
-                row = rows_past(u64::MAX)?.checked_sub(1)?;
-                wrapped = true;
+                // The last row is known when the scan is done.
+                let Some(last) = rows_past(u64::MAX).and_then(|rows| rows.checked_sub(1)) else {
+                    return Ok(None);
+                };
+
+                (row, wrapped) = (last, true);
             }
         }
     }
@@ -1246,6 +1272,7 @@ mod tests {
         let pattern = regex::Regex::new("^v42$").unwrap();
         let find = |row, forward| {
             file.find(&pattern, CellPos { row, column: 1 }, forward, &cancel)
+                .unwrap()
                 .unwrap()
                 .row
         };
@@ -1415,7 +1442,8 @@ mod tests {
 
         for forward in [true, false] {
             assert_eq!(
-                file.find(&pattern, from, forward, &AtomicBool::new(false)),
+                file.find(&pattern, from, forward, &AtomicBool::new(false))
+                    .unwrap(),
                 Some(from)
             );
         }

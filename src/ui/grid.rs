@@ -8,16 +8,17 @@ use kilat_core::canvas::{Rect, mix, rgb, with_alpha};
 use kilat_core::office::sheet::{
     CellRange, CellStyle, Chart, ChartEnd, HAlign, Layout, RowBlock, SheetEvent, Value, Workbook,
 };
-use kilat_core::rows::{CellPos, Format, RowFile};
+use kilat_core::rows::{self, CellPos, Format, Row, RowFile};
 use regex::Regex;
-use std::path::Path;
+use std::io;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 const MAX_ROWS: u64 = 1_048_576;
 const MAX_COLUMNS: usize = 16_384;
-/// More cells than this are not copied at once.
+/// More cells than this are not copied or cleared at once.
 const MAX_COPY: u64 = 2_000_000;
+const MAX_CLEAR: u64 = 100_000;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum GridMove {
@@ -51,10 +52,12 @@ enum Source {
     Book(Box<Book>),
 }
 
-/// One row as it was before an edit.
-type OldRow = (u64, Option<Vec<String>>);
-/// The steps to undo and to redo.
-pub type History = (Vec<Vec<OldRow>>, Vec<Vec<OldRow>>);
+/// A cell that the user is typing in. It is not part of the table before it is accepted.
+struct Edit {
+    cell: (u64, usize),
+    input: Input,
+    original: String,
+}
 
 /// What stays the same when the file is indexed again: selection, scroll position, column widths.
 pub struct Place {
@@ -74,9 +77,17 @@ pub struct Grid {
     edges_scale: f32,
     caret: (u64, usize),
     anchor: (u64, usize),
-    edit: Option<Input>,
-    undo: Vec<Vec<OldRow>>,
-    redo: Vec<Vec<OldRow>>,
+    edit: Option<Edit>,
+    /// The rows as they were before each step.
+    undo: Vec<Vec<Row>>,
+    redo: Vec<Vec<Row>>,
+    /// Nothing changes while a save runs in the background.
+    saving: bool,
+    /// Something the user must know, until the window shows it.
+    notice: Option<String>,
+    /// Where to go when the scan has reached that place.
+    place: Option<Place>,
+    wanted_row: Option<u64>,
     reveal: bool,
     measured: bool,
     /// The part with the cells, without the headers.
@@ -137,6 +148,10 @@ impl Grid {
             edit: None,
             undo: Vec::new(),
             redo: Vec::new(),
+            saving: false,
+            notice: None,
+            place: None,
+            wanted_row: None,
             reveal: false,
             measured: false,
             body: Rect::default(),
@@ -193,6 +208,7 @@ impl Grid {
         book.blocks.clear();
         book.merges.clear();
         book.charts.clear();
+        book.layout = Layout::default();
         book.rows = 0;
         book.columns = 0;
         book.loading = true;
@@ -206,15 +222,11 @@ impl Grid {
         Some(job)
     }
 
-    /// Takes a loaded part of a sheet. Parts of a sheet that was left meanwhile are dropped.
-    pub fn add(&mut self, sheet: usize, event: SheetEvent) {
+    /// Takes a loaded part of the current sheet.
+    pub fn add(&mut self, event: SheetEvent) {
         let Source::Book(book) = &mut self.source else {
             return;
         };
-
-        if book.sheet != sheet || !book.loading {
-            return;
-        }
 
         match event {
             SheetEvent::Layout(layout) => {
@@ -264,12 +276,21 @@ impl Grid {
         }
     }
 
-    pub fn sheet_done(&mut self, sheet: usize) {
-        if let Source::Book(book) = &mut self.source
-            && book.sheet == sheet
-        {
+    pub fn sheet_done(&mut self) {
+        if let Source::Book(book) = &mut self.source {
             book.loading = false;
         }
+    }
+
+    pub fn is_loading(&self) -> bool {
+        match &self.source {
+            Source::Rows(rows) => rows.is_scanning(),
+            Source::Book(book) => book.loading,
+        }
+    }
+
+    pub fn take_notice(&mut self) -> Option<String> {
+        self.notice.take()
     }
 
     /// Stops background work for a closed tab.
@@ -288,13 +309,41 @@ impl Grid {
         }
     }
 
+    /// Goes back to a place after the file was read again, as soon as its rows are known.
     pub fn restore_place(&mut self, place: Place) {
-        self.caret = place.caret;
-        self.anchor = place.caret;
-        self.widths = place.widths;
+        self.widths = place.widths.clone();
         self.measured = true;
-        // The size of the content is not known yet, so the position is kept until the first frame.
-        self.scroll.jump_to(place.scroll.0, place.scroll.1);
+        self.place = Some(place);
+    }
+
+    pub fn go_to(&mut self, row: u64) {
+        self.wanted_row = Some(row);
+    }
+
+    fn go_to_wanted_place(&mut self) {
+        let Source::Rows(rows) = &self.source else {
+            return;
+        };
+
+        let (count, scanning) = (rows.rows(), rows.is_scanning());
+        let is_known = |row: u64| row < count || !scanning;
+
+        if let Some(row) = self.wanted_row.take_if(|row| is_known(*row)) {
+            self.select(row, 0);
+        }
+
+        let view = self.scroll.view().h as f64;
+        let bottom = |p: &Place| {
+            p.caret
+                .0
+                .max(((p.scroll.1 + view) / self.row_height as f64) as u64)
+        };
+
+        if let Some(place) = self.place.take_if(|p| is_known(bottom(p))) {
+            self.select(place.caret.0, place.caret.1);
+            self.reveal = false;
+            self.scroll.jump_to(place.scroll.0, place.scroll.1);
+        }
     }
 
     fn row_count(&self) -> u64 {
@@ -335,14 +384,65 @@ impl Grid {
     }
 
     pub fn is_dirty(&self) -> bool {
-        matches!(&self.source, Source::Rows(r) if r.is_edited())
+        let typed = self.edit.as_ref().is_some_and(|e| e.input.text != e.original);
+
+        typed || matches!(&self.source, Source::Rows(r) if r.is_edited())
     }
 
-    pub fn save(&self, path: &Path) -> std::io::Result<()> {
-        match &self.source {
-            Source::Rows(rows) => rows.save(path),
-            Source::Book(_) => Err(std::io::Error::other("Excel files are read-only in Kilat.")),
+    pub fn is_saving(&self) -> bool {
+        self.saving
+    }
+
+    /// The rows to save. Until `saved`, nothing can change them.
+    pub fn start_save(&mut self) -> Option<Arc<RowFile>> {
+        let Source::Rows(rows) = &self.source else {
+            return None;
+        };
+
+        let rows = rows.clone();
+
+        if self.saving || !self.accept_edit() {
+            return None;
         }
+
+        self.saving = true;
+
+        Some(rows)
+    }
+
+    /// Ends a save. `new` is the written file, or None when the save failed.
+    pub fn saved(&mut self, new: Option<RowFile>) {
+        self.saving = false;
+
+        if let Some(new) = new {
+            self.source = Source::Rows(Arc::new(new));
+        }
+    }
+
+    /// All unsaved rows with their numbers, as CSV, for the recovery after a crash.
+    pub fn unsaved_rows(&self) -> String {
+        let mut rows = match &self.source {
+            Source::Rows(rows) => rows.edited_rows(),
+            Source::Book(_) => Vec::new(),
+        };
+
+        if let Some(edit) = &self.edit {
+            rows.push((edit.cell.0, vec![edit.input.text.clone()]));
+        }
+
+        let mut text = "Row,Cells\r\n".to_owned();
+
+        for (row, cells) in rows {
+            text.push_str(&(row + 1).to_string());
+
+            for cell in cells {
+                text.push_str(&format!(",\"{}\"", cell.replace('"', "\"\"")));
+            }
+
+            text.push_str("\r\n");
+        }
+
+        text
     }
 
     /// The full text of a cell.
@@ -366,6 +466,7 @@ impl Grid {
                     return vec![
                         format!("{} lines, read-only", group(rows.rows())),
                         loading(rows.progress()),
+                        rows.problem().unwrap_or_default(),
                     ];
                 };
 
@@ -378,6 +479,7 @@ impl Grid {
                 parts.push(name.to_owned());
                 parts.push(format!("{} rows, {} columns", group(rows.rows()), rows.columns()));
                 parts.push(loading(rows.progress()));
+                parts.extend(rows.problem());
             }
             Source::Book(book) => {
                 parts.push("Read-only".to_owned());
@@ -448,6 +550,7 @@ impl Grid {
     // ---- Selection and editing
 
     pub fn select(&mut self, row: u64, column: usize) {
+        self.place = None;
         self.caret = (row.min(self.row_count().saturating_sub(1)), column);
         self.anchor = self.caret;
         self.reveal = true;
@@ -462,6 +565,7 @@ impl Grid {
     }
 
     pub fn step(&mut self, motion: GridMove, extend: bool) {
+        self.place = None;
         let (rows, columns) = (self.row_count().max(1), self.column_count().max(1));
         let page = (self.body.h / self.row_height).max(2) as u64 - 1;
         let (row, column) = self.caret;
@@ -513,11 +617,16 @@ impl Grid {
             .map_or(cell, |m| (m.first_row as u64, m.first_col as usize))
     }
 
-    pub fn copy(&self) -> String {
+    pub fn copy(&mut self) -> String {
         let (top, bottom, left, right) = self.selection();
         let mut text = String::new();
+        let most = (MAX_COPY / (right - left + 1) as u64).max(1);
 
-        for row in top..=bottom.min(top + MAX_COPY / (right - left + 1) as u64) {
+        if bottom - top >= most {
+            self.notice = Some(format!("Only the first {} rows were copied.", group(most)));
+        }
+
+        for row in top..=bottom.min(top + most - 1) {
             if row > top {
                 text.push_str("\r\n");
             }
@@ -529,8 +638,9 @@ impl Grid {
                 }
             });
 
-            if cells.len() > 1 || top != bottom {
-                for cell in cells.iter_mut().filter(|c| c.contains(['\t', '\n', '"'])) {
+            // As Excel does it, so that `paste` and other programs find the same cells again.
+            for cell in &mut cells {
+                if cell.starts_with('"') || cell.contains(['\t', '\n', '\r']) {
                     *cell = format!("\"{}\"", cell.replace('"', "\"\""));
                 }
             }
@@ -555,23 +665,32 @@ impl Grid {
     }
 
     pub fn input(&mut self) -> Option<&mut Input> {
-        self.edit.as_mut()
+        self.edit.as_mut().map(|e| &mut e.input)
+    }
+
+    fn can_edit(&mut self) -> bool {
+        if self.saving {
+            self.notice = Some("Wait until the file is saved.".to_owned());
+        }
+
+        self.is_editable() && !self.saving
     }
 
     /// Starts to edit the selected cell. Typed text replaces the old one.
     pub fn start_edit(&mut self, typed: Option<&str>) {
-        if !self.is_editable() || self.row_count() == 0 {
+        if !self.can_edit() || self.row_count() == 0 {
             return;
         }
 
-        let text = match typed {
-            Some(text) => text.to_owned(),
-            None => self.cell_text(self.caret.0, self.caret.1),
-        };
-        let mut input = Input::new(&text);
+        let original = self.cell_text(self.caret.0, self.caret.1);
+        let mut input = Input::new(typed.unwrap_or(&original));
         input.move_to_end();
         self.anchor = self.caret;
-        self.edit = Some(input);
+        self.edit = Some(Edit {
+            cell: self.caret,
+            input,
+            original,
+        });
         self.reveal = true;
     }
 
@@ -579,55 +698,64 @@ impl Grid {
         self.edit = None;
     }
 
-    pub fn accept_edit(&mut self) {
-        let Some(input) = self.edit.take() else {
-            return;
+    /// Takes over the text of the open cell. False when that is not possible; the cell stays open.
+    pub fn accept_edit(&mut self) -> bool {
+        let Some(edit) = &self.edit else {
+            return true;
         };
 
-        let (row, column) = self.caret;
+        let (row, column) = edit.cell;
 
-        if input.text != self.cell_text(row, column) {
-            self.set_cells(vec![(row, column, input.text)]);
+        if edit.input.text != edit.original && !self.set_cells(vec![(row, column, edit.input.text.clone())]) {
+            return false;
         }
+
+        self.edit = None;
+
+        true
     }
 
     /// Enter: takes over the edited text and goes down, or starts to edit.
     pub fn enter(&mut self, up: bool) {
         if self.edit.is_some() || !self.is_editable() {
-            self.accept_edit();
-            self.step(if up { GridMove::Up } else { GridMove::Down }, false);
+            if self.accept_edit() {
+                self.step(if up { GridMove::Up } else { GridMove::Down }, false);
+            }
         } else {
             self.start_edit(None);
         }
     }
 
-    fn set_cells(&mut self, cells: Vec<(u64, usize, String)>) {
+    fn set_cells(&mut self, cells: Vec<(u64, usize, String)>) -> bool {
         let Source::Rows(rows) = &self.source else {
-            return;
+            return false;
         };
 
-        let mut group: Vec<OldRow> = Vec::new();
-
-        for (row, column, text) in cells {
-            let old = rows.set_cell(row, column, text);
-
-            if group.last().is_none_or(|g| g.0 != row) {
-                group.push((row, old));
+        match rows.set_cells(cells) {
+            Ok(old) => {
+                self.undo.push(old);
+                self.redo.clear();
+                true
+            }
+            Err(error) => {
+                self.notice = Some(error.to_string());
+                false
             }
         }
-
-        self.undo.push(group);
-        self.redo.clear();
     }
 
     pub fn clear_cells(&mut self) {
-        if !self.is_editable() {
+        if !self.can_edit() {
             return;
         }
 
         let (top, bottom, left, right) = self.selection();
 
-        if (bottom - top + 1) * (right - left + 1) as u64 > 100_000 {
+        if (bottom - top + 1) * (right - left + 1) as u64 > MAX_CLEAR {
+            self.notice = Some(format!(
+                "At most {} cells can be cleared at once.",
+                group(MAX_CLEAR)
+            ));
             return;
         }
 
@@ -647,76 +775,69 @@ impl Grid {
     }
 
     pub fn paste(&mut self, text: &str) {
-        if !self.is_editable() || text.is_empty() {
+        if !self.can_edit() || text.is_empty() {
             return;
         }
 
         let (top, _, left, _) = self.selection();
-        let rows = self.row_count();
-        let mut cells = Vec::new();
+        let room = self.row_count() - top;
+        let table = rows::parse_table(text);
+        let left_out = (table.len() as u64).saturating_sub(room);
+        let cells = table
+            .into_iter()
+            .take(room as usize)
+            .enumerate()
+            .flat_map(|(i, row)| {
+                let cells = row.into_iter().enumerate();
+                cells.map(move |(j, cell)| (top + i as u64, left + j, cell))
+            })
+            .collect();
 
-        for (i, line) in text.trim_end_matches(['\r', '\n']).lines().enumerate() {
-            let row = top + i as u64;
-
-            if row >= rows {
-                break;
-            }
-
-            for (j, cell) in line.split('\t').enumerate() {
-                cells.push((row, left + j, cell.to_owned()));
-            }
+        if self.set_cells(cells) && left_out > 0 {
+            self.notice = Some(format!("{} rows did not fit below.", group(left_out)));
         }
-
-        self.set_cells(cells);
-    }
-
-    /// Takes the history out before a save. "As in the file" becomes the text of the row, because
-    /// the save changes the file.
-    pub fn take_history(&mut self) -> History {
-        let mut history = (std::mem::take(&mut self.undo), std::mem::take(&mut self.redo));
-
-        if let Source::Rows(rows) = &self.source {
-            for (row, cells) in history.0.iter_mut().chain(&mut history.1).flatten() {
-                cells.get_or_insert_with(|| rows.stored_row(*row));
-            }
-        }
-
-        history
-    }
-
-    pub fn set_history(&mut self, history: History) {
-        (self.undo, self.redo) = history;
     }
 
     pub fn undo(&mut self) {
-        if let Some(group) = self.undo.pop() {
-            let group = self.restore(group);
-            self.redo.push(group);
+        if let Some(rows) = self.undo.pop() {
+            match self.restore(&rows) {
+                Some(old) => self.redo.push(old),
+                None => self.undo.push(rows),
+            }
         }
     }
 
     pub fn redo(&mut self) {
-        if let Some(group) = self.redo.pop() {
-            let group = self.restore(group);
-            self.undo.push(group);
+        if let Some(rows) = self.redo.pop() {
+            match self.restore(&rows) {
+                Some(old) => self.undo.push(old),
+                None => self.redo.push(rows),
+            }
         }
     }
 
-    fn restore(&mut self, group: Vec<OldRow>) -> Vec<OldRow> {
-        let Source::Rows(rows) = &self.source else {
-            return Vec::new();
-        };
-
-        if let Some(&(row, _)) = group.first() {
-            self.caret.0 = row;
-            self.anchor = self.caret;
-            self.reveal = true;
+    fn restore(&mut self, group: &[Row]) -> Option<Vec<Row>> {
+        if !self.can_edit() {
+            return None;
         }
 
-        group
-            .into_iter()
-            .map(|(row, old)| (row, rows.restore_row(row, old)))
-            .collect()
+        let Source::Rows(rows) = &self.source else {
+            return None;
+        };
+
+        match rows.set_rows(group.to_vec()) {
+            Ok(old) => {
+                self.caret.0 = group.first()?.0;
+                self.anchor = self.caret;
+                self.reveal = true;
+
+                Some(old)
+            }
+            Err(error) => {
+                self.notice = Some(error.to_string());
+                None
+            }
+        }
     }
 
     /// The search for the next match, to run on another thread.
@@ -725,7 +846,7 @@ impl Grid {
         &self,
         pattern: Regex,
         forward: bool,
-    ) -> Option<Box<dyn FnOnce(&AtomicBool) -> Option<CellPos> + Send>> {
+    ) -> Box<dyn FnOnce(&AtomicBool) -> io::Result<Option<CellPos>> + Send> {
         let from = CellPos {
             row: self.caret.0,
             column: self.caret.1,
@@ -734,13 +855,15 @@ impl Grid {
         match &self.source {
             Source::Rows(rows) => {
                 let rows = rows.clone();
-                Some(Box::new(move |cancel| rows.find(&pattern, from, forward, cancel)))
+                Box::new(move |cancel| rows.find(&pattern, from, forward, cancel))
             }
             Source::Book(book) => {
                 let (workbook, blocks) = (book.workbook.clone(), book.blocks.clone());
-                Some(Box::new(move |cancel| {
-                    find_in_blocks(&workbook, &blocks, &pattern, from, forward, cancel)
-                }))
+                Box::new(move |cancel| {
+                    Ok(find_in_blocks(
+                        &workbook, &blocks, &pattern, from, forward, cancel,
+                    ))
+                })
             }
         }
     }
@@ -771,11 +894,11 @@ impl Grid {
         let cell = self.cell_at(x, y);
 
         // A second click into the cell that is being edited must not end the edit.
-        if self.edit.is_some() && cell == self.caret {
+        if self.edit.as_ref().is_some_and(|e| e.cell == cell) || !self.accept_edit() {
             return;
         }
 
-        self.accept_edit();
+        self.place = None;
 
         if y < self.body.y && x >= self.body.x {
             self.anchor = (0, cell.1);
@@ -907,6 +1030,7 @@ impl Grid {
             Source::Rows(_) => ui.px(24.0),
             Source::Book(book) => ui.px(book.layout.default_height.clamp(18.0, 60.0)),
         };
+        self.go_to_wanted_place();
         self.update_edges(ui.scale);
         let small = ui.small_font();
         let digits = group(self.row_count()).len();
@@ -965,7 +1089,7 @@ impl Grid {
             .draw_bars(ui, |v| Action::Scrollbar(ScrollId::View, v));
 
         if let Source::Rows(rows) = &self.source
-            && !rows.is_done()
+            && rows.is_scanning()
         {
             let width = (area.w as f32 * rows.progress()) as i32;
             ui.canvas.fill(
@@ -1426,11 +1550,11 @@ impl Grid {
     }
 
     fn draw_edit(&mut self, ui: &mut Ui, focused: bool) {
-        let Some(input) = &self.edit else {
+        let Some(Edit { cell, input, .. }) = &self.edit else {
             return;
         };
 
-        let (row, column) = self.caret;
+        let (row, column) = *cell;
         let (frozen_rows, frozen_columns) = self.frozen();
         let shift_x = if column < frozen_columns {
             0.0
@@ -1587,6 +1711,8 @@ fn find_in_blocks(
     let start = (from.row, from.column);
     let mut before: Option<CellPos> = None;
     let mut after: Option<CellPos> = None;
+    // The cell where the search starts is the last one to be found.
+    let mut here = None;
 
     for block in blocks {
         if cancel.load(Ordering::Relaxed) {
@@ -1598,10 +1724,14 @@ fn find_in_blocks(
         for row in first..=last {
             workbook.for_each_cell(block, row, &mut |column, cell| {
                 let at = (row as u64, column as usize);
-                let side = if at < start { &mut before } else { &mut after };
+                let side = match at.cmp(&start) {
+                    std::cmp::Ordering::Less => &mut before,
+                    std::cmp::Ordering::Equal => &mut here,
+                    std::cmp::Ordering::Greater => &mut after,
+                };
 
                 // Forward wants the first match of a side, backward the last one.
-                if at == start || (forward && side.is_some()) || !pattern.is_match(&workbook.format(&cell)) {
+                if (forward && side.is_some()) || !pattern.is_match(&workbook.format(&cell)) {
                     return;
                 }
 
@@ -1618,9 +1748,9 @@ fn find_in_blocks(
     }
 
     if forward {
-        after.or(before)
+        after.or(before).or(here)
     } else {
-        before.or(after)
+        before.or(after).or(here)
     }
 }
 
