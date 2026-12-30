@@ -1,4 +1,4 @@
-// Draws all objects into art/out. `npm run render` draws all, `npm run render logo map` only these.
+// Draws all objects into art/out. `npm run render` draws all, `npm run render logo land` only these.
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { extname, join, normalize } from "node:path";
@@ -29,7 +29,7 @@ const BEETLES = {
   update: 0xc99a12,
 };
 
-/** A piece of the map: left, right, top and bottom in km. All pieces fit on each other. */
+/** A piece of the walk: left, right, top and bottom in rem. */
 function piece(object, view, scale, options) {
   const [left, right, top, bottom] = view;
 
@@ -47,10 +47,16 @@ const icon = { width: 640, height: 640, turn: [0.16, -0.34, 0], distance: 9.2 };
 const pictures = {
   logo: { object: "firefly", width: 1600, height: 1600, turn: [0.02, -0.32, -0.08], down: 0.12, distance: 13.4 },
   jar: { object: "jar", width: 900, height: 1200, turn: [0.1, 0, 0], distance: 13.2, eye: 0.35 },
-  map: piece("map", [-42, 114, 22.5, -11.5], 40),
-  post: piece("frontPost", [34, 38.5, 6, -3.5], 80),
-  "ferry-0": piece("ferry", [-6, 6, 7, -3], 80, { back: false }),
-  "ferry-1": piece("ferry", [-6, 6, 7, -3], 80, { back: true }),
+  england: piece("england", [-68, 5, 14.5, -1.5], 32),
+  shore: piece("shore", [-2, 16, 14.5, -1.5], 32),
+  land: piece("land", [0, 64, 14.5, -1.5], 32),
+  printer: { object: "printer", width: 1200, height: 900, turn: [0.08, -0.22, 0], down: 2, distance: 15, eye: 0.1 },
+  cloud: { object: "cloud", width: 1200, height: 900, turn: [0.1, 0, 0], down: 2.2, distance: 13, eye: 0.35 },
+  ferry: piece("ferry", [-7.5, 8, 9.5, -1], 60),
+  pole: piece("pole", [-1.2, 1.2, 15.5, -0.5], 60),
+  "gate-0": piece("gate", [-4.4, -2.4, 10.5, -1], 60, { side: 0 }),
+  "gate-1": piece("gate", [2.4, 4.4, 10.5, -1], 60, { side: 1 }),
+  "walk-12": piece("walker", [-3, 3, 9, -0.5], 80, {}),
   "step-code": { ...icon, object: "jumpIcon" },
   "step-search": { ...icon, object: "searchIcon" },
   "step-csv": { ...icon, object: "rollIcon", distance: 10.2 },
@@ -59,11 +65,20 @@ const pictures = {
 };
 
 for (let i = 0; i < 16; i++) {
-  pictures[`cloth-${i}`] = piece("cloth", [74, 83, 9.5, 2], 80, { part: i / 16 });
+  pictures[`cloth-${i}`] = piece("cloth", [0, 8, 15.5, 9.5], 80, { part: i / 16 });
 }
 
 for (let i = 0; i < 14; i++) {
-  pictures[`tape-${i}`] = piece("tape", [27, 55, 10, -7], 80, { time: Math.round(i * 5 + i * i * 0.35) });
+  pictures[`tape-${i}`] = piece("tape", [-7, 9, 9.5, -0.5], 80, { time: Math.round(i * 5 + i * i * 0.35) });
+}
+
+for (let i = 0; i < 12; i++) {
+  pictures[`walk-${i}`] = piece("walker", [-3, 3, 9, -0.5], 80, { step: i / 12 });
+}
+
+// The firefly of the footer: its parts move on the page.
+for (const part of ["left", "right", "body", "head", "eyes"]) {
+  pictures[`part-${part}`] = { ...pictures.logo, options: { part } };
 }
 
 // One beat of the wings.

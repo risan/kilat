@@ -16,9 +16,19 @@ LIME = (214, 246, 92)
 STEPS = "code search csv excel diff".split()
 BEETLES = "code jump search caret aim git table chart page linux save update".split()
 
-needed = ["logo", "preview", "jar", "map", "post"]
+HEIGHTS = {"england": 384, "shore": 384, "land": 384, "pole": 512, "gate-0": 368, "gate-1": 368}
+# The parts of the firefly in the footer: left, top, right and bottom in a picture of 640 pixels. site.css has the same numbers.
+PARTS = {
+    "left": (88, 204, 304, 436),
+    "right": (366, 232, 584, 480),
+    "body": (170, 314, 466, 616),
+    "head": (190, 50, 462, 364),
+    "eyes": (216, 196, 380, 284),
+}
+
+needed = ["logo", "preview", "jar", "ferry", "printer", "cloud", *HEIGHTS, *(f"part-{name}" for name in PARTS)]
 needed += [f"beetle-{name}" for name in BEETLES] + [f"step-{name}" for name in STEPS]
-needed += [f"{name}-{i}" for name, count in {"fly": 6, "ferry": 2, "cloth": 16, "tape": 14}.items() for i in range(count)]
+needed += [f"{name}-{i}" for name, count in {"fly": 6, "cloth": 16, "tape": 14, "walk": 13}.items() for i in range(count)]
 missing = [name for name in needed if not (OUT / f"{name}.png").exists()]
 
 if missing:
@@ -119,24 +129,38 @@ save(resized(read("logo"), 800, 800), "firefly")
 save(icon(160), "logo", 90)
 
 
-def save_strip(name, count, width, quality=84):
-    """Puts the pictures of one movement next to each other."""
+def save_strip(name, count, width, box=None):
+    """Puts the pictures of one movement next to each other. `box` is the part of a picture that is not empty."""
     first = read(f"{name}-0")
     height = round(width * first.height / first.width)
-    strip = Image.new("RGBA", (width * count, height))
+    box = box or (0, 0, width, height)
+    size = box[2] - box[0]
+    strip = Image.new("RGBA", (size * count, box[3] - box[1]))
 
     for i in range(count):
-        strip.paste(resized(read(f"{name}-{i}"), width, height), (i * width, 0))
+        strip.paste(resized(read(f"{name}-{i}"), width, height).crop(box), (i * size, 0))
 
-    save(strip, name, quality)
+    save(strip, name, 84)
 
 
 save_strip("fly", 6, 240)
-save_strip("cloth", 16, 324)
-save_strip("tape", 14, 784)
-save_strip("ferry", 2, 480)
-save(resized(read("post"), 162, 342), "post", 86)
-save(resized(read("map").convert("RGB"), 4368, 952), "map", 80)
+save_strip("cloth", 16, 288, (0, 45, 243, 216))
+save_strip("tape", 14, 576, (36, 108, 450, 306))
+save_strip("walk", 13, 240, (30, 20, 220, 370))
+save(resized(read("ferry"), 620, 420), "ferry", 86)
+
+# 24 or 32 pixels for each rem.
+for name in ("england", "shore", "land", "pole", "gate-0", "gate-1"):
+    image = read(name)
+    height = HEIGHTS[name]
+    save(resized(image, round(image.width * height / image.height), height), name, 84)
+
+for name, height in {"printer": 300, "cloud": 110}.items():
+    image = cropped(name)
+    save(resized(image, round(image.width * height / image.height), height), name, 86)
+
+for name, box in PARTS.items():
+    save(resized(read(f"part-{name}"), 640, 640).crop(box), f"part-{name}", 86)
 
 for name in BEETLES:
     save(resized(read(f"beetle-{name}"), 280, 280), name, 86)

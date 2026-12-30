@@ -141,7 +141,7 @@ Node 20.11, and Python 3.9 with Pillow 8.2, or newer ones:
 cd art
 npm ci
 npx playwright install chromium
-npm run render       # draws all 59 pictures into art/out, in a few minutes
+npm run render       # draws all 82 pictures into art/out, in a few minutes
 python3 pictures.py  # makes the icon and the files of the homepage from them
 ```
 
@@ -149,8 +149,9 @@ The second script overwrites the published files. Without a change in the code t
 of their bytes differ. `npm run render logo` draws only the firefly, to look at it. The names and the poses of
 all pictures are in `render.js`.
 
-The coast in `art/coast.json` comes from [Natural Earth](https://www.naturalearthdata.com/) (public domain),
-turned so that the paper goes from left to right.
+The fonts of the homepage have only the weights and letters that it uses. `python3 fonts.py` makes them from the
+full ones in `art/fonts`, with [fonttools](https://github.com/fonttools/fonttools) 4 and `brotli`. Browsers keep
+them for a year, so a changed font needs a new file name.
 
 ## Licence
 

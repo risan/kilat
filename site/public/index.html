@@ -3,24 +3,54 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Kilat: a fast text editor for Windows</title>
-<meta name="description" content="Kilat is a free text and code editor for Windows. It is one small file, opens in a flash, and shows CSV files of 1 GB, Excel and Word.">
+<title>Kilat: fast, free text and code editor for Windows</title>
+<meta name="description" content="Kilat is a free, open-source text and code editor for Windows. One small file that opens in a flash, and also shows Excel, Word and CSV files of 1 GB.">
+<meta name="robots" content="max-image-preview:large">
 <link rel="canonical" href="https://kilat.risanb.com/">
 <meta property="og:type" content="website">
+<meta property="og:site_name" content="Kilat">
+<meta property="og:locale" content="en_US">
 <meta property="og:url" content="https://kilat.risanb.com/">
-<meta property="og:title" content="Kilat opens in a flash">
+<meta property="og:title" content="Kilat: a text editor for Windows that opens in a flash">
 <meta property="og:description" content="A free text and code editor for Windows, in one small file.">
 <meta property="og:image" content="https://kilat.risanb.com/img/og.png">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="A 3D firefly with a lightning bolt on its lamp, next to the words: Opens in a flash">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="theme-color" content="#d6f65c">
 <link rel="icon" href="/favicon.ico" sizes="48x48">
 <link rel="icon" href="/icon-192.png" type="image/png" sizes="192x192">
 <link rel="apple-touch-icon" href="/apple-touch-icon.png">
 <link rel="stylesheet" href="/site.css">
-<link rel="preload" href="/fonts/bricolage.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="/fonts/bricolage-700-750.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="/fonts/onest-400-700.woff2" as="font" type="font/woff2" crossorigin>
 <script src="/site.js" defer></script>
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@graph": [
+    { "@type": "WebSite", "@id": "https://kilat.risanb.com/#site", "name": "Kilat", "url": "https://kilat.risanb.com/", "inLanguage": "en" },
+    {
+      "@type": "SoftwareApplication",
+      "@id": "https://kilat.risanb.com/#kilat",
+      "name": "Kilat",
+      "description": "A free, open-source text and code editor for Windows. It is one small file, and also opens CSV files of 1 GB, Excel and Word.",
+      "url": "https://kilat.risanb.com/",
+      "image": "https://kilat.risanb.com/img/og.png",
+      "applicationCategory": "DeveloperApplication",
+      "operatingSystem": "Windows",
+      "downloadUrl": "https://github.com/risan/kilat/releases/latest/download/kilat.exe",
+      "releaseNotes": "https://github.com/risan/kilat/releases",
+      "license": "https://github.com/risan/kilat/blob/main/LICENSE",
+      "sameAs": "https://github.com/risan/kilat",
+      "isAccessibleForFree": true,
+      "offers": { "@type": "Offer", "price": 0, "priceCurrency": "USD" },
+      "author": { "@type": "Person", "name": "Risan Bagja", "url": "https://risanb.com/" }
+    }
+  ]
+}
+</script>
 </head>
 <body>
 <a class="skip" href="#main">Skip to the content</a>
@@ -67,7 +97,7 @@
     <div class="intro"><h2>One firefly is one megabyte</h2>
     <p>Each jar lights up after the time that the program needed to show the text. The lights are the memory that it used a few seconds later.</p>
     <p class="act"><button class="button" type="button" id="start"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5l11 7-11 7z"/></svg>Start all three</button><span>Shown 10 times slower. The real race is over in half a second.</span></p></div>
-    <ol class="jars"><li class="jar" data-ms="61" data-flies="3"><div class="glass"><canvas aria-hidden="true"></canvas><img src="/img/jar.webp" width="480" height="766" alt=""></div><h3>Kilat</h3><p class="ms">59–63 <small>ms</small></p><p class="mb">3 MB</p></li><li class="jar" data-ms="225" data-flies="55"><div class="glass"><canvas aria-hidden="true"></canvas><img src="/img/jar.webp" width="480" height="766" alt=""></div><h3>Sublime Text</h3><p class="ms">220–229 <small>ms</small></p><p class="mb">55–56 MB</p></li><li class="jar" data-ms="512" data-flies="261"><div class="glass"><canvas aria-hidden="true"></canvas><img src="/img/jar.webp" width="480" height="766" alt=""></div><h3>Zed</h3><p class="ms">497–527 <small>ms</small></p><p class="mb">261–465 MB</p></li></ol>
+    <ol class="jars"><li class="jar" data-ms="61" data-flies="3"><div class="glass"><canvas aria-hidden="true"></canvas><img src="/img/jar.webp" width="480" height="766" alt="" loading="lazy"></div><h3>Kilat</h3><p class="ms">59–63 <small>ms</small></p><p class="mb">3 MB</p></li><li class="jar" data-ms="225" data-flies="55"><div class="glass"><canvas aria-hidden="true"></canvas><img src="/img/jar.webp" width="480" height="766" alt="" loading="lazy"></div><h3>Sublime Text</h3><p class="ms">220–229 <small>ms</small></p><p class="mb">55–56 MB</p></li><li class="jar" data-ms="512" data-flies="261"><div class="glass"><canvas aria-hidden="true"></canvas><img src="/img/jar.webp" width="480" height="766" alt="" loading="lazy"></div><h3>Zed</h3><p class="ms">497–527 <small>ms</small></p><p class="mb">261–465 MB</p></li></ol>
     <p class="small">Private memory, second and later starts, on one PC. Zed was still working when its memory was read, so its jar shows the lowest number. <a href="#measure">How it was measured</a></p>
   </div>
 </section>
@@ -75,30 +105,42 @@
 <section class="giga" id="gigabyte">
   <div class="wrap">
     <div class="intro"><h2>How long is a gigabyte?</h2>
-    <p>Print a table of 1 GB, with 5 mm for each row. The paper is 74 km long: it starts in England, crosses the sea and ends in France. In our test, Kilat showed a file of this size in 56 ms, and never used more than 7 MB. <a href="#measure">How it was measured</a></p></div>
-    <p class="act"><button class="button" type="button" id="fly"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5l11 7-11 7z"/></svg><span>Fly to the last row</span></button></p>
+    <p>Print a table of 1 GB, with 5 mm for each row. The paper is 74 km long: from Dover, across the sea, and into France. If you walk along it, you need from morning to night. In our test, Kilat opened a file of this size in 0.06 seconds, and never used more than 7 MB. <a href="#measure">How it was measured</a></p></div>
+    <p class="act"><button class="button" type="button" id="walk"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5l11 7-11 7z"/></svg><span>Walk to the last row</span></button></p>
   </div>
   <div class="scene">
-    <div class="world">
-      <img class="map" src="/img/map.webp" width="4368" height="952" alt="A map of the Channel. A long sheet of printed paper goes from a printer in England across the sea into France." loading="lazy">
-      <div class="waves" aria-hidden="true"></div>
-      <b class="land" data-x="-4.2" data-y="-9.2">England</b><b class="land" data-x="62" data-y="-9.2">France</b><b class="land water" data-x="19" data-y="10.6">English Channel</b>
-      <b class="town" data-x="-3" data-y="-5.4">Dover</b><b class="town" data-x="35.4" data-y="12.6">Calais</b><b class="town" data-x="53.4" data-y="-6.6">Boulogne</b>
-      <div class="ferry" aria-hidden="true"><i></i></div>
-      <i class="cloth" aria-hidden="true"></i>
-      <i class="tape" aria-hidden="true"></i>
-      <img class="post" src="/img/post.webp" width="162" height="342" alt="" loading="lazy">
-      <div class="guide" aria-hidden="true"><i></i></div>
-      <div class="bits" aria-hidden="true"></div>
-      <button class="sign" type="button" data-km="33" disabled><b>33 km</b>France</button><button class="sign" type="button" data-km="42.2" disabled><b>42.2 km</b>A marathon</button><button class="sign" type="button" data-km="74.1" disabled><b>74.1 km</b>The last row</button>
+    <div class="sky" aria-hidden="true"><i class="stars"></i><i class="moon"></i><i class="sun"></i><img src="/img/cloud.webp" width="223" height="110" alt="" loading="lazy"><img src="/img/cloud.webp" width="223" height="110" alt="" loading="lazy"><img src="/img/cloud.webp" width="223" height="110" alt="" loading="lazy"></div>
+    <div class="water" aria-hidden="true"></div>
+    <div class="hills" aria-hidden="true"></div>
+    <div class="swell" aria-hidden="true"><i></i><i></i><i></i></div>
+    <div class="world behind" aria-hidden="true">
+      <div class="ferry small"><i></i></div>
+      <div class="ferry"><i></i></div>
+      <img class="england" src="/img/england.webp" alt="" loading="lazy">
+      <img class="shore" src="/img/shore.webp" alt="" loading="lazy">
+      <div class="land"></div>
+      <div class="paper"></div>
+      <img class="printer" src="/img/printer.webp" width="368" height="300" alt="" loading="lazy">
+      <div class="gate"><img src="/img/gate-1.webp" alt="" loading="lazy"></div>
+      <div class="surf"><i></i></div>
+      <div class="grass"></div>
+    </div>
+    <div class="dusk"></div>
+    <div class="walker" aria-hidden="true"><i></i></div>
+    <div class="world" aria-hidden="true">
+      <div class="gate"><i class="tape"></i><img src="/img/gate-0.webp" alt="" loading="lazy"><div class="bits"></div></div>
+      <div class="flag"><img src="/img/pole.webp" alt="" loading="lazy"><i></i></div>
+      <b class="sign" data-km="33">33 km: France</b><b class="sign" data-km="42.2">42.2 km: a marathon</b><b class="sign" data-km="74.1">74.1 km: the last row</b>
+      <div class="guide"><i></i></div>
     </div>
     <div class="wrap">
-      <p class="count"><b>0 km</b><span class="nth">Row 1</span><span class="where">In England</span></p>
+      <div class="count"><p><i class="face"></i>On foot <b class="clock">8:00</b><span class="where">Row 1</span></p><p><img src="/img/logo.webp" width="160" height="160" alt="">Kilat <b>0.06 s</b><span>for all 14,820,000 rows</span></p></div>
       <div class="sheet" aria-hidden="true"><div class="cells"></div></div>
     </div>
   </div>
-  <div class="road">
-    <input id="km" type="range" min="0" max="74100" step="100" value="0" aria-label="Your place on the paper">
+  <div class="wrap road">
+    <input id="km" type="range" min="0" max="74100" step="100" value="0" aria-label="The place of the walker on the paper">
+    <ol><li><button type="button" data-km="0" disabled><b>8:00</b>Dover</button></li><li><button type="button" data-km="33" disabled><b>14:36</b>France<span>, 33 km</span></button></li><li><button type="button" data-km="42.2" disabled><b>16:26</b>A marathon<span>, 42.2 km</span></button></li><li><button type="button" data-km="74.1" disabled><b>22:49</b>The last row<span>, 74.1 km</span></button></li></ol>
   </div>
 </section>
 
@@ -115,7 +157,7 @@
 </main>
 <footer class="night">
   <div class="wrap">
-    <img src="/img/firefly.webp" width="720" height="720" alt="" loading="lazy">
+    <div class="pet"><img src="/img/part-left.webp" width="216" height="232" alt="" loading="lazy"><img src="/img/part-right.webp" width="218" height="248" alt="" loading="lazy"><img src="/img/part-body.webp" width="296" height="302" alt="" loading="lazy"><img src="/img/part-head.webp" width="272" height="314" alt="" loading="lazy"><img src="/img/part-eyes.webp" width="164" height="88" alt="" loading="lazy"></div>
     <div><h2>The one bug we left in</h2><p>“Kilat” is Indonesian for lightning.</p>
     <a class="button" href="https://github.com/risan/kilat/releases/latest/download/kilat.exe"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v11m-5-5 5 5 5-5M5 20h14"/></svg>Download for Windows</a></div>
     <p class="small end"><span>Made by <a href="https://risanb.com/">Risan Bagja</a></span><a href="https://github.com/risan/kilat">Source code</a><a href="https://github.com/risan/kilat/releases">Releases</a><a href="https://github.com/risan/kilat/issues">Report a problem</a></p>
