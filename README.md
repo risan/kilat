@@ -135,7 +135,7 @@ The folder `site/public` is the homepage, without a build step. Each push to `ma
 publishes it to Cloudflare. `python3 -m http.server -d site/public` shows it on your own machine.
 
 The firefly, the icon and the other 3D pictures are drawn by the code in `art`. To change them, you need
-Node 20.11 or newer, and Python with Pillow:
+Node 20.11, and Python 3.9 with Pillow 8.2, or newer ones:
 
 ```
 cd art
@@ -145,7 +145,9 @@ npm run render       # draws all 27 pictures into art/out, in about 2 minutes
 python3 pictures.py  # makes the icon and the files of the homepage from them
 ```
 
-`npm run render logo` draws only the firefly. `render.js` has the names and the poses of all pictures.
+The second script overwrites the published files. Without a change in the code they look the same, but some
+of their bytes differ. `npm run render logo` draws only the firefly, to look at it. The names and the poses of
+all pictures are in `render.js`.
 
 ## Licence
 

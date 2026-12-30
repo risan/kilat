@@ -1,7 +1,8 @@
-"""Makes the program icon and the pictures of the homepage from art/out. Needs Pillow."""
+"""Makes the program icon and the pictures of the homepage from art/out. Needs Python 3.9 and Pillow 8.2."""
 
 import io
 import struct
+import sys
 from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFilter
@@ -12,6 +13,14 @@ SITE = ART.parent / "site" / "public"
 SIZE = 1024
 TOP, BOTTOM = (82, 40, 96), (30, 14, 40)
 LIME = (214, 246, 92)
+HEIGHTS = {"printer": 300, "city": 420, "ship": 330, "finish": 340, "last": 340, "tree": 200, "cloud": 110}
+BEETLES = "code jump search caret aim git table chart page linux save update".split()
+
+needed = ["logo", "preview", "jar", *HEIGHTS, *(f"fly-{i}" for i in range(6)), *(f"beetle-{name}" for name in BEETLES)]
+missing = [name for name in needed if not (OUT / f"{name}.png").exists()]
+
+if missing:
+    sys.exit(f"Run `npm run render` first. These pictures are missing: {', '.join(missing)}")
 
 
 def read(name):
@@ -118,12 +127,12 @@ for i in range(6):
 
 save(flight, "fly", 84)
 
-for path in OUT.glob("beetle-*.png"):
-    save(resized(read(path.stem), 280, 280), path.stem.removeprefix("beetle-"), 86)
+for name in BEETLES:
+    save(resized(read(f"beetle-{name}"), 280, 280), name, 86)
 
 jar = cropped("jar")
 save(resized(jar, 480, 480 * jar.height // jar.width), "jar")
 
-for name, height in {"printer": 300, "city": 420, "ship": 330, "finish": 340, "last": 340, "tree": 200, "cloud": 110}.items():
+for name, height in HEIGHTS.items():
     image = cropped(name)
     save(resized(image, round(image.width * height / image.height), height), name, 86)

@@ -91,7 +91,10 @@ const browser = await chromium.launch({
   args: ["--use-gl=angle", "--use-angle=swiftshader", "--enable-unsafe-swiftshader", "--ignore-gpu-blocklist"],
 });
 const page = await browser.newPage({ viewport: { width: 1200, height: 630 } });
-page.on("pageerror", (error) => console.error(error.message));
+const errors = [];
+page.on("pageerror", (error) => errors.push(error.message));
+// Also a broken shader, a missing font and a missing picture.
+page.on("console", (message) => message.type() === "error" && errors.push(message.text()));
 await page.goto(`${url}/index.html`);
 
 for (const name of wanted) {
@@ -107,4 +110,10 @@ if (wanted.includes("logo")) {
 
 await browser.close();
 server.close();
+
+if (errors.length) {
+  console.error(`The pictures are not complete:\n${errors.join("\n")}`);
+  process.exit(1);
+}
+
 console.log(`${wanted.length} pictures in art/out`);
