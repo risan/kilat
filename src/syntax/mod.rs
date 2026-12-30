@@ -4,6 +4,7 @@
 //! The stack at the end of a line is interned, so a line costs four bytes to remember
 //! and an edit re-lexes only until the state is the same again.
 
+mod common;
 mod css;
 mod detect;
 mod go;
@@ -47,9 +48,60 @@ pub enum Lang {
     Shell,
     Sql,
     Xml,
+    C,
+    Cpp,
+    CSharp,
+    Java,
+    Kotlin,
+    Swift,
+    Dart,
+    Ruby,
+    Lua,
+    PowerShell,
+    Batch,
+    Dockerfile,
+    Terraform,
+    Diff,
 }
 
 impl Lang {
+    pub const ALL: [Lang; 34] = [
+        Lang::Plain,
+        Lang::JavaScript,
+        Lang::Jsx,
+        Lang::TypeScript,
+        Lang::Tsx,
+        Lang::Php,
+        Lang::Go,
+        Lang::Rust,
+        Lang::Python,
+        Lang::Html,
+        Lang::Vue,
+        Lang::Css,
+        Lang::Scss,
+        Lang::Markdown,
+        Lang::Json,
+        Lang::Yaml,
+        Lang::Toml,
+        Lang::Shell,
+        Lang::Sql,
+        Lang::Xml,
+        Lang::C,
+        Lang::Cpp,
+        Lang::CSharp,
+        Lang::Java,
+        Lang::Kotlin,
+        Lang::Swift,
+        Lang::Dart,
+        Lang::Ruby,
+        Lang::Lua,
+        Lang::PowerShell,
+        Lang::Batch,
+        Lang::Dockerfile,
+        Lang::Terraform,
+        Lang::Diff,
+    ];
+
     /// Picks the language from the file name; `first_line` helps with files that have a `#!` line.
     pub fn detect(path: &Path, first_line: &str) -> Lang {
         detect::detect(path, first_line)
@@ -78,6 +130,20 @@ impl Lang {
             Lang::Shell => "Shell",
             Lang::Sql => "SQL",
             Lang::Xml => "XML",
+            Lang::C => "C",
+            Lang::Cpp => "C++",
+            Lang::CSharp => "C#",
+            Lang::Java => "Java",
+            Lang::Kotlin => "Kotlin",
+            Lang::Swift => "Swift",
+            Lang::Dart => "Dart",
+            Lang::Ruby => "Ruby",
+            Lang::Lua => "Lua",
+            Lang::PowerShell => "PowerShell",
+            Lang::Batch => "Batch",
+            Lang::Dockerfile => "Dockerfile",
+            Lang::Terraform => "Terraform",
+            Lang::Diff => "Diff",
         }
     }
 
@@ -88,7 +154,10 @@ impl Lang {
             Lang::Php | Lang::Go | Lang::Rust | Lang::Scss | Lang::Json => Some("//"),
             Lang::Python | Lang::Yaml | Lang::Toml | Lang::Shell => Some("#"),
             Lang::Sql => Some("--"),
-            Lang::Plain | Lang::Html | Lang::Vue | Lang::Css | Lang::Markdown | Lang::Xml => None,
+            Lang::Plain | Lang::Html | Lang::Vue | Lang::Css | Lang::Markdown | Lang::Xml | Lang::Diff => {
+                None
+            }
+            _ => common::line_comment(self),
         }
     }
 
@@ -100,7 +169,8 @@ impl Lang {
                 Some(("/*", "*/"))
             }
             Lang::Html | Lang::Vue | Lang::Markdown | Lang::Xml => Some(("<!--", "-->")),
-            Lang::Plain | Lang::Python | Lang::Yaml | Lang::Toml | Lang::Shell => None,
+            Lang::Plain | Lang::Python | Lang::Yaml | Lang::Toml | Lang::Shell | Lang::Diff => None,
+            _ => common::block_comment(self),
         }
     }
 }

@@ -2,7 +2,7 @@
 //! small readers for words, numbers, strings and comments.
 
 use super::{Kind, Lang, Span, StateId};
-use super::{css, go, html, js, json, markdown, php, python, rust, shell, sql, toml, yaml};
+use super::{common, css, go, html, js, json, markdown, php, python, rust, shell, sql, toml, yaml};
 use memchr::{memchr, memchr_iter, memchr2};
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
@@ -61,6 +61,11 @@ pub enum Mode {
     ShellHeredoc,
     Sql,
     SqlString,
+    /// A language that is only a table of rules.
+    Common,
+    /// `tag` is the index of its string or comment in the rules.
+    CommonBlock,
+    Diff,
 }
 
 /// What ends the region of an embedded language.
@@ -159,6 +164,8 @@ impl Frame {
             Lang::Toml => Mode::Toml,
             Lang::Shell => Mode::Shell,
             Lang::Sql => Mode::Sql,
+            Lang::Diff => Mode::Diff,
+            _ => Mode::Common,
         };
 
         Self::new(mode, lang)
@@ -478,6 +485,7 @@ impl<'a> Lexer<'a> {
 
         match self.top.mode {
             Mode::Python | Mode::PythonString | Mode::PythonFormat => python::end_line(self),
+            Mode::Common | Mode::CommonBlock => common::end_line(self),
             Mode::Shell => {
                 if let Some(frame) = self.heredoc.take() {
                     self.push(frame);
@@ -576,6 +584,9 @@ impl<'a> Lexer<'a> {
                 Mode::ShellHeredoc => shell::heredoc(self),
                 Mode::Sql => sql::code(self),
                 Mode::SqlString => sql::string(self),
+                Mode::Common => common::code(self),
+                Mode::CommonBlock => common::block(self),
+                Mode::Diff => common::diff(self),
             }
 
             // A mode may change without reading a byte, but not for ever.
