@@ -53,10 +53,18 @@ pub struct Paragraph {
 
 #[derive(Clone, Debug)]
 pub enum Inline {
-    Text { text: String, style: TextStyle, link: Option<Arc<str>> },
+    Text {
+        text: String,
+        style: TextStyle,
+        link: Option<Arc<str>>,
+    },
     Tab,
     LineBreak,
-    Image { image: usize, width: f32, height: f32 },
+    Image {
+        image: usize,
+        width: f32,
+        height: f32,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

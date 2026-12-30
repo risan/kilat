@@ -1,0 +1,1607 @@
+//! The table view for CSV files and Excel sheets.
+
+use super::chrome::wrap;
+use super::{Cursor, Input, Mods, Scroll, Ui, chart};
+use crate::app::{Action, ScrollId};
+use crate::text::{Family, Font};
+use kilat_core::canvas::{Rect, mix, rgb, with_alpha};
+use kilat_core::office::sheet::{
+    CellRange, CellStyle, Chart, ChartEnd, HAlign, Layout, RowBlock, SheetEvent, Value, Workbook,
+};
+use kilat_core::rows::{CellPos, Format, RowFile};
+use regex::Regex;
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
+
+const MAX_ROWS: u64 = 1_048_576;
+const MAX_COLUMNS: usize = 16_384;
+/// More cells than this are not copied at once.
+const MAX_COPY: u64 = 2_000_000;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum GridMove {
+    Left,
+    Right,
+    Up,
+    Down,
+    PageUp,
+    PageDown,
+    RowStart,
+    RowEnd,
+    First,
+    Last,
+}
+
+struct Book {
+    workbook: Arc<Workbook>,
+    sheet: usize,
+    blocks: Vec<Arc<RowBlock>>,
+    layout: Layout,
+    merges: Vec<CellRange>,
+    charts: Vec<Chart>,
+    rows: u64,
+    columns: usize,
+    loading: bool,
+    cancel: Arc<AtomicBool>,
+}
+
+enum Source {
+    Rows(Arc<RowFile>),
+    Book(Box<Book>),
+}
+
+/// One row as it was before an edit.
+type OldRow = (u64, Option<Vec<String>>);
+
+/// What stays the same when the file is indexed again: selection, scroll position, column widths.
+pub struct Place {
+    caret: (u64, usize),
+    scroll: (f64, f64),
+    widths: Vec<f32>,
+}
+
+pub struct Grid {
+    source: Source,
+    pub scroll: Scroll,
+    /// Column widths at 100% scale.
+    widths: Vec<f32>,
+    default_width: f32,
+    /// Left edge of each column in pixels, and the right edge of the last one.
+    edges: Vec<f64>,
+    edges_scale: f32,
+    caret: (u64, usize),
+    anchor: (u64, usize),
+    edit: Option<Input>,
+    undo: Vec<Vec<OldRow>>,
+    redo: Vec<Vec<OldRow>>,
+    reveal: bool,
+    measured: bool,
+    /// The part with the cells, without the headers.
+    body: Rect,
+    row_height: i32,
+}
+
+/// A cell that is about to be drawn.
+struct Shown {
+    column: usize,
+    text: String,
+    right: bool,
+    center: bool,
+    style: Option<CellStyle>,
+}
+
+/// "A", "B", ... "Z", "AA", ...
+pub fn column_name(mut column: usize) -> String {
+    let mut name = Vec::new();
+
+    loop {
+        name.push(b'A' + (column % 26) as u8);
+
+        if column < 26 {
+            break;
+        }
+
+        column = column / 26 - 1;
+    }
+
+    name.reverse();
+
+    String::from_utf8(name).unwrap()
+}
+
+fn looks_like_number(text: &str) -> bool {
+    let text = text.trim();
+
+    !text.is_empty()
+        && text.len() < 32
+        && text.bytes().any(|b| b.is_ascii_digit())
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'.' | b',' | b'-' | b'+' | b'%' | b'$' | b' '))
+}
+
+impl Grid {
+    fn new(source: Source, default_width: f32) -> Self {
+        Self {
+            source,
+            scroll: Scroll::default(),
+            widths: Vec::new(),
+            default_width,
+            edges: Vec::new(),
+            edges_scale: 0.0,
+            caret: (0, 0),
+            anchor: (0, 0),
+            edit: None,
+            undo: Vec::new(),
+            redo: Vec::new(),
+            reveal: false,
+            measured: false,
+            body: Rect::default(),
+            row_height: 1,
+        }
+    }
+
+    pub fn rows(rows: Arc<RowFile>) -> Self {
+        let width = if rows.format == Format::Lines {
+            4000.0
+        } else {
+            110.0
+        };
+
+        Self::new(Source::Rows(rows), width)
+    }
+
+    pub fn workbook(workbook: Arc<Workbook>) -> Self {
+        let sheet = workbook.sheets().iter().position(|s| !s.hidden).unwrap_or(0);
+
+        Self::new(
+            Source::Book(Box::new(Book {
+                workbook,
+                sheet,
+                blocks: Vec::new(),
+                layout: Layout::default(),
+                merges: Vec::new(),
+                charts: Vec::new(),
+                rows: 0,
+                columns: 0,
+                loading: false,
+                cancel: Arc::default(),
+            })),
+            64.0,
+        )
+    }
+
+    pub fn sheet(&self) -> usize {
+        match &self.source {
+            Source::Book(book) => book.sheet,
+            Source::Rows(_) => 0,
+        }
+    }
+
+    /// Clears the grid for another sheet; the caller then loads it in the background.
+    pub fn start_sheet(&mut self, sheet: usize) -> Option<(Arc<Workbook>, Arc<AtomicBool>)> {
+        let Source::Book(book) = &mut self.source else {
+            return None;
+        };
+
+        book.cancel.store(true, Ordering::Relaxed);
+        book.cancel = Arc::default();
+        book.sheet = sheet;
+        book.blocks.clear();
+        book.merges.clear();
+        book.charts.clear();
+        book.rows = 0;
+        book.columns = 0;
+        book.loading = true;
+        let job = (book.workbook.clone(), book.cancel.clone());
+        self.scroll.jump_to(0.0, 0.0);
+        self.widths.clear();
+        self.edges.clear();
+        self.caret = (0, 0);
+        self.anchor = (0, 0);
+
+        Some(job)
+    }
+
+    /// Takes a loaded part of a sheet. Parts of a sheet that was left meanwhile are dropped.
+    pub fn add(&mut self, sheet: usize, event: SheetEvent) {
+        let Source::Book(book) = &mut self.source else {
+            return;
+        };
+
+        if book.sheet != sheet || !book.loading {
+            return;
+        }
+
+        match event {
+            SheetEvent::Layout(layout) => {
+                self.default_width = layout.default_width.max(8.0);
+
+                for column in &layout.columns {
+                    let last = (column.last as usize).min(MAX_COLUMNS - 1);
+
+                    // A width for "all columns to the end" becomes the default.
+                    if last >= MAX_COLUMNS - 1 {
+                        self.default_width = column.width.max(8.0);
+                        continue;
+                    }
+
+                    if self.widths.len() <= last {
+                        self.widths.resize(last + 1, self.default_width);
+                    }
+
+                    self.widths[column.first as usize..=last].fill(column.width);
+                }
+
+                self.edges.clear();
+                book.layout = layout;
+            }
+            SheetEvent::Rows(block) => {
+                let (first, last) = block.rows();
+                let mut columns = book.columns;
+
+                for row in first..=last {
+                    book.workbook
+                        .for_each_cell(&block, row, &mut |c, _| columns = columns.max(c as usize + 1));
+                }
+
+                if columns != book.columns {
+                    book.columns = columns;
+                    self.edges.clear();
+                }
+
+                book.rows = book.rows.max(last as u64 + 1);
+                book.blocks.push(Arc::new(block));
+            }
+            SheetEvent::Merges(merges) => book.merges = merges,
+            SheetEvent::Charts(charts) => {
+                book.charts = charts;
+                self.edges.clear();
+            }
+        }
+    }
+
+    pub fn sheet_done(&mut self, sheet: usize) {
+        if let Source::Book(book) = &mut self.source
+            && book.sheet == sheet
+        {
+            book.loading = false;
+        }
+    }
+
+    /// Stops background work for a closed tab.
+    pub fn cancel(&self) {
+        match &self.source {
+            Source::Rows(rows) => rows.cancel(),
+            Source::Book(book) => book.cancel.store(true, Ordering::Relaxed),
+        }
+    }
+
+    pub fn place(&self) -> Place {
+        Place {
+            caret: self.caret,
+            scroll: (self.scroll.x, self.scroll.y),
+            widths: self.widths.clone(),
+        }
+    }
+
+    pub fn restore_place(&mut self, place: Place) {
+        self.caret = place.caret;
+        self.anchor = place.caret;
+        self.widths = place.widths;
+        self.measured = true;
+        // The size of the content is not known yet, so the position is kept until the first frame.
+        self.scroll.jump_to(place.scroll.0, place.scroll.1);
+    }
+
+    fn row_count(&self) -> u64 {
+        match &self.source {
+            Source::Rows(rows) => rows.rows(),
+            Source::Book(book) => {
+                let charts = book.charts.iter().map(|c| match c.to {
+                    ChartEnd::Cell(to) => to.row as u64 + 2,
+                    ChartEnd::Size(_, h) => c.from.row as u64 + (h / 15.0) as u64 + 2,
+                });
+
+                // A sheet goes on below its content, as in Excel.
+                (book.rows.max(charts.max().unwrap_or(0)) + 30).min(MAX_ROWS)
+            }
+        }
+    }
+
+    fn column_count(&self) -> usize {
+        match &self.source {
+            Source::Rows(rows) => rows.columns(),
+            Source::Book(book) => {
+                let charts = book.charts.iter().map(|c| match c.to {
+                    ChartEnd::Cell(to) => to.col as usize + 2,
+                    ChartEnd::Size(w, _) => c.from.col as usize + (w / 64.0) as usize + 2,
+                });
+
+                (book.columns.max(charts.max().unwrap_or(0)) + 5).clamp(26, MAX_COLUMNS)
+            }
+        }
+    }
+
+    fn is_lines(&self) -> bool {
+        matches!(&self.source, Source::Rows(r) if r.format == Format::Lines)
+    }
+
+    pub fn is_editable(&self) -> bool {
+        matches!(&self.source, Source::Rows(r) if r.format != Format::Lines)
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        matches!(&self.source, Source::Rows(r) if r.is_edited())
+    }
+
+    pub fn save(&self, path: &Path) -> std::io::Result<()> {
+        match &self.source {
+            Source::Rows(rows) => rows.save(path),
+            Source::Book(_) => Err(std::io::Error::other("Excel files are read-only in Kilat.")),
+        }
+    }
+
+    /// The full text of a cell.
+    fn cell_text(&self, row: u64, column: usize) -> String {
+        match &self.source {
+            Source::Rows(rows) => rows.cell(row, column),
+            Source::Book(book) => book
+                .block(row)
+                .and_then(|b| book.workbook.cell(b, row as u32, column as u16))
+                .map(|c| book.workbook.format(&c))
+                .unwrap_or_default(),
+        }
+    }
+
+    pub fn status(&self) -> Vec<String> {
+        let mut parts = Vec::new();
+
+        match &self.source {
+            Source::Rows(rows) => {
+                let Format::Csv { delimiter } = rows.format else {
+                    return vec![
+                        format!("{} lines, read-only", group(rows.rows())),
+                        loading(rows.progress()),
+                    ];
+                };
+
+                let name = match delimiter {
+                    b'\t' => "Tab",
+                    b';' => "Semicolon",
+                    b'|' => "Pipe",
+                    _ => "Comma",
+                };
+                parts.push(name.to_owned());
+                parts.push(format!("{} rows, {} columns", group(rows.rows()), rows.columns()));
+                parts.push(loading(rows.progress()));
+            }
+            Source::Book(book) => {
+                parts.push("Read-only".to_owned());
+                parts.push(format!("{} rows, {} columns", group(book.rows), book.columns));
+
+                if book.loading {
+                    parts.push("Loading…".to_owned());
+                }
+            }
+        }
+
+        if let Some(sum) = self.selection_sum() {
+            parts.push(sum);
+        }
+
+        parts.retain(|p| !p.is_empty());
+
+        parts
+    }
+
+    fn selection(&self) -> (u64, u64, usize, usize) {
+        let (a, b) = (self.anchor, self.caret);
+
+        (a.0.min(b.0), a.0.max(b.0), a.1.min(b.1), a.1.max(b.1))
+    }
+
+    /// Sum and count of the selected numbers.
+    fn selection_sum(&self) -> Option<String> {
+        let (top, bottom, left, right) = self.selection();
+        let cells = (bottom - top + 1) * (right - left + 1) as u64;
+
+        if !(2..=20_000).contains(&cells) {
+            return None;
+        }
+
+        let (mut sum, mut count) = (0.0, 0);
+
+        for row in top..=bottom {
+            let mut add = |column: usize, number: Option<f64>| {
+                if let Some(number) = number.filter(|_| (left..=right).contains(&column)) {
+                    sum += number;
+                    count += 1;
+                }
+            };
+
+            match &self.source {
+                Source::Rows(rows) => rows.for_each_cell(row, |c, text| add(c, text.trim().parse().ok())),
+                Source::Book(book) => {
+                    if let Some(block) = book.block(row) {
+                        book.workbook.for_each_cell(block, row as u32, &mut |c, cell| {
+                            add(
+                                c as usize,
+                                if let Value::Number(n) = cell.value {
+                                    Some(n)
+                                } else {
+                                    None
+                                },
+                            )
+                        });
+                    }
+                }
+            }
+        }
+
+        (count > 1).then(|| format!("Sum {}   Count {count}", trim_number(sum)))
+    }
+
+    // ---- Selection and editing
+
+    pub fn select(&mut self, row: u64, column: usize) {
+        self.caret = (row.min(self.row_count().saturating_sub(1)), column);
+        self.anchor = self.caret;
+        self.reveal = true;
+    }
+
+    pub fn select_all(&mut self) {
+        self.anchor = (0, 0);
+        self.caret = (
+            self.row_count().saturating_sub(1),
+            self.column_count().saturating_sub(1),
+        );
+    }
+
+    pub fn step(&mut self, motion: GridMove, extend: bool) {
+        let (rows, columns) = (self.row_count().max(1), self.column_count().max(1));
+        let page = (self.body.h / self.row_height).max(2) as u64 - 1;
+        let (row, column) = self.caret;
+        let last_row = match &self.source {
+            Source::Book(book) => book.rows.max(1) - 1,
+            Source::Rows(_) => rows - 1,
+        };
+        self.caret = match motion {
+            GridMove::Left => (row, column.saturating_sub(1)),
+            GridMove::Right => (row, (column + 1).min(columns - 1)),
+            GridMove::Up => (row.saturating_sub(1), column),
+            GridMove::Down => ((row + 1).min(rows - 1), column),
+            GridMove::PageUp => (row.saturating_sub(page), column),
+            GridMove::PageDown => ((row + page).min(rows - 1), column),
+            GridMove::RowStart => (row, 0),
+            GridMove::RowEnd => (row, columns - 1),
+            GridMove::First => (0, column),
+            GridMove::Last => (last_row, column),
+        };
+
+        if !extend {
+            self.anchor = self.caret;
+        }
+
+        self.reveal = true;
+    }
+
+    pub fn copy(&self) -> String {
+        let (top, bottom, left, right) = self.selection();
+        let mut text = String::new();
+
+        for row in top..=bottom.min(top + MAX_COPY / (right - left + 1) as u64) {
+            if row > top {
+                text.push_str("\r\n");
+            }
+
+            let mut cells = vec![String::new(); right - left + 1];
+            self.for_each_text(row, |column, cell| {
+                if (left..=right).contains(&column) {
+                    cells[column - left] = cell;
+                }
+            });
+
+            if cells.len() > 1 || top != bottom {
+                for cell in cells.iter_mut().filter(|c| c.contains(['\t', '\n', '"'])) {
+                    *cell = format!("\"{}\"", cell.replace('"', "\"\""));
+                }
+            }
+
+            text.push_str(&cells.join("\t"));
+        }
+
+        text
+    }
+
+    fn for_each_text(&self, row: u64, mut f: impl FnMut(usize, String)) {
+        match &self.source {
+            Source::Rows(rows) => rows.for_each_cell(row, |c, text| f(c, text.to_owned())),
+            Source::Book(book) => {
+                if let Some(block) = book.block(row) {
+                    book.workbook.for_each_cell(block, row as u32, &mut |c, cell| {
+                        f(c as usize, book.workbook.format(&cell))
+                    });
+                }
+            }
+        }
+    }
+
+    pub fn input(&mut self) -> Option<&mut Input> {
+        self.edit.as_mut()
+    }
+
+    /// Starts to edit the selected cell. Typed text replaces the old one.
+    pub fn start_edit(&mut self, typed: Option<&str>) {
+        if !self.is_editable() || self.row_count() == 0 {
+            return;
+        }
+
+        let text = match typed {
+            Some(text) => text.to_owned(),
+            None => self.cell_text(self.caret.0, self.caret.1),
+        };
+        let mut input = Input::new(&text);
+        input.move_to_end();
+        self.anchor = self.caret;
+        self.edit = Some(input);
+        self.reveal = true;
+    }
+
+    pub fn cancel_edit(&mut self) {
+        self.edit = None;
+    }
+
+    pub fn accept_edit(&mut self) {
+        let Some(input) = self.edit.take() else {
+            return;
+        };
+
+        let (row, column) = self.caret;
+
+        if input.text != self.cell_text(row, column) {
+            self.set_cells(vec![(row, column, input.text)]);
+        }
+    }
+
+    /// Enter: takes over the edited text and goes down, or starts to edit.
+    pub fn enter(&mut self, up: bool) {
+        if self.edit.is_some() || !self.is_editable() {
+            self.accept_edit();
+            self.step(if up { GridMove::Up } else { GridMove::Down }, false);
+        } else {
+            self.start_edit(None);
+        }
+    }
+
+    fn set_cells(&mut self, cells: Vec<(u64, usize, String)>) {
+        let Source::Rows(rows) = &self.source else {
+            return;
+        };
+
+        let mut group: Vec<OldRow> = Vec::new();
+
+        for (row, column, text) in cells {
+            let old = rows.set_cell(row, column, text);
+
+            if group.last().is_none_or(|g| g.0 != row) {
+                group.push((row, old));
+            }
+        }
+
+        self.undo.push(group);
+        self.redo.clear();
+    }
+
+    pub fn clear_cells(&mut self) {
+        if !self.is_editable() {
+            return;
+        }
+
+        let (top, bottom, left, right) = self.selection();
+
+        if (bottom - top + 1) * (right - left + 1) as u64 > 100_000 {
+            return;
+        }
+
+        let mut cells = Vec::new();
+
+        for row in top..=bottom {
+            self.for_each_text(row, |column, text| {
+                if (left..=right).contains(&column) && !text.is_empty() {
+                    cells.push((row, column, String::new()));
+                }
+            });
+        }
+
+        if !cells.is_empty() {
+            self.set_cells(cells);
+        }
+    }
+
+    pub fn paste(&mut self, text: &str) {
+        if !self.is_editable() || text.is_empty() {
+            return;
+        }
+
+        let (top, _, left, _) = self.selection();
+        let rows = self.row_count();
+        let mut cells = Vec::new();
+
+        for (i, line) in text.trim_end_matches(['\r', '\n']).lines().enumerate() {
+            let row = top + i as u64;
+
+            if row >= rows {
+                break;
+            }
+
+            for (j, cell) in line.split('\t').enumerate() {
+                cells.push((row, left + j, cell.to_owned()));
+            }
+        }
+
+        self.set_cells(cells);
+    }
+
+    pub fn undo(&mut self) {
+        if let Some(group) = self.undo.pop() {
+            let group = self.restore(group);
+            self.redo.push(group);
+        }
+    }
+
+    pub fn redo(&mut self) {
+        if let Some(group) = self.redo.pop() {
+            let group = self.restore(group);
+            self.undo.push(group);
+        }
+    }
+
+    fn restore(&mut self, group: Vec<OldRow>) -> Vec<OldRow> {
+        let Source::Rows(rows) = &self.source else {
+            return Vec::new();
+        };
+
+        if let Some(&(row, _)) = group.first() {
+            self.caret.0 = row;
+            self.anchor = self.caret;
+            self.reveal = true;
+        }
+
+        group
+            .into_iter()
+            .map(|(row, old)| (row, rows.restore_row(row, old)))
+            .collect()
+    }
+
+    /// The search for the next match, to run on another thread.
+    #[allow(clippy::type_complexity)]
+    pub fn finder(
+        &self,
+        pattern: Regex,
+        forward: bool,
+    ) -> Option<Box<dyn FnOnce(&AtomicBool) -> Option<CellPos> + Send>> {
+        let from = CellPos {
+            row: self.caret.0,
+            column: self.caret.1,
+        };
+
+        match &self.source {
+            Source::Rows(rows) => {
+                let rows = rows.clone();
+                Some(Box::new(move |cancel| rows.find(&pattern, from, forward, cancel)))
+            }
+            Source::Book(book) => {
+                let (workbook, blocks) = (book.workbook.clone(), book.blocks.clone());
+                Some(Box::new(move |cancel| {
+                    find_in_blocks(&workbook, &blocks, &pattern, from, forward, cancel)
+                }))
+            }
+        }
+    }
+
+    // ---- Mouse
+
+    fn cell_at(&self, x: i32, y: i32) -> (u64, usize) {
+        let (frozen_rows, frozen_columns) = self.frozen();
+        let frozen_h = frozen_rows as i32 * self.row_height;
+        let frozen_w = self.edge(frozen_columns);
+        let (dx, dy) = ((x - self.body.x) as f64, y - self.body.y);
+        let at_x = if dx < frozen_w { dx } else { dx + self.scroll.x };
+        let at_y = if dy < frozen_h {
+            dy as f64
+        } else {
+            dy as f64 + self.scroll.y
+        };
+        let column = self.edges.partition_point(|e| *e <= at_x.max(0.0)).max(1) - 1;
+        let row = (at_y.max(0.0) / self.row_height as f64) as u64;
+
+        (
+            row.min(self.row_count().saturating_sub(1)),
+            column.min(self.column_count().saturating_sub(1)),
+        )
+    }
+
+    pub fn mouse_down(&mut self, _ui: &mut Ui, x: i32, y: i32, clicks: u32, mods: Mods) {
+        let cell = self.cell_at(x, y);
+
+        // A second click into the cell that is being edited must not end the edit.
+        if self.edit.is_some() && cell == self.caret {
+            return;
+        }
+
+        self.accept_edit();
+
+        if y < self.body.y && x >= self.body.x {
+            self.anchor = (0, cell.1);
+            self.caret = (self.row_count().saturating_sub(1), cell.1);
+            return;
+        }
+
+        if x < self.body.x {
+            self.anchor = (cell.0, 0);
+            self.caret = (cell.0, self.column_count().saturating_sub(1));
+            return;
+        }
+
+        self.caret = cell;
+
+        if !mods.shift {
+            self.anchor = cell;
+        }
+
+        if clicks == 2 {
+            self.start_edit(None);
+        }
+    }
+
+    pub fn mouse_drag(&mut self, _ui: &mut Ui, x: i32, y: i32) {
+        if self.edit.is_none() && self.body.contains(x.max(self.body.x), y.max(self.body.y)) {
+            self.caret = self.cell_at(x, y);
+        }
+    }
+
+    pub fn mouse_up(&mut self) {}
+
+    pub fn resize_column(&mut self, ui: &Ui, column: usize, delta: i32) {
+        if self.widths.len() <= column {
+            self.widths.resize(column + 1, self.default_width);
+        }
+
+        self.widths[column] = (self.widths[column] + delta as f32 / ui.scale).clamp(12.0, 4000.0);
+        self.edges.clear();
+    }
+
+    // ---- Drawing
+
+    fn frozen(&self) -> (u64, usize) {
+        match &self.source {
+            Source::Rows(rows) => ((rows.format != Format::Lines && rows.rows() > 1) as u64, 0),
+            Source::Book(book) => (book.layout.frozen_rows as u64, book.layout.frozen_cols as usize),
+        }
+    }
+
+    fn edge(&self, column: usize) -> f64 {
+        self.edges
+            .get(column)
+            .or(self.edges.last())
+            .copied()
+            .unwrap_or(0.0)
+    }
+
+    fn update_edges(&mut self, scale: f32) {
+        let count = self.column_count();
+
+        if self.edges.len() == count + 1 && self.edges_scale == scale {
+            return;
+        }
+
+        self.edges_scale = scale;
+        self.edges.clear();
+        self.edges.push(0.0);
+        let mut x = 0.0;
+
+        for column in 0..count {
+            let width = self.widths.get(column).copied().unwrap_or(self.default_width);
+            x += (width * scale).round() as f64;
+            self.edges.push(x);
+        }
+    }
+
+    /// Sets the widths of CSV columns after their first rows.
+    fn measure(&mut self, ui: &mut Ui, font: Font) {
+        let Source::Rows(rows) = &self.source else {
+            return;
+        };
+
+        if self.measured || rows.rows() == 0 || rows.format == Format::Lines {
+            return;
+        }
+
+        self.measured = true;
+        let mut widths = Vec::new();
+
+        for row in 0..rows.rows().min(100) {
+            rows.for_each_cell(row, |column, text| {
+                if widths.len() <= column {
+                    widths.resize(column + 1, 56.0f32);
+                }
+
+                let line = text.lines().next().unwrap_or("");
+                let short = &line[..line.floor_char_boundary(80)];
+                widths[column] = widths[column].max(ui.text.width(font, short) / ui.scale + 20.0);
+            });
+        }
+
+        self.widths = widths.into_iter().map(|w| w.min(360.0)).collect();
+        self.edges.clear();
+    }
+
+    pub fn draw(&mut self, ui: &mut Ui, area: Rect, focused: bool) {
+        let theme = ui.theme;
+        let mut area = area;
+
+        if !self.is_lines() {
+            let bar = area.cut_top(ui.px(30.0));
+            self.draw_value_bar(ui, bar);
+        }
+
+        if let Source::Book(_) = self.source {
+            let tabs = area.cut_bottom(ui.px(30.0));
+            self.draw_sheets(ui, tabs);
+        }
+
+        let font = if self.is_lines() {
+            ui.code_font()
+        } else {
+            ui.font()
+        };
+        self.measure(ui, font);
+        self.row_height = match &self.source {
+            Source::Rows(_) => ui.px(24.0),
+            Source::Book(book) => ui.px(book.layout.default_height.clamp(18.0, 60.0)),
+        };
+        self.update_edges(ui.scale);
+        let small = ui.small_font();
+        let digits = group(self.row_count()).len();
+        let header_w = (ui.text.width(small, "0") * digits as f32) as i32 + ui.px(20.0);
+        let header_h = if self.is_lines() { 0 } else { ui.px(24.0) };
+        let mut body = area;
+        let top = body.cut_top(header_h);
+        let left = body.cut_left(header_w);
+        self.body = body;
+        let content_h = self.row_count() as f64 * self.row_height as f64 + ui.px(16.0) as f64;
+        self.scroll
+            .set_size(body, self.edge(usize::MAX) + ui.px(16.0) as f64, content_h);
+
+        if std::mem::take(&mut self.reveal) {
+            self.reveal_caret();
+        }
+
+        ui.animating |= self.scroll.tick(Instant::now());
+        ui.canvas.fill(area, theme.editor);
+        ui.hit(area, Action::View, Cursor::Arrow);
+
+        let (frozen_rows, frozen_columns) = self.frozen();
+        let frozen_h = (frozen_rows as i32 * self.row_height).min(body.h);
+        let frozen_w = (self.edge(frozen_columns) as i32).min(body.w);
+        let mut main = body;
+        let mut above = main.cut_top(frozen_h);
+        let beside = main.cut_left(frozen_w);
+        let corner = above.cut_left(frozen_w);
+        self.draw_cells(ui, main, font, (true, true));
+        self.draw_charts(ui, main);
+
+        if frozen_h > 0 {
+            self.draw_cells(ui, above, font, (true, false));
+        }
+
+        if frozen_w > 0 {
+            self.draw_cells(ui, beside, font, (false, true));
+            self.draw_cells(ui, corner, font, (false, false));
+        }
+
+        let line = mix(theme.border, theme.muted, 110);
+
+        if frozen_h > 0 {
+            ui.canvas
+                .fill(Rect::new(body.x, body.y + frozen_h - 1, body.w, 1), line);
+        }
+
+        if frozen_w > 0 {
+            ui.canvas
+                .fill(Rect::new(body.x + frozen_w - 1, body.y, 1, body.h), line);
+        }
+
+        self.draw_headers(ui, top, left, small);
+        self.draw_edit(ui, focused);
+        self.scroll
+            .draw_bars(ui, |v| Action::Scrollbar(ScrollId::View, v));
+
+        if let Source::Rows(rows) = &self.source
+            && !rows.is_done()
+        {
+            let width = (area.w as f32 * rows.progress()) as i32;
+            ui.canvas.fill(
+                Rect::new(area.x, area.bottom() - ui.px(2.0), width, ui.px(2.0)),
+                theme.accent,
+            );
+        }
+    }
+
+    fn reveal_caret(&mut self) {
+        let (row, column) = self.caret;
+        let (frozen_rows, frozen_columns) = self.frozen();
+        let height = self.row_height as f64;
+        let y = row as f64 * height;
+
+        // The frozen part covers the top left, so a cell must clear it to be visible.
+        if row >= frozen_rows {
+            self.scroll
+                .reveal_y(y - frozen_rows as f64 * height, y + height * 1.7, 0.0);
+        }
+
+        if column >= frozen_columns {
+            self.scroll.reveal_x(
+                self.edge(column) - self.edge(frozen_columns),
+                self.edge(column + 1),
+                12.0,
+            );
+        }
+    }
+
+    /// Draws the cells of one pane. `scrolls` tells whether it moves sideways and up or down.
+    fn draw_cells(&mut self, ui: &mut Ui, pane: Rect, font: Font, scrolls: (bool, bool)) {
+        if pane.is_empty() || pane.intersect(ui.canvas.clip()).is_empty() {
+            return;
+        }
+
+        let theme = ui.theme;
+        let old = ui.canvas.push_clip(pane);
+        ui.canvas.fill(pane, theme.editor);
+        let (scroll_x, scroll_y) = (
+            if scrolls.0 { self.scroll.x } else { 0.0 },
+            if scrolls.1 { self.scroll.y } else { 0.0 },
+        );
+        let height = self.row_height;
+        let left = (pane.x - self.body.x) as f64 + scroll_x;
+        let top = (pane.y - self.body.y) as f64 + scroll_y;
+        let columns = self.column_count();
+        let first_column = self.edges.partition_point(|e| *e <= left).max(1) - 1;
+        let last_column = self
+            .edges
+            .partition_point(|e| *e < left + pane.w as f64)
+            .min(columns);
+        let first_row = (top / height as f64) as u64;
+        let last_row = (((top + pane.h as f64) / height as f64) as u64 + 1).min(self.row_count());
+        let edges = std::mem::take(&mut self.edges);
+        let x_of = |c: usize| {
+            self.body.x + (edges.get(c).or(edges.last()).copied().unwrap_or(0.0) - scroll_x) as i32
+        };
+        let y_of = |r: u64| self.body.y + (r as f64 * height as f64 - scroll_y).round() as i32;
+        let (sel_top, sel_bottom, sel_left, sel_right) = self.selection();
+        let grid_line = mix(theme.editor, theme.border, 200);
+        let gridlines = match &self.source {
+            Source::Rows(rows) => rows.format != Format::Lines,
+            Source::Book(book) => !book.layout.hide_gridlines,
+        };
+        let merges: Vec<CellRange> = match &self.source {
+            Source::Book(book) => book
+                .merges
+                .iter()
+                .filter(|m| {
+                    (m.last_row as u64) >= first_row
+                        && (m.first_row as u64) < last_row
+                        && m.last_col as usize >= first_column
+                        && (m.first_col as usize) < last_column
+                })
+                .copied()
+                .collect(),
+            Source::Rows(_) => Vec::new(),
+        };
+        let mut shown = Vec::new();
+
+        if gridlines {
+            for column in first_column..last_column {
+                ui.canvas
+                    .fill(Rect::new(x_of(column + 1) - 1, pane.y, 1, pane.h), grid_line);
+            }
+        }
+
+        for row in first_row..last_row {
+            let y = y_of(row);
+            let line = Rect::new(pane.x, y, pane.w, height);
+
+            if line.intersect(ui.canvas.clip()).is_empty() {
+                continue;
+            }
+
+            if gridlines {
+                ui.canvas
+                    .fill(Rect::new(pane.x, y + height - 1, pane.w, 1), grid_line);
+            }
+
+            self.collect(row, first_column, last_column, &mut shown);
+
+            // Fills first, because long text may run over the next cells.
+            for cell in &shown {
+                if let Some(fill) = cell.style.and_then(|s| s.fill) {
+                    let rect = Rect::new(
+                        x_of(cell.column),
+                        y,
+                        x_of(cell.column + 1) - x_of(cell.column),
+                        height,
+                    );
+                    ui.canvas.fill(rect, rgb(fill));
+                }
+            }
+
+            if (sel_top..=sel_bottom).contains(&row) && self.anchor != self.caret {
+                let from = x_of(sel_left);
+                ui.canvas.fill(
+                    Rect::new(from, y, x_of(sel_right + 1) - from, height),
+                    with_alpha(theme.accent, 45),
+                );
+            }
+
+            for (i, cell) in shown.iter().enumerate() {
+                let merged = merges.iter().any(|m| {
+                    (m.first_row as u64..=m.last_row as u64).contains(&row)
+                        && (m.first_col as usize..=m.last_col as usize).contains(&cell.column)
+                });
+
+                if merged {
+                    continue;
+                }
+
+                let mut rect = Rect::new(
+                    x_of(cell.column),
+                    y,
+                    x_of(cell.column + 1) - x_of(cell.column),
+                    height,
+                );
+
+                // Text runs on over empty cells, numbers never do.
+                if !cell.right && !cell.center && matches!(self.source, Source::Book(_)) {
+                    let next = shown[i + 1..]
+                        .iter()
+                        .find(|c| !c.text.is_empty())
+                        .map_or(last_column, |c| c.column);
+                    rect.w = x_of(next) - rect.x;
+                }
+
+                draw_cell(ui, font, rect, cell, 1);
+            }
+        }
+
+        for merge in &merges {
+            let (x, y) = (x_of(merge.first_col as usize), y_of(merge.first_row as u64));
+            let rect = Rect::new(
+                x,
+                y,
+                x_of(merge.last_col as usize + 1) - x - 1,
+                y_of(merge.last_row as u64 + 1) - y - 1,
+            );
+            let (row, column) = (merge.first_row as u64, merge.first_col as usize);
+            self.collect(row, column, column + 1, &mut shown);
+            let fill = shown
+                .first()
+                .and_then(|c| c.style)
+                .and_then(|s| s.fill)
+                .map_or(theme.editor, rgb);
+            ui.canvas.fill(rect, fill);
+
+            if let Some(cell) = shown.first() {
+                let rows = (merge.last_row - merge.first_row + 1) as i32;
+                draw_cell(ui, font, rect, cell, rows);
+            }
+        }
+
+        // The frame around the selection
+        let (x, y) = (x_of(sel_left), y_of(sel_top));
+        let bottom = y_of(sel_bottom + 1).min(pane.bottom() + 100);
+        let frame = Rect::new(x - 1, y - 1, x_of(sel_right + 1) - x + 1, bottom - y + 1);
+        ui.canvas.frame(frame, theme.accent);
+        ui.canvas.frame(frame.inset(1), theme.accent);
+        ui.canvas.set_clip(old);
+        self.edges = edges;
+    }
+
+    /// The cells of a row in the given columns, and one to the left whose text may reach into them.
+    fn collect(&self, row: u64, first: usize, last: usize, shown: &mut Vec<Shown>) {
+        shown.clear();
+
+        match &self.source {
+            Source::Rows(rows) => {
+                let header = row == 0 && self.frozen().0 == 1;
+                rows.for_each_cell(row, |column, text| {
+                    if (first..last).contains(&column) {
+                        let line = text.lines().next().unwrap_or("");
+                        shown.push(Shown {
+                            column,
+                            text: line
+                                [..line.floor_char_boundary(if self.is_lines() { 20_000 } else { 1000 })]
+                                .to_owned(),
+                            right: rows.format != Format::Lines && looks_like_number(text),
+                            center: false,
+                            style: header.then(|| CellStyle {
+                                bold: true,
+                                ..Default::default()
+                            }),
+                        });
+                    }
+                });
+            }
+            Source::Book(book) => {
+                let Some(block) = book.block(row) else {
+                    return;
+                };
+
+                book.workbook
+                    .for_each_cell(block, row as u32, &mut |column, cell| {
+                        let column = column as usize;
+
+                        if column >= last {
+                            return;
+                        }
+
+                        if column < first {
+                            // Only the nearest one matters.
+                            if !matches!(cell.value, Value::Text(_)) {
+                                return;
+                            }
+
+                            shown.clear();
+                        }
+
+                        let style = *book.workbook.style(cell.style);
+                        let (right, center) = match style.align {
+                            HAlign::Left => (false, false),
+                            HAlign::Right => (true, false),
+                            HAlign::Center => (false, true),
+                            HAlign::General => match cell.value {
+                                Value::Number(_) => (true, false),
+                                Value::Bool(_) | Value::Error(_) => (false, true),
+                                _ => (false, false),
+                            },
+                        };
+                        shown.push(Shown {
+                            column,
+                            text: book.workbook.format(&cell),
+                            right,
+                            center,
+                            style: Some(style),
+                        });
+                    });
+            }
+        }
+    }
+
+    fn draw_charts(&mut self, ui: &mut Ui, pane: Rect) {
+        let Source::Book(book) = &self.source else {
+            return;
+        };
+
+        let old = ui.canvas.push_clip(pane);
+        let scale = ui.scale;
+        let default_width = self.default_width as f64 * scale as f64;
+        let x_of = |col: u16, dx: f32| {
+            let known = (col as usize).min(self.edges.len().saturating_sub(1));
+            let beyond = (col as usize - known) as f64 * default_width;
+
+            self.body.x + (self.edge(known) + beyond - self.scroll.x) as i32 + (dx * scale) as i32
+        };
+        let y_of = |row: u32, dy: f32| {
+            self.body.y + (row as f64 * self.row_height as f64 - self.scroll.y) as i32 + (dy * scale) as i32
+        };
+
+        for c in &book.charts {
+            let (x, y) = (x_of(c.from.col, c.from.dx), y_of(c.from.row, c.from.dy));
+            let (right, bottom) = match c.to {
+                ChartEnd::Cell(to) => (x_of(to.col, to.dx), y_of(to.row, to.dy)),
+                ChartEnd::Size(w, h) => (x + (w * scale) as i32, y + (h * scale) as i32),
+            };
+            let rect = Rect::new(x, y, right - x, bottom - y);
+
+            if !rect.intersect(ui.canvas.clip()).is_empty() {
+                chart::draw(ui, rect, c);
+            }
+        }
+
+        ui.canvas.set_clip(old);
+    }
+
+    fn draw_headers(&mut self, ui: &mut Ui, top: Rect, left: Rect, font: Font) {
+        let theme = ui.theme;
+        let (sel_top, sel_bottom, sel_left, sel_right) = self.selection();
+        let (frozen_rows, frozen_columns) = self.frozen();
+        ui.canvas
+            .fill(Rect::new(left.x, top.y, top.w, top.h), theme.panel);
+        ui.canvas.fill(left, theme.panel);
+        let old = ui
+            .canvas
+            .push_clip(Rect::new(self.body.x, top.y, self.body.w, top.h));
+        let frozen_w = self.edge(frozen_columns);
+        let from = self
+            .edges
+            .partition_point(|e| *e <= self.scroll.x + frozen_w)
+            .max(1)
+            - 1;
+
+        // The moving columns first, so that the frozen ones cover them.
+        for column in (from..self.column_count()).chain(0..frozen_columns) {
+            let shift = if column < frozen_columns {
+                0.0
+            } else {
+                self.scroll.x
+            };
+            let x = self.body.x + (self.edge(column) - shift) as i32;
+            let width = (self.edge(column + 1) - self.edge(column)) as i32;
+
+            if x > self.body.right() {
+                continue;
+            }
+
+            let rect = Rect::new(x, top.y, width, top.h);
+            let selected = (sel_left..=sel_right).contains(&column);
+            ui.canvas.fill(rect, theme.panel);
+
+            if selected {
+                ui.canvas.fill(rect, theme.active);
+            }
+
+            ui.canvas
+                .fill(Rect::new(rect.right() - 1, rect.y, 1, rect.h), theme.border);
+            let color = if selected { theme.text } else { theme.muted };
+            ui.label_centered(font, rect, &column_name(column), color);
+            let grip = ui.px(4.0);
+            let handle = Rect::new(rect.right() - grip, rect.y, 2 * grip, rect.h);
+            ui.hit(handle, Action::ColumnResize(column), Cursor::SizeH);
+        }
+
+        ui.canvas.set_clip(old);
+        let old = ui.canvas.push_clip(left);
+        let height = self.row_height;
+        let first = (self.scroll.y / height as f64) as u64 + frozen_rows;
+        let shown = (left.h / height) as u64 + 2;
+
+        for row in (first..(first + shown).min(self.row_count())).chain(0..frozen_rows) {
+            let shift = if row < frozen_rows { 0.0 } else { self.scroll.y };
+            let y = left.y + (row as f64 * height as f64 - shift).round() as i32;
+            let rect = Rect::new(left.x, y, left.w, height);
+            let selected = (sel_top..=sel_bottom).contains(&row);
+            ui.canvas.fill(rect, theme.panel);
+
+            if selected {
+                ui.canvas.fill(rect, theme.active);
+            }
+
+            let number = (row + 1).to_string();
+            let width = ui.text.width(font, &number);
+            let baseline = ui.text.baseline(font, rect.y, rect.h);
+            let edited = matches!(&self.source, Source::Rows(r) if r.is_row_edited(row));
+            let color = if edited {
+                theme.modified
+            } else if selected {
+                theme.text
+            } else {
+                theme.muted
+            };
+            let x = rect.right() as f32 - width - ui.px(8.0) as f32;
+            ui.text.draw(&mut ui.canvas, font, x, baseline, &number, color);
+        }
+
+        ui.canvas.set_clip(old);
+        ui.canvas.fill(
+            Rect::new(left.right() - 1, top.y, 1, left.h + top.h),
+            theme.border,
+        );
+        ui.canvas
+            .fill(Rect::new(left.x, top.bottom() - 1, top.w, 1), theme.border);
+    }
+
+    fn draw_value_bar(&mut self, ui: &mut Ui, bar: Rect) {
+        let theme = ui.theme;
+        ui.canvas.fill(bar, theme.panel);
+        ui.canvas
+            .fill(Rect::new(bar.x, bar.bottom() - 1, bar.w, 1), theme.border);
+        let font = ui.font();
+        let mut inner = bar;
+        inner.cut_left(ui.px(12.0));
+        let (row, column) = self.caret;
+        let name = format!("{}{}", column_name(column), row + 1);
+        let place = inner.cut_left(ui.px(84.0));
+        ui.label(font, place, &name, theme.muted);
+        ui.canvas.fill(
+            Rect::new(inner.x, bar.y + ui.px(7.0), 1, bar.h - ui.px(14.0)),
+            theme.border,
+        );
+        inner.cut_left(ui.px(12.0));
+        inner.cut_right(ui.px(12.0));
+        let text = self.cell_text(row, column).replace(['\r', '\n'], " ");
+        ui.label(font, inner, &text[..text.floor_char_boundary(2000)], theme.text);
+    }
+
+    fn draw_sheets(&mut self, ui: &mut Ui, bar: Rect) {
+        let Source::Book(book) = &self.source else {
+            return;
+        };
+
+        let theme = ui.theme;
+        let font = ui.font();
+        ui.canvas.fill(bar, theme.panel);
+        ui.canvas.fill(Rect::new(bar.x, bar.y, bar.w, 1), theme.border);
+        let old = ui.canvas.push_clip(bar);
+        let sheets = book.workbook.sheets();
+        let widths: Vec<i32> = sheets
+            .iter()
+            .map(|s| ui.text.width(font, &s.name).ceil() as i32 + ui.px(28.0))
+            .collect();
+        // Start late enough that the active sheet is visible.
+        let end: i32 = (0..=book.sheet)
+            .filter(|i| !sheets[*i].hidden)
+            .map(|i| widths[i])
+            .sum();
+        let mut x = bar.x + ui.px(8.0) - (end + ui.px(16.0) - bar.w).max(0);
+
+        for (i, sheet) in sheets.iter().enumerate().filter(|(_, s)| !s.hidden) {
+            let rect = Rect::new(x, bar.y, widths[i], bar.h);
+            x += widths[i];
+            let active = i == book.sheet;
+            let hovered = ui.hit(
+                rect.intersect(bar),
+                if active { Action::Nothing } else { Action::Sheet(i) },
+                Cursor::Hand,
+            );
+
+            if active {
+                ui.canvas.fill(rect, theme.editor);
+                ui.canvas.fill(
+                    Rect::new(rect.x, rect.bottom() - ui.px(2.0), rect.w, ui.px(2.0)),
+                    theme.accent,
+                );
+            } else if hovered {
+                ui.canvas.fill(rect, theme.hover);
+            }
+
+            ui.label_centered(
+                font,
+                rect,
+                &sheet.name,
+                if active { theme.text } else { theme.muted },
+            );
+        }
+
+        ui.canvas.set_clip(old);
+    }
+
+    fn draw_edit(&mut self, ui: &mut Ui, focused: bool) {
+        let Some(input) = &self.edit else {
+            return;
+        };
+
+        let (row, column) = self.caret;
+        let (frozen_rows, frozen_columns) = self.frozen();
+        let shift_x = if column < frozen_columns {
+            0.0
+        } else {
+            self.scroll.x
+        };
+        let shift_y = if row < frozen_rows { 0.0 } else { self.scroll.y };
+        let x = self.body.x + (self.edge(column) - shift_x) as i32;
+        let y = self.body.y + (row as f64 * self.row_height as f64 - shift_y).round() as i32;
+        let width = ((self.edge(column + 1) - self.edge(column)) as i32).max(ui.px(160.0));
+        let rect = Rect::new(x - 1, y - 1, width + 1, self.row_height + 1);
+        let old = ui.canvas.push_clip(self.body);
+        ui.canvas.fill(rect, ui.theme.input);
+        ui.canvas.frame(rect, ui.theme.accent);
+        let pad = ui.px(6.0);
+        input.draw(
+            ui,
+            Rect::new(rect.x + pad, rect.y, rect.w - 2 * pad, rect.h),
+            "",
+            focused,
+        );
+        ui.canvas.set_clip(old);
+    }
+}
+
+impl Book {
+    /// The part of the sheet that has this row. The parts are in order.
+    fn block(&self, row: u64) -> Option<&RowBlock> {
+        let at = self.blocks.partition_point(|b| (b.rows().1 as u64) < row);
+
+        self.blocks
+            .get(at)
+            .filter(|b| b.rows().0 as u64 <= row)
+            .map(Arc::as_ref)
+    }
+}
+
+fn draw_cell(ui: &mut Ui, font: Font, rect: Rect, cell: &Shown, rows: i32) {
+    let theme = ui.theme;
+    let style = cell.style.unwrap_or_default();
+
+    if style.borders != [false; 4] {
+        let color = mix(theme.editor, theme.text, 130);
+        let sides = [
+            Rect::new(rect.x - 1, rect.y, 1, rect.h),
+            Rect::new(rect.x - 1, rect.y - 1, rect.w + 1, 1),
+            Rect::new(rect.right() - 1, rect.y, 1, rect.h),
+            Rect::new(rect.x - 1, rect.bottom() - 1, rect.w + 1, 1),
+        ];
+
+        for (side, _) in sides.into_iter().zip(style.borders).filter(|(_, on)| *on) {
+            ui.canvas.fill(side, color);
+        }
+    }
+
+    if cell.text.is_empty() {
+        return;
+    }
+
+    let font = if style.bold || style.italic {
+        ui.text
+            .font(Family::Ui, 12.5 * ui.scale, style.bold, style.italic)
+    } else {
+        font
+    };
+    let color = match (style.color, style.fill) {
+        // Black on a dark theme would be invisible without its own background.
+        (Some(color), None) if theme.dark && brightness(color) < 110 => theme.text,
+        (Some(color), None) if !theme.dark && brightness(color) > 230 => theme.text,
+        (Some(color), _) => rgb(color),
+        (None, Some(fill)) => rgb(if brightness(fill) > 130 {
+            0x1E222A
+        } else {
+            0xF2F4F8
+        }),
+        (None, None) => theme.text,
+    };
+    let pad = ui.px(6.0);
+    let mut inner = Rect::new(rect.x + pad, rect.y, rect.w - 2 * pad, rect.h);
+    let old = ui.canvas.push_clip(rect);
+
+    if rows > 1 && style.wrap {
+        let height = (ui.text.height(font) * 1.1) as i32;
+        let lines = wrap(ui, font, &cell.text, inner.w as f32);
+        inner.cut_top(((inner.h - height * lines.len() as i32) / 2).max(0));
+
+        for line in lines {
+            let row = inner.cut_top(height);
+            align(ui, font, row, &line, cell, color);
+        }
+    } else {
+        let line = cell.text.lines().next().unwrap_or("");
+        let width = ui.text.width(font, line);
+
+        // A number that does not fit must not look like a smaller one.
+        if cell.right
+            && width > (rect.w - 4) as f32
+            && matches!(cell.style, Some(s) if s.align == HAlign::General)
+        {
+            let count = (inner.w as f32 / ui.text.width(font, "#")) as usize;
+            ui.label(font, inner, &"#".repeat(count), color);
+        } else {
+            let from = align(ui, font, inner, line, cell, color);
+            let baseline = ui.text.baseline(font, inner.y, inner.h);
+
+            if style.underline {
+                ui.canvas.fill(
+                    Rect::new(from as i32, baseline + ui.px(2.0), width as i32, 1),
+                    color,
+                );
+            }
+
+            if style.strike {
+                ui.canvas.fill(
+                    Rect::new(from as i32, baseline - ui.px(4.0), width as i32, 1),
+                    color,
+                );
+            }
+        }
+    }
+
+    ui.canvas.set_clip(old);
+}
+
+fn align(ui: &mut Ui, font: Font, rect: Rect, text: &str, cell: &Shown, color: u32) -> f32 {
+    let free = rect.w as f32 - ui.text.width(font, text);
+    let shift = if cell.right {
+        free
+    } else if cell.center {
+        (free / 2.0).max(0.0)
+    } else {
+        0.0
+    };
+    let x = rect.x as f32 + shift;
+    let baseline = ui.text.baseline(font, rect.y, rect.h);
+    ui.text.draw(&mut ui.canvas, font, x, baseline, text, color);
+
+    x
+}
+
+pub fn brightness(color: u32) -> u32 {
+    ((color >> 16 & 255) * 30 + (color >> 8 & 255) * 59 + (color & 255) * 11) / 100
+}
+
+fn find_in_blocks(
+    workbook: &Workbook,
+    blocks: &[Arc<RowBlock>],
+    pattern: &Regex,
+    from: CellPos,
+    forward: bool,
+    cancel: &AtomicBool,
+) -> Option<CellPos> {
+    // The first and last match on each side of the caret are enough for both directions.
+    let start = (from.row, from.column);
+    let mut before: Option<CellPos> = None;
+    let mut after: Option<CellPos> = None;
+
+    for block in blocks {
+        if cancel.load(Ordering::Relaxed) {
+            return None;
+        }
+
+        let (first, last) = block.rows();
+
+        for row in first..=last {
+            workbook.for_each_cell(block, row, &mut |column, cell| {
+                let at = (row as u64, column as usize);
+                let side = if at < start { &mut before } else { &mut after };
+
+                // Forward wants the first match of a side, backward the last one.
+                if at == start || (forward && side.is_some()) || !pattern.is_match(&workbook.format(&cell)) {
+                    return;
+                }
+
+                *side = Some(CellPos {
+                    row: at.0,
+                    column: at.1,
+                });
+            });
+
+            if forward && after.is_some() {
+                return after;
+            }
+        }
+    }
+
+    if forward {
+        after.or(before)
+    } else {
+        before.or(after)
+    }
+}
+
+/// 1234567 becomes "1,234,567".
+pub fn group(number: u64) -> String {
+    let digits = number.to_string();
+    let mut text = String::new();
+
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            text.push(',');
+        }
+
+        text.push(c);
+    }
+
+    text
+}
+
+fn trim_number(number: f64) -> String {
+    let text = format!("{number:.4}");
+
+    text.trim_end_matches('0').trim_end_matches('.').to_owned()
+}
+
+fn loading(progress: f32) -> String {
+    if progress >= 1.0 {
+        String::new()
+    } else {
+        format!("Loading {}%", (progress * 100.0) as u32)
+    }
+}

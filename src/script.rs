@@ -1,0 +1,242 @@
+//! Runs the real program without a window, for tests and screenshots. Each line of the script is
+//! one step: `open path`, `key ctrl+p`, `type text`, `click x y [ctrl]`, `shot file.bmp`, ...
+
+use crate::app::App;
+use crate::settings::Settings;
+use crate::ui::Mods;
+use crate::win::Window;
+use anyhow::{Context, Result, bail};
+use std::path::Path;
+use std::time::{Duration, Instant};
+use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
+use windows::Win32::UI::Input::KeyboardAndMouse::*;
+
+pub fn run(script: &Path) -> Result<()> {
+    let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    let mut app = App::new(
+        Window::none(),
+        Settings {
+            theme: "dark".into(),
+            ..Settings::default()
+        },
+        1.25,
+    )?;
+    app.resize(1500, 940);
+    let folder = script.parent().unwrap_or(Path::new("."));
+
+    for line in std::fs::read_to_string(script)?
+        .lines()
+        .filter(|l| !l.trim().is_empty() && !l.starts_with('#'))
+    {
+        step(&mut app, line, folder).with_context(|| format!("in the step: {line}"))?;
+    }
+
+    Ok(())
+}
+
+fn step(app: &mut App, line: &str, folder: &Path) -> Result<()> {
+    let (word, rest) = line.split_once(' ').unwrap_or((line, ""));
+
+    match word {
+        "open" => app.open(Path::new(rest), None),
+        "folder" => app.open_folder(Path::new(rest)),
+        "theme" => {
+            app.settings.theme = rest.into();
+            app.apply_theme();
+        }
+        "size" => {
+            let (w, h) = pair(rest)?;
+            app.resize(w, h);
+        }
+        "scale" => app.set_scale(rest.parse()?),
+        "key" => {
+            let (key, mods) = parse_key(rest)?;
+            app.key(key, mods);
+        }
+        "type" => {
+            for c in rest.replace("\\s", " ").chars() {
+                app.text_input(&c.to_string());
+            }
+        }
+        "paste" => {
+            app.window
+                .set_clipboard(&rest.replace("\\n", "\n").replace("\\t", "\t"));
+            app.run(crate::app::Cmd::Paste);
+        }
+        "move" | "click" | "down" | "up" => {
+            let parts: Vec<&str> = rest.split(' ').collect();
+            let (x, y) = pair(rest)?;
+            let has = |name: &str| parts.contains(&name);
+            let mods = Mods {
+                ctrl: has("ctrl"),
+                shift: has("shift"),
+                alt: has("alt"),
+            };
+            app.mouse_move(x, y, mods);
+
+            if word == "click" || word == "down" {
+                app.mouse_down(x, y, if has("double") { 2 } else { 1 }, mods);
+            }
+
+            if word == "click" || word == "up" {
+                app.mouse_up(x, y);
+            }
+        }
+        "wheel" => app.wheel(0.0, rest.parse()?, Mods::default(), false),
+        "wait" => settle(app, Duration::from_millis(rest.parse()?)),
+        "settle" => settle(app, Duration::from_millis(250)),
+        "expect" => {
+            let editor = app.editor().context("no editor is open")?;
+            let text = editor.buffer.text().replace("\r\n", "\n");
+            let wanted = rest.replace("\\n", "\n");
+
+            if text != wanted {
+                bail!("the text is {text:?}");
+            }
+        }
+        "expect-title" => {
+            let title = app.tab().map(|t| t.title.clone()).unwrap_or_default();
+
+            if title != rest {
+                bail!("the active tab is {title:?}");
+            }
+        }
+        "expect-line" => {
+            let editor = app.editor().context("no editor is open")?;
+            let line = editor.buffer.line_of(editor.buffer.primary().head) + 1;
+
+            if line != rest.parse::<usize>()? {
+                bail!("the caret is on line {line}");
+            }
+        }
+        "expect-tabs" => {
+            if app.tabs.len() != rest.parse::<usize>()? {
+                bail!("{} tabs are open", app.tabs.len());
+            }
+        }
+        "expect-clipboard" => {
+            let text = app
+                .window
+                .clipboard()
+                .unwrap_or_default()
+                .replace("\r\n", "\\n")
+                .replace('\t', "\\t");
+
+            if text != rest {
+                bail!("the clipboard has {text:?}");
+            }
+        }
+        "expect-toast" => {
+            let text = app.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
+
+            if text != rest {
+                bail!("the message is {text:?}");
+            }
+        }
+        "time" => {
+            // The time of full frames, without the first one that fills the caches.
+            app.draw(app.ui.canvas.bounds());
+            let started = Instant::now();
+            const FRAMES: u32 = 100;
+
+            for _ in 0..FRAMES {
+                app.draw(app.ui.canvas.bounds());
+            }
+
+            println!(
+                "{rest}: {:.2} ms per frame",
+                started.elapsed().as_secs_f64() * 1000.0 / FRAMES as f64
+            );
+        }
+        "shot" => {
+            settle(app, Duration::from_millis(0));
+            write_bitmap(app, &folder.join(rest))?;
+        }
+        _ => bail!("unknown step"),
+    }
+
+    app.receive();
+    app.draw(app.ui.canvas.bounds());
+
+    Ok(())
+}
+
+/// Lets background work and animations finish.
+fn settle(app: &mut App, time: Duration) {
+    let end = Instant::now() + time;
+
+    loop {
+        app.receive();
+        app.draw(app.ui.canvas.bounds());
+
+        if Instant::now() >= end && !app.ui.animating {
+            return;
+        }
+
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn pair(text: &str) -> Result<(i32, i32)> {
+    let mut parts = text.split(' ');
+    let mut next = || {
+        parts
+            .next()
+            .context("a number is missing")?
+            .parse::<i32>()
+            .context("not a number")
+    };
+
+    Ok((next()?, next()?))
+}
+
+fn parse_key(text: &str) -> Result<(VIRTUAL_KEY, Mods)> {
+    let mut mods = Mods::default();
+    let mut key = VK_ESCAPE;
+
+    for part in text.split('+') {
+        match part {
+            "ctrl" => mods.ctrl = true,
+            "shift" => mods.shift = true,
+            "alt" => mods.alt = true,
+            "enter" => key = VK_RETURN,
+            "tab" => key = VK_TAB,
+            "esc" => key = VK_ESCAPE,
+            "back" => key = VK_BACK,
+            "del" => key = VK_DELETE,
+            "up" => key = VK_UP,
+            "down" => key = VK_DOWN,
+            "left" => key = VK_LEFT,
+            "right" => key = VK_RIGHT,
+            "home" => key = VK_HOME,
+            "end" => key = VK_END,
+            "pgdn" => key = VK_NEXT,
+            "/" => key = VK_OEM_2,
+            f if f.len() > 1 && f.starts_with('f') => key = VIRTUAL_KEY(VK_F1.0 + f[1..].parse::<u16>()? - 1),
+            c if c.len() == 1 => key = VIRTUAL_KEY(c.to_ascii_uppercase().as_bytes()[0] as u16),
+            _ => bail!("unknown key {part}"),
+        }
+    }
+
+    Ok((key, mods))
+}
+
+fn write_bitmap(app: &App, path: &Path) -> Result<()> {
+    let bounds = app.ui.canvas.bounds();
+    let size = bounds.w as u32 * bounds.h as u32 * 4;
+    let mut data = Vec::with_capacity(size as usize + 54);
+    data.extend_from_slice(b"BM");
+    data.extend((size + 54).to_le_bytes());
+    data.extend([0; 4]);
+    data.extend(54u32.to_le_bytes());
+    data.extend(40u32.to_le_bytes());
+    data.extend(bounds.w.to_le_bytes());
+    data.extend((-bounds.h).to_le_bytes());
+    data.extend(1u16.to_le_bytes());
+    data.extend(32u16.to_le_bytes());
+    data.extend([0; 24]);
+    data.extend(app.ui.canvas.pixels().iter().flat_map(|p| p.to_le_bytes()));
+    std::fs::write(path, data)?;
+
+    Ok(())
+}
