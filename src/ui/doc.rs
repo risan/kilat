@@ -4,6 +4,7 @@ use super::{Cursor, Mods, Scroll, Ui};
 use crate::app::{Action, ScrollId};
 use crate::text::{Family, Font};
 use kilat_core::canvas::{Image, Rect, rgb, with_alpha};
+use kilat_core::office::breaks;
 use kilat_core::office::word::{Align, Block, Document, Inline, Paragraph, Table, TextStyle};
 use regex::Regex;
 use std::ops::Range;
@@ -12,7 +13,10 @@ use std::sync::Arc;
 const PAPER: u32 = rgb(0xFFFFFF);
 const INK: u32 = rgb(0x1F2329);
 const LINK: u32 = rgb(0x1F5FBF);
-const MAX_IMAGES: usize = 16;
+/// Of the pictures that are kept in memory. No screen shows more at once.
+const MAX_PIXELS: usize = 16 << 20;
+/// Words in a document; more would take too much memory. It is about 8000 pages.
+const MAX_CHUNKS: usize = 4_000_000;
 
 /// Text with one style on one line. Positions are in pixels from the top left of the page.
 struct Piece {
@@ -51,8 +55,12 @@ pub struct DocView {
     links: Vec<Arc<str>>,
     height: f32,
     tallest: f32,
-    laid_out_for: (f32, i32),
-    images: Vec<(usize, i32, Option<Image>)>,
+    /// The scale, the width of the text and the generation of the fonts.
+    laid_out_for: (f32, i32, u32),
+    /// Too long to show completely.
+    cut: bool,
+    /// Decoded pictures, by their number and size.
+    images: Vec<(usize, (i32, i32), Option<Image>)>,
     pub scroll: Scroll,
     page: (i32, i32),
     selection: (usize, usize),
@@ -92,7 +100,8 @@ impl DocView {
             links: Vec::new(),
             height: 0.0,
             tallest: 0.0,
-            laid_out_for: (0.0, 0),
+            laid_out_for: (0.0, 0, 0),
+            cut: false,
             images: Vec::new(),
             scroll: Scroll::default(),
             page: (0, 0),
@@ -102,11 +111,17 @@ impl DocView {
     }
 
     pub fn status(&self) -> String {
+        if self.cut {
+            return "Word document, read-only, too long to show completely".to_owned();
+        }
+
         "Word document, read-only".to_owned()
     }
 
     fn layout(&mut self, ui: &mut Ui, width: i32) {
-        if self.laid_out_for == (ui.scale, width) {
+        let key = (ui.scale, width, ui.text.generation);
+
+        if self.laid_out_for == key {
             return;
         }
 
@@ -115,7 +130,7 @@ impl DocView {
         } else {
             0.0
         };
-        self.laid_out_for = (ui.scale, width);
+        self.laid_out_for = key;
         self.text.clear();
         self.lines.clear();
         self.pieces.clear();
@@ -126,10 +141,18 @@ impl DocView {
             ui,
             view: self,
             pt: 0.0,
+            chunks_left: MAX_CHUNKS,
         };
         layout.pt = layout.ui.scale * 96.0 / 72.0;
         let bottom = layout.blocks(&blocks, 0.0, 0.0, width as f32);
+        self.cut = layout.chunks_left == 0;
         self.doc.blocks = blocks;
+
+        // The text now ends somewhere else.
+        if self.cut {
+            self.selection = (0, 0);
+        }
+
         self.height = bottom;
         self.tallest = self.lines.iter().map(|l| l.height).fold(0.0, f32::max);
         // Cells of a table row are laid out one after the other, but drawing goes from top to bottom.
@@ -256,18 +279,19 @@ impl DocView {
     }
 
     fn draw_image(&mut self, ui: &mut Ui, image: usize, at: (i32, i32), size: (i32, i32)) {
-        let known = self.images.iter().position(|i| i.0 == image && i.1 == size.0);
+        let known = self.images.iter().position(|i| (i.0, i.1) == (image, size));
         let index = known.unwrap_or_else(|| {
-            if self.images.len() >= MAX_IMAGES {
-                self.images.remove(0);
-            }
-
             let decoded = self
                 .doc
                 .images
                 .get(image)
                 .and_then(|b| crate::win::decode_image(b, size.0, size.1));
-            self.images.push((image, size.0, decoded));
+            self.images.push((image, size, decoded));
+
+            while self.images.len() > 1 && self.image_pixels() > MAX_PIXELS {
+                self.images.remove(0);
+            }
+
             self.images.len() - 1
         });
 
@@ -277,6 +301,11 @@ impl DocView {
                 .canvas
                 .frame(Rect::new(at.0, at.1, size.0, size.1), rgb(0xC8CCD4)),
         }
+    }
+
+    fn image_pixels(&self) -> usize {
+        let images = self.images.iter().filter_map(|i| i.2.as_ref());
+        images.map(|i| i.pixels.len()).sum()
     }
 
     // ---- Selection
@@ -323,8 +352,16 @@ impl DocView {
         (best.1, best.2)
     }
 
+    /// The mouse can move between a change of the fonts and the next frame.
+    fn renew_fonts(&mut self, ui: &mut Ui) {
+        if self.laid_out_for.2 != ui.text.generation {
+            self.layout(ui, self.laid_out_for.1);
+        }
+    }
+
     /// Starts a selection. Returns the link when the user Ctrl+clicks one.
     pub fn mouse_down(&mut self, ui: &mut Ui, x: i32, y: i32, clicks: u32, mods: Mods) -> Option<String> {
+        self.renew_fonts(ui);
         let (offset, piece) = self.offset_at(ui, x, y);
 
         if mods.ctrl
@@ -361,6 +398,7 @@ impl DocView {
     }
 
     pub fn mouse_drag(&mut self, ui: &mut Ui, x: i32, y: i32) {
+        self.renew_fonts(ui);
         self.selection.1 = self.offset_at(ui, x, y).0;
     }
 
@@ -409,6 +447,7 @@ struct Layout<'a> {
     view: &'a mut DocView,
     /// Pixels per point.
     pt: f32,
+    chunks_left: usize,
 }
 
 impl Layout<'_> {
@@ -418,6 +457,10 @@ impl Layout<'_> {
         let mut space = 0.0;
 
         for block in blocks {
+            if self.chunks_left == 0 {
+                break;
+            }
+
             match block {
                 Block::Paragraph(p) => {
                     // The larger one of two distances counts, as in Word's HTML-like styles.
@@ -466,30 +509,45 @@ impl Layout<'_> {
         text: &str,
         style: &TextStyle,
         link: u32,
-        can_break: bool,
+        (can_break, room): (bool, f32),
         chunks: &mut Vec<Chunk>,
     ) {
         let font = self.font(style);
         let mut can_break = can_break;
 
-        for word in text.split_inclusive([' ', '-', '\u{2013}', '\u{2014}']) {
-            let start = self.view.text.len() as u32;
-            self.view.text.push_str(word);
-            chunks.push(Chunk {
-                text: start..start + word.len() as u32,
-                width: self.ui.text.width(font, word),
-                solid: self.ui.text.width(font, word.trim_end_matches(' ')),
-                style: *style,
-                font,
-                link,
-                can_break,
-                kind: ChunkKind::Text,
-            });
-            can_break = true;
+        for word in breaks::parts(text) {
+            let solid = self.ui.text.width(font, word.trim_end_matches(' '));
+            let pieces = if solid > room {
+                breaks::split_to_width(word, room, |letter| self.ui.text.width(font, letter))
+            } else {
+                vec![word]
+            };
+
+            for piece in pieces {
+                if self.chunks_left == 0 {
+                    return;
+                }
+
+                self.chunks_left -= 1;
+                let start = self.view.text.len() as u32;
+                self.view.text.push_str(piece);
+                chunks.push(Chunk {
+                    text: start..start + piece.len() as u32,
+                    width: self.ui.text.width(font, piece),
+                    solid: self.ui.text.width(font, piece.trim_end_matches(' ')),
+                    style: *style,
+                    font,
+                    link,
+                    can_break,
+                    kind: ChunkKind::Text,
+                });
+                can_break = true;
+            }
         }
     }
 
-    fn chunks(&mut self, p: &Paragraph) -> Vec<Chunk> {
+    /// `room` is the width of the narrowest line.
+    fn chunks(&mut self, p: &Paragraph, room: f32) -> Vec<Chunk> {
         let mut chunks: Vec<Chunk> = Vec::new();
 
         for inline in &p.content {
@@ -507,7 +565,7 @@ impl Layout<'_> {
                     };
                     // Two styles inside one word must stay together.
                     let after_blank = self.view.text.ends_with([' ', '\n', '\t']) || chunks.is_empty();
-                    self.text_chunks(text, style, link, after_blank, &mut chunks);
+                    self.text_chunks(text, style, link, (after_blank, room), &mut chunks);
                 }
                 Inline::Tab | Inline::LineBreak => {
                     let start = self.view.text.len() as u32;
@@ -584,7 +642,8 @@ impl Layout<'_> {
         }
 
         let marker_pieces = p.marker.is_some() as u32;
-        let chunks = self.chunks(p);
+        let room = (right - left - first_indent.max(0.0)).max(20.0);
+        let chunks = self.chunks(p, room);
         let mut from = 0;
         let mut first = true;
 
@@ -633,10 +692,10 @@ impl Layout<'_> {
             }
 
             if x + chunk.solid > room && at > from {
-                // Go back to the last place where the line may end.
-                while at > from + 1 && !chunks[at].can_break {
-                    at -= 1;
-                    placed.pop();
+                // Go back to the last place where the line may end, if there is one.
+                if let Some(end) = (from + 1..=at).rev().find(|i| chunks[*i].can_break) {
+                    placed.truncate(end - from);
+                    at = end;
                 }
 
                 break;
@@ -878,5 +937,136 @@ impl Layout<'_> {
         }
 
         y
+    }
+}
+
+#[cfg(test)]
+pub mod tests {
+    use super::*;
+    use crate::text::TextEngine;
+    use kilat_core::canvas::Canvas;
+    use kilat_core::office::word::{self, TableCell};
+    use std::path::{Path, PathBuf};
+
+    pub fn fixture(name: &str) -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/office")
+            .join(name)
+    }
+
+    pub fn ui(width: i32, height: i32) -> Ui {
+        let _ = unsafe {
+            use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
+            CoInitializeEx(None, COINIT_MULTITHREADED)
+        };
+        let mut canvas = Canvas::default();
+        canvas.resize(width, height);
+        canvas.set_band(0, height);
+
+        Ui {
+            canvas,
+            text: TextEngine::new().unwrap(),
+            theme: &crate::theme::DARK,
+            scale: 1.0,
+            code_size: 14.0,
+            hits: Vec::new(),
+            mouse: (0, 0),
+            hover: false,
+            caret_on: false,
+            focused: false,
+            caret_rect: Rect::default(),
+            animating: false,
+            now: std::time::Instant::now(),
+        }
+    }
+
+    fn paragraph(content: Vec<Inline>) -> Block {
+        Block::Paragraph(Paragraph {
+            content,
+            line_spacing: 1.0,
+            ..Paragraph::default()
+        })
+    }
+
+    fn text(text: &str) -> Block {
+        paragraph(vec![Inline::Text {
+            text: text.to_owned(),
+            style: TextStyle::default(),
+            link: None,
+        }])
+    }
+
+    fn view(blocks: Vec<Block>, images: Vec<Arc<[u8]>>) -> DocView {
+        DocView::new(Document {
+            blocks,
+            images,
+            text_width: 300.0,
+            warning: None,
+        })
+    }
+
+    #[test]
+    fn long_words_stay_inside_the_page_and_its_cells() {
+        let mut ui = ui(800, 600);
+        let long = format!("https://example.com/{}", "path".repeat(60));
+        let ideographs = "日本語の文章".repeat(40);
+        let cell = TableCell {
+            blocks: vec![text(&long)],
+            col_span: 1,
+            ..TableCell::default()
+        };
+        let table = Block::Table(Table {
+            columns: vec![100.0, 200.0],
+            rows: vec![vec![cell.clone(), cell]],
+            borders: true,
+        });
+        let mut view = view(vec![text(&long), text(&ideographs), table], Vec::new());
+        view.draw(&mut ui, Rect::new(0, 0, 800, 600));
+        let width = view.laid_out_for.1 as f32;
+        let cell_end = width / 3.0;
+        assert!(view.pieces.iter().all(|p| p.x + p.width <= width + 1.0));
+        assert!(
+            view.pieces
+                .iter()
+                .all(|p| p.x >= cell_end || p.x < 5.0 || p.x + p.width <= cell_end)
+        );
+        assert!(view.lines.len() > 10);
+        assert!(view.text.starts_with(&long) && view.text.contains(&ideographs));
+    }
+
+    #[test]
+    fn new_fonts_give_a_new_layout() {
+        let mut ui = ui(800, 600);
+        let mut view = view(vec![text("some words")], Vec::new());
+        ui.code_font();
+        ui.small_font();
+        view.draw(&mut ui, Rect::new(0, 0, 800, 600));
+        ui.text.clear();
+        view.mouse_down(&mut ui, 300, 100, 1, Mods::default());
+        ui.text.clear();
+        view.draw(&mut ui, Rect::new(0, 0, 800, 600));
+        let size = TextStyle::default().size * 96.0 / 72.0;
+        assert!(view.pieces[0].font == ui.text.font(Family::Ui, size, false, false));
+    }
+
+    #[test]
+    fn one_image_can_have_two_heights() {
+        let mut ui = ui(800, 600);
+        let images = word::open(&fixture("sample.docx")).unwrap().images;
+        let image = |height| {
+            paragraph(vec![Inline::Image {
+                image: 0,
+                width: 60.0,
+                height,
+            }])
+        };
+        let mut view = view(vec![image(30.0), image(90.0)], images);
+        view.draw(&mut ui, Rect::new(0, 0, 800, 600));
+        let sizes: Vec<_> = view
+            .images
+            .iter()
+            .map(|i| i.2.as_ref().map(|i| (i.width, i.height)))
+            .collect();
+        assert_eq!(sizes, [Some((80, 40)), Some((80, 120))]);
     }
 }

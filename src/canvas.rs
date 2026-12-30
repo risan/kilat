@@ -370,6 +370,10 @@ impl Canvas {
     pub fn image(&mut self, x: i32, y: i32, image: &Image) {
         let r = Rect::new(x, y, image.width, image.height).intersect(self.clip);
 
+        if r.is_empty() {
+            return;
+        }
+
         for row in r.y..r.bottom() {
             let from = ((row - y) * image.width + r.x - x) as usize;
             let source = &image.pixels[from..from + r.w as usize];
@@ -658,6 +662,23 @@ mod tests {
             rgb(0xFFFFFF),
         );
         assert_eq!((at(&c, 10, 5), at(&c, 5, 5), at(&c, 5, 12)), (255, 255, 255));
+    }
+
+    #[test]
+    fn an_image_outside_the_clip_draws_nothing() {
+        let image = Image {
+            width: 4,
+            height: 3,
+            pixels: vec![rgb(0xFFFFFF); 12],
+        };
+        let mut c = canvas();
+        c.push_clip(Rect::new(10, 0, 5, 30));
+        c.image(2, 2, &image);
+        c.image(20, 2, &image);
+        c.image(10, 40, &image);
+        assert!(c.pixels().iter().all(|p| p & 0xFFFFFF == 0));
+        c.image(8, 2, &image);
+        assert_eq!((at(&c, 9, 2), at(&c, 10, 2), at(&c, 12, 2)), (0, 255, 0));
     }
 
     #[test]

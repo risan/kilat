@@ -2,90 +2,110 @@
 
 use super::Ui;
 use crate::text::Font;
-use kilat_core::canvas::{Rect, mix, rgb};
-use kilat_core::office::sheet::{Chart, ChartKind, Grouping, LegendPos, Plot, Series, format_number};
+use kilat_core::canvas::{Canvas, Image, Rect, mix, rgb};
+use kilat_core::office::plot::{self, Axis, ChartView, Spot};
+use kilat_core::office::sheet::{Anchor, Chart, ChartEnd, ChartKind, Grouping, LegendPos, Plot, Series};
+use std::collections::HashSet;
 use std::f32::consts::{FRAC_PI_2, TAU};
+
+/// A larger picture than a whole screen is not kept.
+const MAX_PIXELS: i64 = 8 << 20;
 
 /// The colours of Office, for series without their own.
 const COLORS: [u32; 8] = [
     0x4E8EE0, 0xED7D31, 0x8A97A8, 0xF2B632, 0x5BB0C9, 0x6BB05A, 0xB06AB3, 0xD05A6E,
 ];
 
-struct Axis {
-    low: f64,
-    high: f64,
-    step: f64,
-}
-
-impl Axis {
-    /// Round steps around the values. Bars and areas always start at zero.
-    fn new(low: f64, high: f64, from_zero: bool) -> Self {
-        let (mut low, mut high) = (low, high);
-
-        if from_zero || (low > 0.0 && low < high * 0.84) || low == high {
-            low = low.min(0.0);
-            high = high.max(0.0);
-        }
-
-        if low == high {
-            high = low + 1.0;
-        }
-
-        let raw = (high - low) / 5.0;
-        let power = 10f64.powf(raw.log10().floor());
-        let step = [1.0, 2.0, 2.5, 5.0, 10.0]
-            .into_iter()
-            .map(|m| m * power)
-            .find(|s| *s >= raw)
-            .unwrap_or(raw);
-
-        Self {
-            low: (low / step).floor() * step,
-            high: (high / step).ceil() * step,
-            step,
-        }
-    }
-
-    fn part(&self, value: f64) -> f32 {
-        ((value - self.low) / (self.high - self.low)).clamp(0.0, 1.0) as f32
-    }
-
-    fn ticks(&self) -> Vec<f64> {
-        let count = ((self.high - self.low) / self.step).round() as usize;
-
-        (0..=count.min(50))
-            .map(|i| self.low + i as f64 * self.step)
-            .collect()
-    }
-}
-
 fn series_color(series: &Series, index: usize) -> u32 {
     rgb(series.color.unwrap_or(COLORS[index % COLORS.len()]))
 }
 
 fn point_color(series: &Series, point: usize) -> u32 {
-    let own = series
-        .point_colors
-        .iter()
-        .find(|p| p.0 == point as u32)
-        .map(|p| p.1);
-
-    rgb(own.unwrap_or(COLORS[point % COLORS.len()]))
+    rgb(plot::point_color(series, point as u32).unwrap_or(COLORS[point % COLORS.len()]))
 }
 
-pub fn draw(ui: &mut Ui, rect: Rect, chart: &Chart) {
-    let theme = ui.theme;
-    let radius = 6.0 * ui.scale;
-    ui.canvas.fill_round(rect, radius, theme.popup);
-    ui.canvas.stroke_round(rect, radius, 1.0, theme.border);
+/// A chart with its picture. The window is drawn in bands, so without the picture each frame would
+/// draw the whole chart many times.
+pub struct ChartBox {
+    pub from: Anchor,
+    pub to: ChartEnd,
+    view: ChartView,
+    /// The scale and the theme of the picture, and the picture itself.
+    picture: Option<(f32, bool, Image)>,
+}
 
-    if rect.w < ui.px(60.0) || rect.h < ui.px(50.0) {
-        return;
+impl ChartBox {
+    pub fn new(chart: Chart) -> Self {
+        Self {
+            from: chart.from,
+            to: chart.to,
+            view: ChartView::new(chart),
+            picture: None,
+        }
     }
 
-    let old = ui.canvas.push_clip(rect);
+    /// Frees the picture of a chart that is out of sight.
+    pub fn forget_picture(&mut self) {
+        self.picture = None;
+    }
+
+    #[cfg(test)]
+    pub fn has_picture(&self) -> bool {
+        self.picture.is_some()
+    }
+
+    pub fn draw(&mut self, ui: &mut Ui, rect: Rect) {
+        let theme = ui.theme;
+        let radius = 6.0 * ui.scale;
+        // Two filled boxes are much faster than a large frame, which looks at every pixel inside it.
+        ui.canvas.fill_round(rect, radius, theme.border);
+        ui.canvas.fill_round(rect.inset(1), radius - 1.0, theme.popup);
+
+        if rect.w < ui.px(60.0) || rect.h < ui.px(50.0) {
+            return;
+        }
+
+        // Inside the round corners.
+        let inner = rect.inset(ui.px(3.0));
+
+        if inner.w as i64 * inner.h as i64 > MAX_PIXELS {
+            let old = ui.canvas.push_clip(inner);
+            draw(ui, inner, &self.view);
+            ui.canvas.set_clip(old);
+            return;
+        }
+
+        let fits = |p: &&(f32, bool, Image)| {
+            (p.0, p.1, p.2.width, p.2.height) == (ui.scale, theme.dark, inner.w, inner.h)
+        };
+
+        if self.picture.as_ref().filter(fits).is_none() {
+            let mut canvas = Canvas::default();
+            canvas.resize(inner.w, inner.h);
+            canvas.set_band(0, inner.h);
+            canvas.fill(canvas.bounds(), theme.popup);
+            std::mem::swap(&mut ui.canvas, &mut canvas);
+            draw(ui, Rect::new(0, 0, inner.w, inner.h), &self.view);
+            std::mem::swap(&mut ui.canvas, &mut canvas);
+            let image = Image {
+                width: inner.w,
+                height: inner.h,
+                pixels: canvas.pixels().to_vec(),
+            };
+            self.picture = Some((ui.scale, theme.dark, image));
+        }
+
+        if let Some((.., image)) = &self.picture {
+            ui.canvas.image(inner.x, inner.y, image);
+        }
+    }
+}
+
+fn draw(ui: &mut Ui, rect: Rect, view: &ChartView) {
+    let theme = ui.theme;
+    let chart = &view.chart;
     let (font, bold) = (ui.small_font(), ui.bold_font());
-    let mut area = rect.inset(ui.px(12.0));
+    let mut area = rect.inset(ui.px(9.0));
 
     if !chart.title.is_empty() {
         let title = area.cut_top(ui.px(24.0));
@@ -105,10 +125,8 @@ pub fn draw(ui: &mut Ui, rect: Rect, chart: &Chart) {
     if round {
         draw_pie(ui, area, &chart.plots[0], font);
     } else {
-        draw_axes_chart(ui, area, chart, font);
+        draw_axes_chart(ui, area, view, font);
     }
-
-    ui.canvas.set_clip(old);
 }
 
 fn draw_legend(ui: &mut Ui, area: &mut Rect, chart: &Chart, position: LegendPos, round: bool, font: Font) {
@@ -178,15 +196,36 @@ fn legend_entry(ui: &mut Ui, rect: Rect, name: &str, color: u32, font: Font, tex
     ui.label(font, rest, name, text);
 }
 
+/// A pie shows its first series, a doughnut has a ring for each one, the first one inside.
 fn draw_pie(ui: &mut Ui, area: Rect, plot: &Plot, font: Font) {
-    let Some(series) = plot.series.first() else {
-        return;
-    };
-
-    let total: f64 = series.values.iter().flatten().filter(|v| **v > 0.0).sum();
     let radius = area.w.min(area.h) as f32 / 2.0 - ui.px(6.0) as f32;
 
-    if total <= 0.0 || radius < 5.0 {
+    if radius < 5.0 {
+        return;
+    }
+
+    if plot.kind == ChartKind::Pie {
+        if let Some(series) = plot.series.first() {
+            draw_ring(ui, area, series, (0.0, radius), font);
+        }
+
+        return;
+    }
+
+    let hole = radius * 0.55;
+    let thick = (radius - hole) / plot.series.len().max(1) as f32;
+
+    for (i, series) in plot.series.iter().enumerate() {
+        let inside = hole + i as f32 * thick;
+        draw_ring(ui, area, series, (inside, inside + thick), font);
+    }
+}
+
+fn draw_ring(ui: &mut Ui, area: Rect, series: &Series, (hole, radius): (f32, f32), font: Font) {
+    let size = |value: &Option<f64>| value.filter(|v| v.is_finite() && *v > 0.0).unwrap_or(0.0);
+    let total: f64 = series.values.iter().map(size).sum();
+
+    if total <= 0.0 {
         return;
     }
 
@@ -194,16 +233,17 @@ fn draw_pie(ui: &mut Ui, area: Rect, plot: &Plot, font: Font) {
         area.x as f32 + area.w as f32 / 2.0,
         area.y as f32 + area.h as f32 / 2.0,
     );
-    let hole = if plot.kind == ChartKind::Doughnut {
-        radius * 0.55
-    } else {
-        0.0
-    };
     let mut angle = -FRAC_PI_2;
     let point = |angle: f32, r: f32| (center.0 + angle.cos() * r, center.1 + angle.sin() * r);
+    let gap = ui.theme.popup;
 
     for (i, value) in series.values.iter().enumerate() {
-        let part = (value.unwrap_or(0.0).max(0.0) / total) as f32;
+        let part = (size(value) / total) as f32;
+
+        if part <= 0.0 {
+            continue;
+        }
+
         let end = angle + part * TAU;
         let steps = ((end - angle) * radius / 3.0).ceil().clamp(2.0, 400.0) as usize;
         let arc =
@@ -216,17 +256,22 @@ fn draw_pie(ui: &mut Ui, area: Rect, plot: &Plot, font: Font) {
             shape.push(center);
         }
 
-        if part > 0.0 {
-            ui.canvas
-                .polygons(std::slice::from_ref(&shape), point_color(series, i));
-            let edges = [point(angle, hole), point(angle, radius)];
-            let gap = ui.theme.popup;
-            ui.canvas.polyline(&edges, 1.5 * ui.scale, gap);
+        ui.canvas.polygons(&[shape], point_color(series, i));
+        let edges = [point(angle, hole), point(angle, radius)];
+        ui.canvas.polyline(&edges, 1.5 * ui.scale, gap);
+
+        if hole > 0.0 {
+            let inside: Vec<_> = arc(hole).collect();
+            ui.canvas.polyline(&inside, 1.5 * ui.scale, gap);
         }
 
         if part > 0.04 {
-            let middle = (angle + end) / 2.0;
-            let at = point(middle, if hole > 0.0 { radius * 0.78 } else { radius * 0.68 });
+            let middle = if hole > 0.0 {
+                (hole + radius) / 2.0
+            } else {
+                radius * 0.68
+            };
+            let at = point((angle + end) / 2.0, middle);
             let size = ui.px(50.0);
             let label = Rect::new(at.0 as i32 - size / 2, at.1 as i32 - size / 4, size, size / 2);
             ui.label_centered(font, label, &format!("{:.0}%", part * 100.0), 0xFFFFFFFF);
@@ -236,64 +281,31 @@ fn draw_pie(ui: &mut Ui, area: Rect, plot: &Plot, font: Font) {
     }
 }
 
-/// The value of a point after stacking: where its bar starts and ends.
-fn stacked(plot: &Plot, series: usize, point: usize) -> Option<(f64, f64)> {
-    let value = plot.series[series].values.get(point).copied().flatten()?;
-
-    if plot.grouping == Grouping::Clustered {
-        return Some((0.0, value));
-    }
-
-    // Positive and negative values pile up on their own side of zero.
-    let same_side = |v: &f64| (*v >= 0.0) == (value >= 0.0);
-    let at = |s: &Series| s.values.get(point).copied().flatten();
-    let below: f64 = plot.series[..series]
-        .iter()
-        .filter_map(at)
-        .filter(same_side)
-        .sum();
-
-    if plot.grouping == Grouping::PercentStacked {
-        let total: f64 = plot.series.iter().filter_map(at).map(f64::abs).sum();
-        let total = if total == 0.0 { 1.0 } else { total };
-
-        return Some((below / total, (below + value) / total));
-    }
-
-    Some((below, below + value))
+/// Where the points of a chart are on the screen.
+struct Frame {
+    area: Rect,
+    /// The room for one category.
+    slot: f32,
+    /// The bars go to the right, and the categories upwards.
+    horizontal: bool,
 }
 
-fn value_axis(plots: &[&Plot]) -> Axis {
-    let (mut low, mut high) = (f64::MAX, f64::MIN);
-    let mut from_zero = false;
+impl Frame {
+    /// `place` counts categories; `part` goes from 0 to 1 along the value axis.
+    fn at(&self, place: f32, part: f32) -> (f32, f32) {
+        let (left, bottom) = (self.area.x as f32, self.area.bottom() as f32);
 
-    for plot in plots {
-        from_zero |= matches!(plot.kind, ChartKind::Column | ChartKind::Bar | ChartKind::Area);
-
-        for series in 0..plot.series.len() {
-            for point in 0..plot.series[series].values.len() {
-                if let Some((from, to)) = stacked(plot, series, point).filter(|v| v.1.is_finite()) {
-                    let from = if plot.grouping == Grouping::Clustered {
-                        to
-                    } else {
-                        from
-                    };
-                    low = low.min(from).min(to);
-                    high = high.max(from).max(to);
-                }
-            }
+        if self.horizontal {
+            (left + part * self.area.w as f32, bottom - place * self.slot)
+        } else {
+            (left + place * self.slot, bottom - part * self.area.h as f32)
         }
     }
-
-    if low > high {
-        return Axis::new(0.0, 1.0, true);
-    }
-
-    Axis::new(low, high, from_zero)
 }
 
-fn draw_axes_chart(ui: &mut Ui, area: Rect, chart: &Chart, font: Font) {
+fn draw_axes_chart(ui: &mut Ui, area: Rect, view: &ChartView, font: Font) {
     let theme = ui.theme;
+    let chart = &view.chart;
     let mut area = area;
     let row = ui.px(18.0);
 
@@ -307,266 +319,197 @@ fn draw_axes_chart(ui: &mut Ui, area: Rect, chart: &Chart, font: Font) {
         ui.label(font, title, &chart.y_title, theme.muted);
     }
 
-    let primary: Vec<&Plot> = chart.plots.iter().filter(|p| !p.secondary_axis).collect();
-    let second: Vec<&Plot> = chart.plots.iter().filter(|p| p.secondary_axis).collect();
-    let primary = if primary.is_empty() {
-        chart.plots.iter().collect()
-    } else {
-        primary
-    };
-    let axis = value_axis(&primary);
-    let second_axis = (!second.is_empty() && second.len() < chart.plots.len()).then(|| value_axis(&second));
-    let percent = primary.iter().any(|p| p.grouping == Grouping::PercentStacked);
-    let number = |value: f64, step: f64| {
-        if percent {
-            format!("{:.0}%", value * 100.0)
-        } else if chart.value_format.is_empty() || chart.value_format == "General" {
-            let digits = (-step.log10().floor()).clamp(0.0, 6.0) as usize;
-            short_number(value, digits)
-        } else {
-            format_number(value, &chart.value_format)
-        }
-    };
-    let horizontal = primary.iter().any(|p| p.kind == ChartKind::Bar);
-    let scatter = primary.iter().any(|p| p.kind == ChartKind::Scatter);
-    let ticks: Vec<(f64, String)> = axis
-        .ticks()
-        .into_iter()
-        .map(|t| (t, number(t, axis.step)))
-        .collect();
-    let widest = |ui: &mut Ui, texts: &mut dyn Iterator<Item = &str>| {
-        texts.map(|t| ui.text.width(font, t)).fold(0.0, f32::max).ceil() as i32 + ui.px(8.0)
-    };
-    let names: Vec<String> = {
-        let series = chart.plots.iter().flat_map(|p| &p.series);
-        let longest = series.clone().map(|s| s.values.len()).max().unwrap_or(0);
-        let named = series
-            .max_by_key(|s| s.categories.len())
-            .map(|s| s.categories.clone())
-            .unwrap_or_default();
-
-        (0..longest)
-            .map(|i| named.get(i).cloned().unwrap_or_else(|| (i + 1).to_string()))
-            .collect()
-    };
+    let has = |kind: ChartKind| chart.plots.iter().any(|p| p.kind == kind);
+    let horizontal = has(ChartKind::Bar);
+    // Wider names are cut off anyway, so the first ones are enough.
+    let names = (0..view.count.min(1000)).map(|i| view.category(i));
+    let name_width = widest(ui, font, names);
     let line = mix(theme.popup, theme.muted, 60);
 
     if horizontal {
-        let labels = area.cut_left(widest(ui, &mut names.iter().map(String::as_str)).min(area.w / 3));
-        let bottom = area.cut_bottom(row);
-        let labels = Rect::new(labels.x, area.y, labels.w, area.h);
+        let mut labels = area.cut_left(name_width.min(area.w / 3));
         area.cut_right(ui.px(12.0));
 
-        for (value, text) in &ticks {
-            let x = area.x + (axis.part(*value) * area.w as f32) as i32;
-            ui.canvas.fill(Rect::new(x, area.y, 1, area.h), line);
-            let half = ui.px(40.0);
-            ui.label_centered(
-                font,
-                Rect::new(x - half, bottom.y, 2 * half, bottom.h),
-                text,
-                theme.muted,
-            );
+        // Points of a scatter plot are not on a horizontal value axis.
+        if let Some(second) = view.second.as_ref().filter(|_| !has(ChartKind::Scatter)) {
+            let top = area.cut_top(row);
+            labels.cut_top(row);
+            across_labels(ui, second, top, font);
         }
 
-        let slot = area.h as f32 / names.len().max(1) as f32;
+        let bottom = area.cut_bottom(row);
+        labels.cut_bottom(row);
+
+        for (value, _) in &view.axis.ticks {
+            let x = area.x + (view.axis.part(*value) * area.w as f32) as i32;
+            ui.canvas.fill(Rect::new(x, area.y, 1, area.h), line);
+        }
+
+        across_labels(ui, &view.axis, bottom, font);
+        let slot = area.h as f32 / view.count.max(1) as f32;
         let skip = (row as f32 / slot).ceil().max(1.0) as usize;
 
-        for (i, name) in names.iter().enumerate().step_by(skip) {
+        for i in (0..view.count).step_by(skip) {
             // The first category is at the bottom, as in Excel.
             let y = area.bottom() as f32 - (i as f32 + 0.5) * slot;
             let rect = Rect::new(labels.x, y as i32 - row / 2, labels.w - ui.px(6.0), row);
-            let free = rect.w - ui.text.width(font, name) as i32;
-            ui.label(
-                font,
-                Rect::new(rect.x + free.max(0), rect.y, rect.w - free.max(0), rect.h),
-                name,
-                theme.muted,
-            );
+            label_right(ui, font, rect, &view.category(i));
+        }
+    } else {
+        let width = widest(ui, font, view.axis.ticks.iter().map(|t| &t.1));
+        let left = area.cut_left(width);
+
+        if let Some(axis) = &view.second {
+            let width = widest(ui, font, axis.ticks.iter().map(|t| &t.1));
+            let right = area.cut_right(width);
+            let height = area.h - row;
+
+            for (value, text) in &axis.ticks {
+                let y = area.y + height - (axis.part(*value) * height as f32) as i32;
+                let place = Rect::new(right.x + ui.px(8.0), y - row / 2, right.w, row);
+                ui.label(font, place, text, theme.muted);
+            }
         }
 
-        let mut index = 0;
+        let bottom = area.cut_bottom(row);
 
-        for plot in &primary {
-            draw_bars(ui, area, plot, &axis, names.len(), index, true);
-            index += plot.series.len();
+        for (value, text) in &view.axis.ticks {
+            let y = area.bottom() - (view.axis.part(*value) * area.h as f32) as i32;
+            ui.canvas.fill(Rect::new(area.x, y, area.w, 1), line);
+            let place = Rect::new(left.x, y - row / 2, left.w - ui.px(6.0), row);
+            label_right(ui, font, place, text);
         }
 
-        return;
-    }
+        if let Some(across) = &view.across {
+            for (value, _) in &across.ticks {
+                let x = area.x + (across.part(*value) * area.w as f32) as i32;
+                let color = mix(theme.popup, theme.muted, 40);
+                ui.canvas.fill(Rect::new(x, area.y, 1, area.h), color);
+            }
 
-    let left = area.cut_left(widest(ui, &mut ticks.iter().map(|t| t.1.as_str())));
+            across_labels(ui, across, bottom, font);
+        } else {
+            let slot = area.w as f32 / view.count.max(1) as f32;
+            let label_w = name_width.min(ui.px(110.0));
+            let skip = (label_w as f32 / slot).ceil().max(1.0) as usize;
 
-    if let Some(axis) = &second_axis {
-        let ticks: Vec<(f64, String)> = axis
-            .ticks()
-            .into_iter()
-            .map(|t| (t, number(t, axis.step)))
-            .collect();
-        let right = area.cut_right(widest(ui, &mut ticks.iter().map(|t| t.1.as_str())));
-        let height = area.h - row;
-
-        for (value, text) in &ticks {
-            let y = area.y + height - (axis.part(*value) * height as f32) as i32;
-            ui.label(
-                font,
-                Rect::new(right.x + ui.px(8.0), y - row / 2, right.w, row),
-                text,
-                theme.muted,
-            );
+            for i in (0..view.count).step_by(skip) {
+                let x = area.x as f32 + (i as f32 + 0.5) * slot;
+                let half = (label_w / 2).max((slot * skip as f32 / 2.0) as i32 - 2);
+                let place = Rect::new(x as i32 - half, bottom.y, 2 * half, bottom.h);
+                ui.label_centered(font, place, &view.category(i), theme.muted);
+            }
         }
     }
 
-    let bottom = area.cut_bottom(row);
+    let length = if horizontal { area.h } else { area.w } as f32;
+    let frame = Frame {
+        area,
+        slot: length / view.count.max(1) as f32,
+        horizontal,
+    };
+    let mut order = Vec::new();
+    let mut first = 0;
 
-    for (value, text) in &ticks {
-        let y = area.bottom() - (axis.part(*value) * area.h as f32) as i32;
-        ui.canvas.fill(Rect::new(area.x, y, area.w, 1), line);
-        let width = ui.text.width(font, text) as i32;
-        let place = Rect::new(left.right() - ui.px(8.0) - width, y - row / 2, width + 2, row);
-        ui.label(font, place, text, theme.muted);
-    }
-
-    if scatter {
-        draw_scatter(ui, area, bottom, &primary, &axis, font, row);
-        return;
-    }
-
-    let slot = area.w as f32 / names.len().max(1) as f32;
-    let label_w = widest(ui, &mut names.iter().map(String::as_str)).min(ui.px(110.0));
-    let skip = (label_w as f32 / slot).ceil().max(1.0) as usize;
-
-    for (i, name) in names.iter().enumerate().step_by(skip) {
-        let x = area.x as f32 + (i as f32 + 0.5) * slot;
-        let half = (label_w / 2).max((slot * skip as f32 / 2.0) as i32 - 2);
-        ui.label_centered(
-            font,
-            Rect::new(x as i32 - half, bottom.y, 2 * half, bottom.h),
-            name,
-            theme.muted,
-        );
+    for (plot, spots) in chart.plots.iter().zip(&view.spots) {
+        order.push((plot, spots, first));
+        first += plot.series.len();
     }
 
     // Bars first, so that lines stay visible in front of them.
-    let mut first = Vec::new();
-    let mut index = 0;
-
-    for plot in &chart.plots {
-        first.push((plot, index));
-        index += plot.series.len();
-    }
-
-    first.sort_by_key(|(plot, _)| match plot.kind {
+    order.sort_by_key(|(plot, ..)| match plot.kind {
         ChartKind::Area => 0,
         ChartKind::Column | ChartKind::Bar => 1,
         _ => 2,
     });
 
-    for (plot, index) in first {
-        let axis = second_axis
-            .as_ref()
-            .filter(|_| plot.secondary_axis)
-            .unwrap_or(&axis);
+    for (plot, spots, first) in order {
+        let axis = view.second.as_ref().filter(|_| plot.secondary_axis);
+        let axis = axis.unwrap_or(&view.axis);
 
-        if matches!(plot.kind, ChartKind::Column | ChartKind::Bar) {
-            draw_bars(ui, area, plot, axis, names.len(), index, false);
-        } else {
-            draw_lines(ui, area, plot, axis, slot, index);
+        match plot.kind {
+            ChartKind::Column | ChartKind::Bar => draw_bars(ui, &frame, plot, spots, axis, first),
+            ChartKind::Scatter => draw_scatter(ui, &frame, view, plot, spots, axis, first),
+            _ => draw_lines(ui, &frame, plot, spots, axis, first),
         }
     }
 }
 
-fn draw_bars(
-    ui: &mut Ui,
-    area: Rect,
-    plot: &Plot,
-    axis: &Axis,
-    count: usize,
-    first: usize,
-    horizontal: bool,
-) {
-    let length = if horizontal { area.h } else { area.w } as f32;
-    let slot = length / count.max(1) as f32;
+fn widest(ui: &mut Ui, font: Font, texts: impl Iterator<Item = impl AsRef<str>>) -> i32 {
+    let widths = texts.map(|t| ui.text.width(font, t.as_ref()));
+    widths.fold(0.0, f32::max).ceil() as i32 + ui.px(8.0)
+}
+
+fn label_right(ui: &mut Ui, font: Font, rect: Rect, text: &str) {
+    let free = (rect.w - ui.text.width(font, text).ceil() as i32).max(0);
+    let place = Rect::new(rect.x + free, rect.y, rect.w - free, rect.h);
+    ui.label(font, place, text, ui.theme.muted);
+}
+
+/// The labels of an axis that goes to the right.
+fn across_labels(ui: &mut Ui, axis: &Axis, row: Rect, font: Font) {
+    let half = ui.px(40.0);
+
+    for (value, text) in &axis.ticks {
+        let x = row.x + (axis.part(*value) * row.w as f32) as i32;
+        let place = Rect::new(x - half, row.y, 2 * half, row.h);
+        ui.label_centered(font, place, text, ui.theme.muted);
+    }
+}
+
+fn draw_bars(ui: &mut Ui, frame: &Frame, plot: &Plot, spots: &[Vec<Spot>], axis: &Axis, first: usize) {
     let side_by_side = if plot.grouping == Grouping::Clustered {
         plot.series.len().max(1)
     } else {
         1
     };
-    let bar = slot * 0.68 / side_by_side as f32;
+    let bar = 0.68 / side_by_side as f32;
+    let gap = if bar * frame.slot > 6.0 && side_by_side > 1 {
+        1.0 / frame.slot
+    } else {
+        0.0
+    };
 
-    for (s, series) in plot.series.iter().enumerate() {
+    for (s, (series, spots)) in plot.series.iter().zip(spots).enumerate() {
         let color = series_color(series, first + s);
+        let place = if side_by_side > 1 { s } else { 0 };
 
-        for point in 0..series.values.len() {
-            let Some((from, to)) = stacked(plot, s, point) else {
-                continue;
-            };
-
-            let own = series
-                .point_colors
-                .iter()
-                .find(|p| p.0 == point as u32)
-                .map(|p| rgb(p.1));
-            let place = if side_by_side > 1 { s } else { 0 };
-            let start = point as f32 * slot + slot * 0.16 + place as f32 * bar;
-            let (low, high) = (axis.part(from.min(to)), axis.part(from.max(to)));
-            let gap = if bar > 6.0 && side_by_side > 1 { 1.0 } else { 0.0 };
-            let (x0, x1, y0, y1) = if horizontal {
-                let y = area.bottom() as f32 - start;
-                let w = area.w as f32;
-                (
-                    area.x as f32 + low * w,
-                    area.x as f32 + high * w,
-                    y - bar + gap,
-                    y,
-                )
-            } else {
-                let (x, h) = (area.x as f32 + start, area.h as f32);
-                (
-                    x,
-                    x + bar - gap,
-                    area.bottom() as f32 - high * h,
-                    area.bottom() as f32 - low * h,
-                )
-            };
-            ui.canvas.polygons(
-                &[vec![(x0, y0), (x1, y0), (x1, y1), (x0, y1)]],
-                own.unwrap_or(color),
-            );
+        for spot in spots {
+            let own = plot::point_color(series, spot.index).map(rgb);
+            let start = spot.index as f32 + 0.16 + place as f32 * bar;
+            let end = start + bar - gap;
+            let (from, to) = (axis.part(spot.from), axis.part(spot.to));
+            let shape = vec![
+                frame.at(start, from),
+                frame.at(end, from),
+                frame.at(end, to),
+                frame.at(start, to),
+            ];
+            ui.canvas.polygons(&[shape], own.unwrap_or(color));
         }
     }
 }
 
-fn draw_lines(ui: &mut Ui, area: Rect, plot: &Plot, axis: &Axis, slot: f32, first: usize) {
-    let y_of = |v: f64| area.bottom() as f32 - axis.part(v) * area.h as f32;
-    let x_of = |i: usize| area.x as f32 + (i as f32 + 0.5) * slot;
-
+fn draw_lines(ui: &mut Ui, frame: &Frame, plot: &Plot, spots: &[Vec<Spot>], axis: &Axis, first: usize) {
     // The upper areas of a stack are drawn first; the lower ones stay in front.
-    for (s, series) in plot.series.iter().enumerate().rev() {
+    for (s, (series, spots)) in plot.series.iter().zip(spots).enumerate().rev() {
         let color = series_color(series, first + s);
-        let mut runs: Vec<Vec<usize>> = vec![Vec::new()];
 
         // A line has a gap where a value is missing.
-        for point in 0..series.values.len() {
-            match stacked(plot, s, point) {
-                Some(_) => runs.last_mut().unwrap().push(point),
-                None => runs.push(Vec::new()),
-            }
-        }
+        for run in spots.chunk_by(|a, b| a.index + 1 == b.index) {
+            let points = |value: fn(&Spot) -> f64| {
+                let points = run
+                    .iter()
+                    .map(|spot| frame.at(spot.index as f32 + 0.5, axis.part(value(spot))));
+                let points: Vec<_> = points.collect();
 
-        for run in runs.iter().filter(|r| !r.is_empty()) {
-            let line: Vec<(f32, f32)> = run
-                .iter()
-                .map(|&i| (x_of(i), y_of(stacked(plot, s, i).unwrap().1)))
-                .collect();
+                if frame.horizontal { points } else { thin(points) }
+            };
+            let line = points(|spot| spot.to);
 
             if plot.kind == ChartKind::Area {
                 let mut shape = line.clone();
-                shape.extend(
-                    run.iter()
-                        .rev()
-                        .map(|&i| (x_of(i), y_of(stacked(plot, s, i).unwrap().0))),
-                );
+                shape.extend(points(|spot| spot.from).into_iter().rev());
                 ui.canvas.polygons(&[shape], mix(ui.theme.popup, color, 190));
             }
 
@@ -581,65 +524,56 @@ fn draw_lines(ui: &mut Ui, area: Rect, plot: &Plot, axis: &Axis, slot: f32, firs
     }
 }
 
-fn draw_scatter(ui: &mut Ui, area: Rect, bottom: Rect, plots: &[&Plot], axis: &Axis, font: Font, row: i32) {
-    let theme = ui.theme;
-    let xs = || {
-        plots
-            .iter()
-            .flat_map(|p| &p.series)
-            .flat_map(|s| s.x.iter().flatten().copied())
-    };
-    let (low, high) = xs().fold((f64::MAX, f64::MIN), |(a, b), x| (a.min(x), b.max(x)));
-    let across = if low > high {
-        Axis::new(0.0, 1.0, true)
-    } else {
-        Axis::new(low, high, false)
-    };
-    let digits = (-across.step.log10().floor()).clamp(0.0, 6.0) as usize;
-
-    for tick in across.ticks() {
-        let x = area.x + (across.part(tick) * area.w as f32) as i32;
-        let half = ui.px(36.0);
-        ui.canvas
-            .fill(Rect::new(x, area.y, 1, area.h), mix(theme.popup, theme.muted, 40));
-        ui.label_centered(
-            font,
-            Rect::new(x - half, bottom.y, 2 * half, row),
-            &short_number(tick, digits),
-            theme.muted,
-        );
+/// Of many points in one pixel column, the outer ones look the same as all of them.
+fn thin(line: Vec<(f32, f32)>) -> Vec<(f32, f32)> {
+    if line.len() < 4000 {
+        return line;
     }
 
-    for (s, series) in plots.iter().flat_map(|p| &p.series).enumerate() {
-        let color = series_color(series, s);
+    let mut thinned = Vec::new();
 
-        for (i, value) in series.values.iter().enumerate() {
-            let x = series.x.get(i).copied().flatten().unwrap_or((i + 1) as f64);
+    for column in line.chunk_by(|a, b| a.0 as i32 == b.0 as i32) {
+        let by_height = |a: &&(f32, f32), b: &&(f32, f32)| a.1.total_cmp(&b.1);
+        thinned.push(column[0]);
+        thinned.extend(column.iter().min_by(by_height));
+        thinned.extend(column.iter().max_by(by_height));
+        thinned.extend(column.last());
+    }
 
-            if let Some(y) = value {
-                let at = (
-                    area.x as f32 + across.part(x) * area.w as f32,
-                    area.bottom() as f32 - axis.part(*y) * area.h as f32,
-                );
+    thinned
+}
+
+fn draw_scatter(
+    ui: &mut Ui,
+    frame: &Frame,
+    view: &ChartView,
+    plot: &Plot,
+    spots: &[Vec<Spot>],
+    axis: &Axis,
+    first: usize,
+) {
+    let area = frame.area;
+
+    for (s, (series, spots)) in plot.series.iter().zip(spots).enumerate() {
+        let color = series_color(series, first + s);
+        let mut drawn = HashSet::new();
+
+        for spot in spots {
+            // Together with other plots, x counts the categories, or it is on the axis of the bars.
+            let x = match &view.across {
+                Some(across) => across.part(spot.x) * area.w as f32,
+                None if frame.horizontal => view.axis.part(spot.x) * area.w as f32,
+                None => ((spot.x as f32 - 0.5) * frame.slot).clamp(0.0, area.w as f32),
+            };
+            let at = (
+                area.x as f32 + x,
+                area.bottom() as f32 - axis.part(spot.to) * area.h as f32,
+            );
+
+            // Many points can share one pixel.
+            if drawn.insert((at.0 as i32, at.1 as i32)) {
                 ui.canvas.circle(at, 3.5 * ui.scale, color);
             }
         }
     }
-}
-
-/// 1500000 becomes "1.5M", so that the labels stay short.
-fn short_number(value: f64, digits: usize) -> String {
-    for (size, unit) in [(1e9, "B"), (1e6, "M")] {
-        if value.abs() >= size {
-            let text = format!("{:.2}", value / size);
-            return format!("{}{unit}", text.trim_end_matches('0').trim_end_matches('.'));
-        }
-    }
-
-    if digits == 0 {
-        let whole = super::grid::group(value.abs().round() as u64);
-        return if value <= -0.5 { format!("-{whole}") } else { whole };
-    }
-
-    format!("{value:.digits$}")
 }
