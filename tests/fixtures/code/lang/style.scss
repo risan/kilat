@@ -1,0 +1,29 @@
+@use "sass:math";
+@import url(//example.com/a.css);
+// line comment
+:root {
+  --main-color: #06c;
+}
+
+@mixin button($pad: 10px) {
+  padding: math.div($pad, 2) 1.5em;
+}
+
+a:hover,
+#id .btn-primary:not(.x)::before {
+  color: var(--main-color) !important;
+  background: url(data:image/png;base64,abc==) no-repeat;
+  @include button($pad: 3px);
+
+  &:focus-within { top: -5px; }
+  &__title { transition: opacity .2s ease, transform 1s; }
+  > li + li { width: calc(100% - 20px); }
+  a:hover { x: y }
+  .icon-#{$name} { content: "\201C"; }
+}
+
+@media screen and (min-width: 100px) {
+  input[type="text"] { grid-area: 1 / 2 }
+}
+
+@keyframes fade { from { opacity: 0 } 50% { opacity: .5 } }

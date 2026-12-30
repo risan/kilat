@@ -1,0 +1,3 @@
+@use "base";
+$gap: 4px;
+.menu { @include spaced($gap); @extend .plain; }

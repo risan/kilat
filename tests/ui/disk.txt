@@ -1,0 +1,26 @@
+write disk.txt first\n
+open disk.txt
+settle
+wait 50
+write disk.txt second\n
+check-disk
+settle
+expect second\n
+# With unsaved changes the text in the editor stays.
+type my\s
+write disk.txt third time\n
+check-disk
+settle
+expect my second\n
+
+# A file that cannot be shown stays quiet when it did not change, and shows when it can be read.
+write data.bin \x00\x01\x02
+open data.bin
+settle
+check-disk
+settle
+expect-toast 
+write data.bin now text\n
+check-disk
+settle
+expect now text\n

@@ -1,0 +1,33 @@
+write t.csv id,name\n1,a\n2,b\n3,c\n
+open t.csv
+settle
+key down
+type 100
+key enter
+type 200
+key enter
+key ctrl+s
+settle
+expect-file t.csv id,name\n100,a\n200,b\n3,c\n
+key ctrl+z
+key ctrl+z
+key ctrl+s
+settle
+expect-file t.csv id,name\n1,a\n2,b\n3,c\n
+key ctrl+y
+key ctrl+s
+settle
+expect-file t.csv id,name\n100,a\n2,b\n3,c\n
+# A value with a line break survives copy and paste.
+write lines.csv a,b\n"one\ntwo",x\nlast,y\n
+open lines.csv
+settle
+key down
+key shift+right
+key ctrl+c
+key down
+key home
+key ctrl+v
+key ctrl+s
+settle
+expect-file lines.csv a,b\n"one\ntwo",x\n"one\ntwo",x\n

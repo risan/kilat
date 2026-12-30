@@ -1,0 +1,7 @@
+{
+  // comment
+  "name": "kilat",
+  "esc": "a\nb \u00e9",
+  "list": [1, -2.5e10, true, null],
+  "nested": { "a:b": "c" }
+}

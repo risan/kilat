@@ -1,0 +1,45 @@
+# The last cell of a copied column is empty.
+write c.csv a,b\nx,1\n,2\nlast,3\n
+open c.csv
+settle
+key down
+key shift+down
+key ctrl+c
+key up
+key right
+key ctrl+v
+key ctrl+s
+settle
+expect-file c.csv a,b\nx,x\n,\nlast,3\n
+# Text with several lines goes into one open cell.
+write lines.txt p\nq\n
+open lines.txt
+settle
+key ctrl+a
+key ctrl+c
+open c.csv
+settle
+key f2
+key ctrl+a
+key ctrl+v
+key enter
+key ctrl+s
+settle
+expect-file c.csv a,b\nx,"p\nq\n"\n,\nlast,3\n
+# A comparison uses the saved file, so it does not hide unsaved cells.
+type new
+key alt+d
+expect-toast Save the table first. Kilat compares the saved file.
+key esc
+# A match in a cell with several lines leads to its row.
+write app/t.csv n,m\n"one\ntwo",x\n3,needle\n
+folder app
+search needle
+settle
+click 100 170
+settle
+type found
+key enter
+key ctrl+s
+settle
+expect-file app/t.csv n,m\n"one\ntwo",x\n3,found\n

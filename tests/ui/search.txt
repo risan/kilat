@@ -1,0 +1,20 @@
+write app/one.txt first\n  second needle\n
+write app/two.txt é needle here\n
+folder app
+search needle
+settle
+click 100 170
+settle
+expect-title one.txt
+expect-line 2
+type X
+expect first\n  second X\n
+key ctrl+z
+# Another folder takes nothing over from the old search.
+write other/three.txt nothing\n
+search needle
+folder other
+settle
+click 100 170
+settle
+expect-title one.txt
