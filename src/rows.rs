@@ -26,7 +26,10 @@ const GAP: Gap = Gap {
     bytes: 256 << 10,
 };
 const MAX_MARKS: usize = 65_536;
+/// Limits for the blocks that are kept, by their memory and by their number.
 const MAX_CACHE: usize = 16 << 20;
+const MAX_BLOCKS: usize = 256;
+const TOO_LONG: &str = "This row is longer than 4 MB, so it is only shown in part.";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Format {
@@ -143,7 +146,8 @@ struct Raw {
 struct Block {
     first: u64,
     utf8: bool,
-    cut: bool,
+    /// Rows that are not here completely, counted from `first`.
+    cut: Vec<usize>,
     text: String,
     /// End of each cell in `text`; a cell starts where the previous one ends.
     ends: Vec<u32>,
@@ -167,6 +171,10 @@ impl Block {
     fn end(&self) -> u64 {
         self.first + self.rows.len() as u64
     }
+
+    fn memory(&self) -> usize {
+        self.text.capacity() + 4 * (self.ends.capacity() + self.rows.capacity())
+    }
 }
 
 pub struct RowFile {
@@ -177,6 +185,9 @@ pub struct RowFile {
     stamp: Option<Stamp>,
     size: u64,
     pub format: Format,
+    /// A quoted field is so long that its quote was taken for a plain character. Other programs may
+    /// see other rows, so a change could break them.
+    uncertain: AtomicBool,
     /// False for a file that is not UTF-8: its bytes are read as Windows-1252.
     utf8: AtomicBool,
     index: RwLock<Index>,
@@ -217,13 +228,14 @@ pub fn parse_table(text: &str) -> Vec<Vec<String>> {
         .collect()
 }
 
-/// Picks the delimiter that splits the first rows most evenly.
-pub fn detect_delimiter(sample: &[u8]) -> u8 {
+/// Picks the delimiter that splits the first rows most evenly. `whole` says that the last row in the
+/// sample is complete, also without a line end.
+pub fn detect_delimiter(sample: &[u8], whole: bool) -> u8 {
     b",;\t|"
         .iter()
         .copied()
         .max_by_key(|&d| {
-            let rows = split_rows(sample, Format::Csv { delimiter: d }, false);
+            let rows = split_rows(sample, Format::Csv { delimiter: d }, whole);
             let mut counts = rows.iter().filter(|r| !r.is_empty()).take(20);
             let count = |r: &Range<usize>| fields(&sample[r.clone()], d).len() - 1;
             let first = counts.next().map_or(0, count);
@@ -523,8 +535,19 @@ impl RowFile {
             // Cut in the middle of a character.
             Err(error) => error.error_len().is_none() && size > sample.len() as u64,
         };
-        let format = format.unwrap_or_else(|| Format::Csv {
-            delimiter: detect_delimiter(&sample[bom..sample.len().min(65536)]),
+        let format = format.unwrap_or_else(|| {
+            let start = &sample[bom..sample.len().min(65536)];
+            // The first row can be longer than that.
+            let part = if start.contains(&b'\n') {
+                start
+            } else {
+                &sample[bom..]
+            };
+            let whole = !part.contains(&b'\n') || part.len() + bom == size as usize;
+
+            Format::Csv {
+                delimiter: detect_delimiter(part, whole),
+            }
         });
 
         Ok(Self {
@@ -533,6 +556,7 @@ impl RowFile {
             stamp: Stamp::from_metadata(&meta),
             size,
             format,
+            uncertain: AtomicBool::new(false),
             utf8: AtomicBool::new(utf8),
             index: RwLock::new(Index {
                 marks: vec![start],
@@ -612,7 +636,9 @@ impl RowFile {
                 }
             });
 
-            if at_end && again.is_none() {
+            if again.is_some() {
+                self.uncertain.store(true, Ordering::Relaxed);
+            } else if at_end {
                 again = splitter.finish();
             }
 
@@ -644,6 +670,60 @@ impl RowFile {
                 progress();
             }
         }
+    }
+
+    /// The cell at a byte of a line, as the project search counts them. None when it is not known.
+    pub fn cell_at_line(&self, line: usize, byte: usize) -> Option<CellPos> {
+        let start = self.index.read().unwrap().marks[0].offset;
+        let mut offset = start;
+
+        if line > 0 {
+            let mut chunk = vec![0; CHUNK];
+            let mut left = line;
+
+            offset = loop {
+                let count = (self.size - offset).min(CHUNK as u64) as usize;
+
+                if count == 0 {
+                    return None;
+                }
+
+                read_at(&self.file, &mut chunk[..count], offset).ok()?;
+
+                if let Some(i) = memchr::memchr_iter(b'\n', &chunk[..count]).nth(left - 1) {
+                    break offset + i as u64 + 1;
+                }
+
+                left -= memchr::memchr_iter(b'\n', &chunk[..count]).count();
+                offset += count as u64;
+            };
+        }
+
+        let row = {
+            let index = self.index.read().unwrap();
+            let next = index.marks.partition_point(|m| m.offset <= offset);
+
+            index.marks[next.checked_sub(1)?].row
+        };
+        let raw = self.read_raw(row).ok()?;
+        let at = (offset - raw.offset) as usize;
+        let i = raw.rows.partition_point(|r| r.start <= at).checked_sub(1)?;
+        let range = raw.rows[i].clone();
+        let mut column = 0;
+
+        if let Format::Csv { delimiter } = self.format {
+            // `byte` counts the decoded text from the start of the line.
+            let bytes = &raw.bytes[range.clone()];
+            let from = at.min(range.end) - range.start;
+            column = fields(bytes, delimiter)
+                .iter()
+                .rposition(|f| f.start <= from || self.decode(&bytes[from..f.start]).len() <= byte)?;
+        }
+
+        Some(CellPos {
+            row: raw.first + i as u64,
+            column,
+        })
     }
 
     pub fn cancel(&self) {
@@ -743,15 +823,22 @@ impl RowFile {
         let mut block = Block {
             first: raw.first,
             utf8,
-            cut: raw.cut,
+            cut: Vec::new(),
             text: String::with_capacity(raw.bytes.len()),
             ends: Vec::new(),
             rows: Vec::new(),
         };
         let mut widest = 0;
 
-        for range in raw.rows {
+        let last = raw.rows.len() - 1;
+
+        for (i, range) in raw.rows.into_iter().enumerate() {
             let row = &raw.bytes[range];
+
+            if row.len() as u64 > MAX_ROW || raw.cut && i == last {
+                block.cut.push(i);
+            }
+
             let row = &row[..row.len().min(MAX_ROW as usize)];
 
             match self.format {
@@ -794,10 +881,10 @@ impl RowFile {
         // While the scan runs, the last block grows: the new one takes the place of the old one.
         cache.retain(|b| b.end() <= block.first || b.first >= block.end());
         cache.push(block.clone());
-        let mut size: usize = cache.iter().map(|b| b.text.len()).sum();
+        let mut size: usize = cache.iter().map(|b| b.memory()).sum();
 
-        while size > MAX_CACHE && cache.len() > 1 {
-            size -= cache.remove(0).text.len();
+        while (size > MAX_CACHE || cache.len() > MAX_BLOCKS) && cache.len() > 1 {
+            size -= cache.remove(0).memory();
         }
 
         Ok(block)
@@ -831,14 +918,12 @@ impl RowFile {
     fn stored_row(&self, row: u64) -> io::Result<Vec<String>> {
         let block = self.block(row)?;
         let index = (row - block.first) as usize;
-        let cells: Vec<String> = block.cells(index).map(|c| block.text(c).to_owned()).collect();
-        let size: usize = cells.iter().map(String::len).sum();
 
-        if block.cut && row + 1 == block.end() || size as u64 >= MAX_ROW {
-            return Err(io::Error::other("This row is too long to edit."));
+        if block.cut.contains(&index) {
+            return Err(io::Error::other(TOO_LONG));
         }
 
-        Ok(cells)
+        Ok(block.cells(index).map(|c| block.text(c).to_owned()).collect())
     }
 
     pub fn is_edited(&self) -> bool {
@@ -872,12 +957,25 @@ impl RowFile {
 
     /// Replaces rows, all or none. Returns the rows as they were.
     pub fn set_rows(&self, rows: Vec<Row>) -> io::Result<Vec<Row>> {
+        if self.uncertain.load(Ordering::Relaxed) {
+            return Err(io::Error::other(
+                "A quoted cell in this file is longer than 1 MB, or its quote never closes. \
+                 The rows are not certain, so the table is read-only.",
+            ));
+        }
+
         let mut old = Vec::with_capacity(rows.len());
         let mut as_stored = Vec::with_capacity(rows.len());
 
         for (row, cells) in &rows {
             old.push((*row, self.row(*row)?));
-            as_stored.push(self.stored_row(*row)? == *cells);
+            let same = self.stored_row(*row)? == *cells;
+
+            if !same {
+                self.check_size(cells)?;
+            }
+
+            as_stored.push(same);
             self.columns.fetch_max(cells.len() as u64, Ordering::Relaxed);
         }
 
@@ -894,7 +992,26 @@ impl RowFile {
         Ok(old)
     }
 
-    fn row(&self, row: u64) -> io::Result<Vec<String>> {
+    /// What is written must be read again as the same row.
+    fn check_size(&self, cells: &[String]) -> io::Result<()> {
+        // With quotes around it, and each quote in it twice.
+        let sizes = cells
+            .iter()
+            .map(|c| (c.len() + c.matches('"').count() + 3) as u64);
+
+        if sizes.clone().any(|size| size > MAX_FIELD) {
+            return Err(io::Error::other("A cell can have at most 1 MB of text."));
+        }
+
+        if sizes.sum::<u64>() > MAX_ROW {
+            return Err(io::Error::other("A row can have at most 4 MB of text."));
+        }
+
+        Ok(())
+    }
+
+    /// All cells of a row, or an error when they are not known completely.
+    pub fn row(&self, row: u64) -> io::Result<Vec<String>> {
         let edited = self.edits.read().unwrap().get(&row).cloned();
 
         edited.map_or_else(|| self.stored_row(row), Ok)
@@ -1205,9 +1322,9 @@ mod tests {
 
     #[test]
     fn the_delimiter_is_detected() {
-        assert_eq!(detect_delimiter(b"a;b;c\n1,5;2;3\n"), b';');
-        assert_eq!(detect_delimiter(b"a\tb\n1\t2\n"), b'\t');
-        assert_eq!(detect_delimiter(b"name\nx\n"), b',');
+        assert_eq!(detect_delimiter(b"a;b;c\n1,5;2;3\n", false), b';');
+        assert_eq!(detect_delimiter(b"a\tb\n1\t2\n", false), b'\t');
+        assert_eq!(detect_delimiter(b"name\nx\n", false), b',');
     }
 
     #[test]
@@ -1459,7 +1576,10 @@ mod tests {
 
     #[test]
     fn rows_with_line_breaks_do_not_confuse_the_detection() {
-        assert_eq!(detect_delimiter(b"a;b\n\"x,y\nz,w\n\";2\n\"p,q\";3\n"), b';');
+        assert_eq!(
+            detect_delimiter(b"a;b\n\"x,y\nz,w\n\";2\n\"p,q\";3\n", false),
+            b';'
+        );
     }
 
     #[test]
@@ -1502,6 +1622,84 @@ mod tests {
         let target = file.path().with_extension("out");
         let new = file.save(&target, Expect::Anything).unwrap().unwrap();
         assert_eq!(row(&new, 1), ["\"open", "a\"b"]);
+    }
+
+    #[test]
+    fn one_row_without_a_line_end_shows_its_delimiter() {
+        assert_eq!(row(&open("one-row", b"a;b"), 0), ["a", "b"]);
+        let mut bytes = b"x".repeat(80_000);
+        bytes.extend_from_slice(b"\ty\n1\t2\n");
+        assert_eq!(row(&open("long-first", &bytes), 1), ["1", "2"]);
+    }
+
+    #[test]
+    fn a_row_just_above_the_limit_is_not_edited() {
+        for tail in [&b",keep\n"[..], b",\"k\"\"p\"\n", ",é\n".as_bytes()] {
+            let mut bytes = b"a,".to_vec();
+            bytes.extend_from_slice(&b"x".repeat(MAX_ROW as usize - 2));
+            bytes.extend_from_slice(tail);
+            bytes.extend_from_slice(b"c,d\n");
+            let file = open("above", &bytes);
+            assert_eq!(file.rows(), 2);
+            assert!(file.set_cells(vec![(0, 0, "b".into())]).is_err());
+            assert!(file.row(0).is_err());
+            assert!(file.row(1).is_ok());
+        }
+    }
+
+    #[test]
+    fn a_table_with_uncertain_rows_is_not_edited() {
+        let mut bytes = b"a,\"".to_vec();
+        bytes.extend_from_slice(&b"line\n".repeat(300_000));
+        bytes.extend_from_slice(b"\",end\nc,d\n");
+        let file = open("uncertain", &bytes);
+        let error = file.set_cells(vec![(0, 0, "b".into())]).unwrap_err();
+        assert!(error.to_string().contains("read-only"));
+    }
+
+    #[test]
+    fn a_change_that_could_not_be_read_again_is_refused() {
+        let file = open("sizes", b"a,b,c,d,e,f\n1,2,3,4,5,6\n");
+        let cell = |size: usize| "\n".repeat(size);
+        assert!(file.set_cells(vec![(0, 0, cell(MAX_FIELD as usize))]).is_err());
+        let wide = (0..6).map(|c| (0, c, cell(900_000))).collect();
+        assert!(file.set_cells(wide).is_err());
+        assert!(!file.is_edited());
+        let fits = (0..4).map(|c| (0, c, cell(1_000_000))).collect();
+        let old = file.set_cells(fits).unwrap();
+        let target = file.path().with_extension("out");
+        let new = file.save(&target, Expect::Anything).unwrap().unwrap();
+        let fresh = RowFile::open(&target, None).unwrap();
+        fresh.scan(|| ());
+        assert_eq!((new.rows(), fresh.rows()), (2, 2));
+        assert_eq!(row(&new, 1), ["1", "2", "3", "4", "5", "6"]);
+        // An undo after the save.
+        new.set_rows(old).unwrap();
+        assert_eq!(row(&new, 0), ["a", "b", "c", "d", "e", "f"]);
+    }
+
+    #[test]
+    fn empty_rows_do_not_fill_the_memory() {
+        let file = open("sparse", &b"\n".repeat(200_000));
+
+        for i in (0..200_000).step_by(64) {
+            file.block(i).unwrap();
+        }
+
+        assert!(file.cache.lock().unwrap().len() <= MAX_BLOCKS);
+    }
+
+    #[test]
+    fn a_line_of_the_search_leads_to_its_cell() {
+        let file = open("lines", b"\xEF\xBB\xBFa,b\n\"x\ny\",\"p\nq\"\nlast,\xC3\xA9 z\n");
+        let at = |line, byte| file.cell_at_line(line, byte).map(|c| (c.row, c.column));
+        assert_eq!(at(0, 2), Some((0, 1)));
+        assert_eq!(at(1, 1), Some((1, 0)));
+        assert_eq!(at(2, 0), Some((1, 0)));
+        assert_eq!(at(2, 4), Some((1, 1)));
+        assert_eq!(at(3, 0), Some((1, 1)));
+        assert_eq!(at(4, 8), Some((2, 1)));
+        assert_eq!(at(9, 0), None);
     }
 
     #[test]

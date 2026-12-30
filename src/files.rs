@@ -3,8 +3,8 @@
 #[cfg(windows)]
 use crate::wsl;
 use std::fmt;
-use std::fs::{self, File, Metadata, OpenOptions};
-use std::io::{self, Write};
+use std::fs::{self, File, Metadata};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -26,6 +26,20 @@ impl Stamp {
             size: meta.len(),
         })
     }
+}
+
+/// Reads a file to its end. None when it has more bytes than `most`, also when it grows meanwhile.
+pub fn read_limited(file: File, most: u64) -> io::Result<Option<Vec<u8>>> {
+    let size = file.metadata()?.len();
+
+    if size > most {
+        return Ok(None);
+    }
+
+    let mut bytes = Vec::with_capacity(size as usize + 1);
+    file.take(most + 1).read_to_end(&mut bytes)?;
+
+    Ok(Some(bytes).filter(|b| b.len() as u64 <= most))
 }
 
 /// What a write may replace.
@@ -71,32 +85,64 @@ pub fn write_with(
     let filled = fill(&mut file).and_then(|_| file.sync_all());
     drop(file);
 
-    // The check comes as late as possible: writing a large file takes a while.
-    let ready = filled.and_then(|_| match expect {
-        Expect::Version(wanted) if Stamp::of(&target) != wanted => Err(io::Error::other(Conflict)),
-        _ if fs::metadata(&target).is_ok_and(|m| m.permissions().readonly()) => Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "The file is read-only.",
-        )),
-        _ => Ok(()),
-    });
+    // Late, because writing a large file takes a while.
+    let ready = filled.and_then(|_| check(&target, expect));
 
-    if let Err(error) = ready {
-        let _ = fs::remove_file(&temp);
-        return Err(error);
-    }
+    let old = match ready {
+        Ok(old) => old,
+        Err(error) => {
+            let _ = fs::remove_file(&temp);
+            return Err(error);
+        }
+    };
 
     let stamp = Stamp::of(&temp);
+    let result = match old {
+        Some(_) => swap(&temp, &target, expect),
+        None => publish(&temp, &target),
+    };
 
-    if !target.exists() {
-        return rename(&temp, &target).map(|_| stamp);
+    match result {
+        Ok(()) => Ok(stamp),
+        // The answer of WSL got lost, but the new content is in its place.
+        Err(Failure::Unclear) if !temp.exists() && Stamp::of(&target) == stamp => Ok(stamp),
+        Err(Failure::Unclear) => Err(io::Error::other(format!(
+            "The file system did not answer. The complete new content is in {}",
+            temp.display()
+        ))),
+        Err(Failure::Untouched(error)) => {
+            let _ = fs::remove_file(&temp);
+            Err(error)
+        }
     }
+}
 
-    if swap(&temp, &target) {
-        return Ok(stamp);
+enum Failure {
+    /// The old file is as it was.
+    Untouched(io::Error),
+    #[cfg_attr(not(windows), allow(dead_code))]
+    Unclear,
+}
+
+/// The version that is about to be replaced, or an error when it is not the expected one.
+fn check(target: &Path, expect: Expect) -> io::Result<Option<Stamp>> {
+    let old = match fs::metadata(target) {
+        Ok(meta) if meta.permissions().readonly() => {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "The file is read-only.",
+            ));
+        }
+        Ok(meta) => Stamp::from_metadata(&meta),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        // An unknown version must not be replaced.
+        Err(error) => return Err(error),
+    };
+
+    match expect {
+        Expect::Version(wanted) if wanted != old => Err(io::Error::other(Conflict)),
+        _ => Ok(old),
     }
-
-    copy_over(&temp, &target)
 }
 
 fn temp_path(target: &Path) -> PathBuf {
@@ -106,41 +152,6 @@ fn temp_path(target: &Path) -> PathBuf {
         .map_or(0, |d| d.as_nanos());
 
     target.with_file_name(format!(".{name}.{:x}-{stamp:x}.tmp", std::process::id()))
-}
-
-fn rename(temp: &Path, target: &Path) -> io::Result<()> {
-    fs::rename(temp, target).inspect_err(|_| {
-        let _ = fs::remove_file(temp);
-    })
-}
-
-/// Writes the finished content into the old file. That keeps all its permissions, also where
-/// `swap` cannot. The temporary file stays until everything is written.
-fn copy_over(temp: &Path, target: &Path) -> io::Result<Option<Stamp>> {
-    // WSL did the swap but its answer did not arrive in time.
-    if !temp.exists() {
-        return Ok(Stamp::of(target));
-    }
-
-    let mut from = File::open(temp)?;
-    let mut to = OpenOptions::new().write(true).open(target).inspect_err(|_| {
-        let _ = fs::remove_file(temp);
-    })?;
-    let copied = io::copy(&mut from, &mut to)
-        .and_then(|size| to.set_len(size))
-        .and_then(|_| to.sync_all());
-    drop(to);
-
-    if let Err(error) = copied {
-        let place = temp.display();
-        return Err(io::Error::other(format!(
-            "{error}\n\nThe complete new content is in {place}"
-        )));
-    }
-
-    let _ = fs::remove_file(temp);
-
-    Ok(Stamp::of(target))
 }
 
 /// A folder inside WSL, seen from Windows as `\\wsl.localhost\<distro>\...`: the distro and the Linux path.
@@ -160,50 +171,147 @@ pub fn wsl_path(path: &Path) -> Option<(String, String)> {
     Some((distro.to_owned(), format!("/{}", inside.replace('\\', "/"))))
 }
 
-/// Puts the temporary file in the place of the old file in one step, with the permissions of the
-/// old file. False when that is not possible here; then nothing changed.
+/// Gives a new file its name. Never replaces a file that another program made meanwhile.
 #[cfg(not(windows))]
-fn swap(temp: &Path, target: &Path) -> bool {
+fn publish(temp: &Path, target: &Path) -> Result<(), Failure> {
+    fs::hard_link(temp, target).map_err(|error| {
+        Failure::Untouched(if error.kind() == io::ErrorKind::AlreadyExists {
+            io::Error::other(Conflict)
+        } else {
+            error
+        })
+    })?;
+    let _ = fs::remove_file(temp);
+
+    Ok(())
+}
+
+/// Puts the temporary file in the place of the old file in one step, with the permissions of the
+/// old file.
+#[cfg(not(windows))]
+fn swap(temp: &Path, target: &Path, _: Expect) -> Result<(), Failure> {
     fs::metadata(target)
         .and_then(|meta| fs::set_permissions(temp, meta.permissions()))
         .and_then(|_| fs::rename(temp, target))
-        .is_ok()
+        .map_err(Failure::Untouched)
 }
 
 #[cfg(windows)]
-fn swap(temp: &Path, target: &Path) -> bool {
+fn publish(temp: &Path, target: &Path) -> Result<(), Failure> {
+    use windows::Win32::Storage::FileSystem::{MOVEFILE_WRITE_THROUGH, MoveFileExW};
+    use windows::core::HSTRING;
+
+    if let (Some((_, new)), Some((_, old))) = (wsl_path(temp), wsl_path(target)) {
+        let (new, old) = (wsl::quote(&new), wsl::quote(&old));
+
+        return in_wsl(
+            target,
+            &format!(
+                "if ln -T -- {new} {old}; then rm -f -- {new}; elif [ -e {old} ]; then exit {CONFLICT}; else exit 1; fi"
+            ),
+        );
+    }
+
+    unsafe {
+        MoveFileExW(
+            &HSTRING::from(temp),
+            &HSTRING::from(target),
+            MOVEFILE_WRITE_THROUGH,
+        )
+    }
+    .map_err(|error| {
+        Failure::Untouched(if target.exists() {
+            io::Error::other(Conflict)
+        } else {
+            error.into()
+        })
+    })
+}
+
+/// The exit code of the scripts for another version than the expected one.
+#[cfg(windows)]
+const CONFLICT: i32 = 75;
+
+#[cfg(windows)]
+fn in_wsl(target: &Path, script: &str) -> Result<(), Failure> {
+    match wsl::run(target, "/", script) {
+        Some((0, _)) => Ok(()),
+        Some((CONFLICT, _)) => Err(Failure::Untouched(io::Error::other(Conflict))),
+        Some(_) => Err(Failure::Untouched(io::Error::other(
+            "Linux does not allow to replace this file. Look at the permissions of its folder.",
+        ))),
+        None => Err(Failure::Unclear),
+    }
+}
+
+#[cfg(windows)]
+fn swap(temp: &Path, target: &Path, expect: Expect) -> Result<(), Failure> {
+    use windows::Win32::Foundation::{ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED};
     use windows::Win32::Storage::FileSystem::{REPLACE_FILE_FLAGS, ReplaceFileW};
     use windows::core::HSTRING;
 
     // Windows cannot see the owner and the executable bit of a file in WSL, so WSL does it itself.
     if let (Some((_, new)), Some((_, old))) = (wsl_path(temp), wsl_path(target)) {
         let (new, old) = (wsl::quote(&new), wsl::quote(&old));
-        let script =
-            format!("cp --attributes-only --preserve=mode,ownership -- {old} {new} && mv -fT -- {new} {old}");
+        // Checked again over there, since starting a shell takes a moment.
+        let guard = match expect {
+            Expect::Version(Some(stamp)) => {
+                let time = stamp.modified.duration_since(SystemTime::UNIX_EPOCH);
+                let time = time.map_or(0, |d| d.as_secs());
 
-        return wsl::run(target, "/", &script).is_some_and(|r| r.0 == 0);
+                format!(
+                    "{{ [ \"$(stat -c '%s %Y' -- {old})\" = '{} {time}' ] || exit {CONFLICT}; }} && ",
+                    stamp.size
+                )
+            }
+            _ => String::new(),
+        };
+
+        return in_wsl(
+            target,
+            &format!(
+                "{guard}cp --attributes-only --preserve=mode,ownership -- {old} {new} && mv -fT -- {new} {old}"
+            ),
+        );
     }
 
     let (new, old) = (HSTRING::from(temp), HSTRING::from(target));
+    let mut tries = 5;
 
-    // A virus scanner may hold the file for a moment.
-    for _ in 0..5 {
+    loop {
         // This keeps the permissions, the attributes and the creation time.
         let replaced = unsafe { ReplaceFileW(&old, &new, None, REPLACE_FILE_FLAGS(0), None, None) };
 
-        if replaced.is_ok() {
-            return true;
-        }
+        let Err(error) = replaced else {
+            return Ok(());
+        };
 
         if !target.exists() {
             // It stopped half way: the old file is gone and the new one was not renamed.
-            return fs::rename(temp, target).is_ok();
+            return fs::rename(temp, target).map_err(|_| Failure::Unclear);
         }
 
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
+        // A drive without this function has no permissions to keep either.
+        if [ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED]
+            .iter()
+            .any(|e| e.to_hresult() == error.code())
+        {
+            return fs::rename(temp, target).map_err(Failure::Untouched);
+        }
 
-    false
+        tries -= 1;
+
+        if tries == 0 {
+            return Err(Failure::Untouched(io::Error::other(format!(
+                "Another program may be using the file. {}",
+                error.message()
+            ))));
+        }
+
+        // A virus scanner may hold the file for a moment. Meanwhile somebody may change it.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        check(target, expect).map_err(Failure::Untouched)?;
+    }
 }
 
 #[cfg(test)]
@@ -264,14 +372,38 @@ mod tests {
     }
 
     #[test]
-    fn the_copy_replaces_a_longer_file_completely() {
-        let dir = folder("copy");
+    fn a_new_file_never_replaces_one_that_appeared_meanwhile() {
+        let dir = folder("publish");
         let (temp, target) = (dir.join("new"), dir.join("old"));
-        fs::write(&temp, "short").unwrap();
+        fs::write(&temp, "mine").unwrap();
+        fs::write(&target, "from another program").unwrap();
+        assert!(matches!(
+            publish(&temp, &target),
+            Err(Failure::Untouched(e)) if is_conflict(&e)
+        ));
+        assert_eq!(fs::read(&target).unwrap(), b"from another program");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_failed_swap_leaves_the_old_file_alone() {
+        let dir = folder("swap");
+        let target = dir.join("old");
         fs::write(&target, "a much longer text").unwrap();
-        assert_eq!(copy_over(&temp, &target).unwrap(), Stamp::of(&target));
-        assert_eq!(fs::read(&target).unwrap(), b"short");
-        assert!(!temp.exists());
+        // There is nothing to put in its place.
+        assert!(swap(&dir.join("missing"), &target, Expect::Anything).is_err());
+        assert_eq!(fs::read(&target).unwrap(), b"a much longer text");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_read_stops_at_its_limit() {
+        let dir = folder("limit");
+        let path = dir.join("a.txt");
+        fs::write(&path, "12345").unwrap();
+        let read = |most| read_limited(File::open(&path).unwrap(), most).unwrap();
+        assert_eq!(read(5), Some(b"12345".to_vec()));
+        assert_eq!(read(4), None);
         fs::remove_dir_all(dir).unwrap();
     }
 
