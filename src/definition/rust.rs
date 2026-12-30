@@ -280,11 +280,19 @@ fn shape(reader: &mut Reader, keyword: usize, place: &Place) -> Option<(usize, P
             }
         }
         _ => {
-            for index in open + 1..close {
+            let mut index = open + 1;
+
+            while index < close {
                 if reader.is(index + 1, b':') && !reader.is(index + 2, b':') && reader.is_name(index) {
                     let hint = reader.type_after(index);
                     reader.add_member(index, DefKind::Variable, &inner).type_name = hint;
                 }
+
+                index = if matches!(reader.sign(index), b'(' | b'{' | b'[') {
+                    reader.close(index)
+                } else {
+                    index
+                } + 1;
             }
         }
     }

@@ -180,17 +180,12 @@ fn circles_of_files_end() {
         .collect();
     let parents: Vec<String> = names.iter().map(|name| format!("\"./{name}.json\"")).collect();
     let config = format!(r#"{{ "extends": [{}] }}"#, parents.join(", "));
-    let classes: String = names
+    let types: Vec<String> = (0..15).map(|number| format!("Type{number}")).collect();
+    let mut classes: String = types
         .iter()
-        .map(|name| {
-            format!(
-                "class {}({}):\n    pass\n",
-                name.to_uppercase(),
-                names.join(", ").to_uppercase()
-            )
-        })
+        .map(|name| format!("class {name}({}):\n    pass\n", types.join(", ")))
         .collect();
-    let classes = format!("{classes}A1.missing()\n");
+    classes.push_str("Type1.missing()\n");
     let mut files = vec![
         (
             "main.ts".to_owned(),
@@ -929,12 +924,21 @@ fn outlines_long_files_in_linear_time() {
         (Lang::Vue, "<a></b>"),
         // One recursion for each would exhaust the stack.
         (Lang::Python, "a="),
+        (Lang::Python, "a = b = \n"),
+        (Lang::Python, "def a"),
+        (Lang::Php, "const A = "),
+        (Lang::Php, "function a("),
+        (Lang::Rust, "struct A {"),
+        (Lang::TypeScript, "class A<"),
+        (Lang::TypeScript, "const a: b<"),
+        (Lang::TypeScript, "class A {static\n"),
         (Lang::Go, "func f(a, b, "),
     ];
 
     for (lang, part) in cases {
         let before = start.elapsed();
-        outline(lang, &part.repeat((1 << 18) / part.len()));
+        let head = if lang == Lang::Php { "<?php " } else { "" };
+        outline(lang, &format!("{head}{}", part.repeat((1 << 19) / part.len())));
         let took = start.elapsed() - before;
         assert!(took.as_secs() < 5, "{part:?} took {took:?}");
     }

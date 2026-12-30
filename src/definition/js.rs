@@ -259,12 +259,13 @@ impl Parser<'_, '_> {
         let place = self.place();
         let mut index = start;
 
-        while is_modifier(self.reader.word(index))
-            && !matches!(
-                self.reader.sign(index + 1),
-                b'(' | b':' | b'=' | b';' | b',' | b'?' | b'<' | b'}'
-            )
-            || self.reader.is(index, b'*')
+        while index < start + 10
+            && (self.reader.is(index, b'*')
+                || is_modifier(self.reader.word(index))
+                    && !matches!(
+                        self.reader.sign(index + 1),
+                        b'(' | b':' | b'=' | b';' | b',' | b'?' | b'<' | b'}'
+                    ))
         {
             index += 1;
         }
@@ -590,12 +591,18 @@ impl Parser<'_, '_> {
     /// The comma before the next variable of the same `const`.
     fn next_declarator(&self, start: usize) -> Option<usize> {
         let mut index = start;
+        let mut generics = true;
 
         while index < self.reader.len().min(start + 2000) {
             match self.reader.sign(index) {
                 b'(' | b'[' | b'{' => index = self.reader.close(index),
                 // `a: Map<string, number>` has a comma too.
-                b'<' => index = self.reader.skip_generics(index).max(index + 1) - 1,
+                b'<' if generics => {
+                    let after = self.reader.skip_generics(index);
+                    // Once is enough to find that nothing closes.
+                    generics = after > index;
+                    index = after.max(index + 1) - 1;
+                }
                 b',' => return Some(index),
                 b';' | b')' | b']' | b'}' => return None,
                 // Without semicolons the next statement ends this one.
@@ -685,12 +692,18 @@ impl Parser<'_, '_> {
     /// The index after the next comma that is not inside brackets.
     fn next_item(&self, start: usize, end: usize) -> usize {
         let mut index = start;
+        let mut generics = true;
 
         while index < end {
             match self.reader.sign(index) {
                 b',' => return index + 1,
                 b'(' | b'[' | b'{' => index = self.reader.close(index),
-                b'<' => index = self.reader.skip_generics(index).max(index + 1) - 1,
+                b'<' if generics => {
+                    let after = self.reader.skip_generics(index);
+                    // Once is enough to find that nothing closes.
+                    generics = after > index;
+                    index = after.max(index + 1) - 1;
+                }
                 _ => {}
             }
 
@@ -858,6 +871,7 @@ impl Parser<'_, '_> {
         }
 
         let mut index = name;
+        let mut generics = true;
 
         while index < self.reader.len() && index < name + 300 {
             match self.reader.sign(index) {
@@ -872,7 +886,12 @@ impl Parser<'_, '_> {
                     self.plan_body(index, named.then_some(name), context);
                     return;
                 }
-                b'<' => index = self.reader.skip_generics(index).max(index + 1) - 1,
+                b'<' if generics => {
+                    let after = self.reader.skip_generics(index);
+                    // Once is enough to find that nothing closes.
+                    generics = after > index;
+                    index = after.max(index + 1) - 1;
+                }
                 b'(' => index = self.reader.close(index),
                 b';' | b'}' => return,
                 _ => {}

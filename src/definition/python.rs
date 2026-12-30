@@ -4,6 +4,9 @@ use super::DefKind;
 use super::parsed::{Place, Reader};
 use crate::syntax::Kind;
 
+/// So many words and groups may stand between a `def` and its colon.
+const MAX_HEAD: usize = 200;
+
 struct Open {
     /// How far the `def` or `class` is indented; its body is indented more.
     indent: usize,
@@ -16,6 +19,7 @@ pub fn parse(reader: &mut Reader) {
     let file = reader.whole_file();
     // Inside brackets a new line is not a new statement.
     let mut group = 0;
+    let mut last = None;
 
     for index in 0..reader.len() {
         let first = index >= group && (index == 0 || reader.line(index) > reader.line(index - 1));
@@ -40,7 +44,7 @@ pub fn parse(reader: &mut Reader) {
         if reader.kind(index) == Some(Kind::Keyword) {
             match reader.word(index) {
                 "def" if reader.is_name(index + 1) => {
-                    let place = function(reader, index, &place, class);
+                    let place = function(reader, index, &place, class, &mut last);
                     stack.push(Open {
                         indent: line_indent(reader, index),
                         class: false,
@@ -50,7 +54,7 @@ pub fn parse(reader: &mut Reader) {
                 "class" if reader.is_name(index + 1) => {
                     reader.add(index + 1, DefKind::Type, &place);
                     let owner = reader.range(index + 1);
-                    let scope = block(reader, index);
+                    let scope = block(reader, index, &mut last);
                     reader.out.bodies.push((owner.clone(), scope.clone()));
                     // A method does not see the names of its class without `self`.
                     let place = Place {
@@ -107,39 +111,44 @@ pub fn parse(reader: &mut Reader) {
 
 /// The columns before the first word on the line of this token.
 fn indent(reader: &Reader, index: usize) -> usize {
-    let start = reader.range(index).start;
-    let line = reader.text[..start].rfind('\n').map_or(0, |at| at + 1);
-    start - line
+    reader.range(index).start - reader.line_start(index)
 }
 
 fn line_indent(reader: &Reader, index: usize) -> usize {
-    let start = reader.range(index).start;
-    let line = reader.text[..start].rfind('\n').map_or(0, |at| at + 1);
-    let text = &reader.text[line..start];
+    let text = &reader.text[reader.line_start(index)..reader.range(index).start];
     text.len() - text.trim_start().len()
 }
 
+/// The end of the last block, with its indentation and its start: more heads on one line share it.
+type LastBlock = Option<(usize, usize, usize)>;
+
 /// From a `def` or `class` to the end of the lines that are indented more.
-fn block(reader: &Reader, keyword: usize) -> std::ops::Range<usize> {
+fn block(reader: &Reader, keyword: usize, last: &mut LastBlock) -> std::ops::Range<usize> {
     let start = reader.range(keyword).start;
     let own = line_indent(reader, keyword);
     let mut offset = start
-        + reader.text[start..]
-            .find('\n')
+        + memchr::memchr(b'\n', &reader.text.as_bytes()[start..])
             .map_or(reader.text.len() - start, |at| at + 1);
-    let mut depth = 0usize;
+    let mut at = keyword;
 
     // The head may go on over several lines, down to the closing parenthesis alone.
-    for at in keyword..reader.len() {
+    for _ in 0..MAX_HEAD {
         match reader.sign(at) {
-            b'(' | b'[' | b'{' => depth += 1,
-            b')' | b']' | b'}' => depth = depth.saturating_sub(1),
-            b':' if depth == 0 => {
+            b'(' | b'[' | b'{' => at = reader.close(at),
+            b':' => {
                 offset = offset.max(reader.range(at).end);
                 break;
             }
             _ => {}
         }
+
+        at += 1;
+    }
+
+    if let Some((indent, from, end)) = *last
+        && (indent, from) == (own, offset)
+    {
+        return start..end;
     }
 
     let mut end = offset;
@@ -159,10 +168,11 @@ fn block(reader: &Reader, keyword: usize) -> std::ops::Range<usize> {
         end += line.len();
     }
 
+    *last = Some((own, offset, end));
     start..end
 }
 
-fn function(reader: &mut Reader, keyword: usize, place: &Place, class: bool) -> Place {
+fn function(reader: &mut Reader, keyword: usize, place: &Place, class: bool, last: &mut LastBlock) -> Place {
     let name = keyword + 1;
 
     if class {
@@ -171,7 +181,7 @@ fn function(reader: &mut Reader, keyword: usize, place: &Place, class: bool) -> 
         reader.add(name, DefKind::Function, place);
     }
 
-    let inner = place.function(block(reader, keyword));
+    let inner = place.function(block(reader, keyword, last));
     let open = if reader.is(name + 1, b'[') {
         reader.close(name + 1) + 1
     } else {
@@ -409,6 +419,9 @@ fn assignment_target(reader: &mut Reader, start: usize, place: &Place, class: bo
         }
     }
 
-    let chained = equals.is_some() && reader.is(end + 2, b'=') && !reader.is(end + 3, b'=');
+    let chained = equals.is_some()
+        && reader.line(end + 1) == line
+        && reader.is(end + 2, b'=')
+        && !reader.is(end + 3, b'=');
     chained.then_some(end + 1)
 }
