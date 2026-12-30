@@ -950,21 +950,20 @@ fn long_lines_take_linear_time() {
 #[test]
 fn a_line_is_searched_only_once() {
     let cases = [
-        (Lang::Markdown, "- ", "x"),
-        (Lang::Markdown, " *", "x"),
-        (Lang::Markdown, "- | ", "x"),
-        (Lang::Markdown, "<a ", ">"),
-        (Lang::Markdown, "<a ` ", ">"),
-        (Lang::Yaml, "*a ", ""),
-        (Lang::Yaml, "[&a,", ""),
-        (Lang::Css, "1-", ""),
-        (Lang::Scss, "a:1-", ""),
-        (Lang::Php, "{{ a }} ?", ""),
-        (Lang::Php, "<script></script>?", ""),
+        (Lang::Markdown, "", "- ", "x"),
+        (Lang::Markdown, "", " *", "x"),
+        (Lang::Markdown, "", "<a ", ">"),
+        (Lang::Markdown, "", "<a ` ", ">"),
+        (Lang::Yaml, "", "*a ", ""),
+        (Lang::Yaml, "", "[&a,", ""),
+        (Lang::Css, "", "1-", ""),
+        (Lang::Css, "a{b:", "1-", ""),
+        (Lang::Php, "", "{{ a }} ?", ""),
+        (Lang::Php, "", "<script></script>?", ""),
     ];
 
-    for (lang, part, tail) in cases {
-        let line = format!("{}{tail}", part.repeat((1 << 20) / part.len()));
+    for (lang, head, part, tail) in cases {
+        let line = format!("{head}{}{tail}", part.repeat((2 << 20) / part.len()));
         let mut spans = Vec::new();
         let start = std::time::Instant::now();
         Highlighter::new(lang).line(StateId(0), &line, &mut spans);

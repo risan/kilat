@@ -431,12 +431,11 @@ impl Inline {
 
         let at = self.angle - lx.pos;
         let inside = &lx.rest()[1..at];
-        let address = inside
-            .iter()
-            .take(MAX_ADDRESS)
-            .any(|byte| *byte == b'@' || *byte == b':');
+        let mut start = inside.iter().take(MAX_ADDRESS);
+        // The space first: a tag has one soon, and a long line may have very many tags.
+        let one_word = !start.clone().any(|byte| is_space(*byte));
 
-        if address && !inside.iter().take(MAX_ADDRESS).any(|byte| is_space(*byte)) {
+        if one_word && start.any(|byte| *byte == b'@' || *byte == b':') {
             lx.take(at + 1, Kind::Link);
         } else {
             html::text(lx);
