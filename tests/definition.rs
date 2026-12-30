@@ -1354,3 +1354,43 @@ fn a_list_of_heads_in_a_macro_leaves_the_rest_of_the_file_alone() {
     let root = write_project("heads", &[("a.rs", &script)]);
     check(&root, "a.rs", &[("    |wanted;", &["a.rs:1003"])]);
 }
+
+#[test]
+fn python_statements_go_on_in_strings_and_brackets() {
+    use DefKind::*;
+
+    let expected = [("A", Type), ("f", Method), ("g", Method)];
+    let method = |body: &str| format!("class A:\n    def f{body}\n\n    def g(self):\n        pass\n");
+
+    for body in [
+        "(self):\n        q = \"\"\"\nSELECT 1\n\"\"\"\n        y = 2",
+        "(self):\n        \"\"\"Doc\nnot indented\n\"\"\"\n        y = 2",
+        "(self):\n        q = f\"\"\"\n{self}\n\"\"\"\n        y = 2",
+        "(self):\n        q = 'a \\\nb'\n        y = 2",
+        "(self):\n        q = 1 + \\\n2\n        y = 2",
+        "(\n        self,\n    ) -> None:\n        y = 2",
+    ] {
+        check_outline(Lang::Python, &method(body), &expected);
+    }
+
+    // A call that is still typed must not take the rest of the file.
+    check_outline(
+        Lang::Python,
+        "def f():\n    g(\n\ndef h():\n    pass\n",
+        &[("f", Function), ("h", Function)],
+    );
+    // A backslash in a comment joins nothing.
+    check_outline(
+        Lang::Python,
+        "class A:\n    def f(self):\n        pass  # \\\n    def g(self):\n        pass\n",
+        &expected,
+    );
+    let root = write_project(
+        "python-blocks",
+        &[(
+            "a.py",
+            "def f():\n    wanted = 1\n    q = g(\"\"\"\nx\n\"\"\",\n2)\n    return wanted\n",
+        )],
+    );
+    check(&root, "a.py", &[("return |wanted", &["a.py:2"])]);
+}
