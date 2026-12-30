@@ -193,7 +193,7 @@ fn search_file(folder: &Path, path: &Path, query: &Query, finder: &memmem::Finde
 }
 
 /// The text of a file that has the name. Most files are done without decoding.
-fn text_with(bytes: &[u8], finder: &memmem::Finder) -> Option<String> {
+pub fn text_with(bytes: &[u8], finder: &memmem::Finder) -> Option<String> {
     let wide = bytes.starts_with(&[0xff, 0xfe]) || bytes.starts_with(&[0xfe, 0xff]);
 
     if !wide && finder.needle().is_ascii() && finder.find(bytes).is_none() {

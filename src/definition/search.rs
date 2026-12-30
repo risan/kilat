@@ -3,10 +3,11 @@
 use super::parsed::{Decl, Import};
 use super::project::Project;
 use super::resolve::{self, Family, family};
-use super::scan::{MAX_RESULTS, Query, scan};
-use super::source::Source;
+use super::scan::{MAX_RESULTS, Query, scan, text_with};
+use super::source::{Source, file_start, read};
 use super::{DefKind, Location, word_at};
 use crate::syntax::{Kind, Lang};
+use memchr::memmem;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -362,9 +363,9 @@ impl Search<'_> {
         }
 
         let path = resolve::linked_file(self.project, &source.path, source.lang, path)?;
-        let heading = Source::load(&path)
-            .filter(|_| !anchor.is_empty())
-            .and_then(|file| heading(&file, anchor));
+        let heading = (!anchor.is_empty())
+            .then(|| self.with_file(&path, |file| heading(file, anchor)))
+            .flatten();
         Some(vec![heading.unwrap_or_else(|| file_start(&path))])
     }
 
@@ -604,22 +605,25 @@ impl Search<'_> {
                 };
                 self.follow(&source.path, source.lang, &import, &mut Trail::default())
             }
-            Family::Go => self.in_go_package(source.path.parent()?, |file| {
-                file.exported(name.text).map(|decl| file.location(decl))
-            }),
+            Family::Go => self.in_go_package(source.path.parent()?, name.text),
             Family::Rust | Family::Python => self.globs(source, name.text, &mut Trail::default()),
             _ => None,
         }
     }
 
-    fn in_go_package(&self, folder: &Path, find: impl Fn(&Source) -> Option<Location>) -> Option<Location> {
-        let files = resolve::go_files(self.project, folder)
+    /// A name in the other files of a Go package.
+    fn in_go_package(&self, folder: &Path, name: &str) -> Option<Location> {
+        let finder = memmem::Finder::new(name);
+        resolve::go_files(self.project, folder)
             .into_iter()
-            .filter(|path| *path != self.source.path);
-        let sources = files
+            .filter(|path| *path != self.source.path)
             .take_while(|_| !self.cancelled())
-            .filter_map(|path| Source::load(&path));
-        sources.into_iter().find_map(|file| find(&file))
+            .find_map(|path| {
+                // Most files do not have the name, and those are not lexed.
+                let text = read(&path).and_then(|bytes| text_with(&bytes, &finder))?;
+                let file = Source::from_text(&path, text);
+                file.exported(name).map(|decl| file.location(decl))
+            })
     }
 
     /// Whether this is a part of a PHP namespace, or a class of PHP itself such as `\Exception`.
@@ -806,11 +810,17 @@ impl Search<'_> {
                     }
                     None => return None,
                 };
-                let next = Source::load(&target.path)?;
-                self.inherited(&next, next.name_at(&target), member, false, trail)
+                self.member_of(&target, member, trail)
             });
         trail.leave();
         found
+    }
+
+    /// A member of the type that is at `target`, or of one that it extends.
+    fn member_of(&self, target: &Location, member: &str, trail: &mut Trail) -> Option<Location> {
+        self.with_file(&target.path, |file| {
+            self.inherited(file, file.name_at(target), member, false, trail)
+        })
     }
 
     /// The path before `::name`, with an import in place of its first part.
@@ -869,28 +879,16 @@ impl Search<'_> {
             let Some(folder) = resolve::go_package(self.project, &source.path, &import.module) else {
                 return Owned::External;
             };
-            let find = |file: &Source| file.exported(name.text).map(|decl| file.location(decl));
             return self
-                .in_go_package(&folder, find)
+                .in_go_package(&folder, name.text)
                 .map_or(Owned::Unknown, Owned::Found);
         }
 
         let Some(target) = self.follow(&source.path, source.lang, import, &mut Trail::default()) else {
             return Owned::External;
         };
-        let Some(file) = Source::load(&target.path) else {
-            return Owned::Unknown;
-        };
         let exported = || self.exported(&target.path, name.text, &mut Trail::default());
-        let member = || {
-            self.inherited(
-                &file,
-                file.name_at(&target),
-                name.text,
-                false,
-                &mut Trail::default(),
-            )
-        };
+        let member = || self.member_of(&target, name.text, &mut Trail::default());
 
         let found = match import.name {
             None if self.family() != Family::Php => exported(),
@@ -927,28 +925,9 @@ impl Search<'_> {
                 _ => return Owned::Unknown,
             },
         };
-        let member = Source::load(&found.path).and_then(|file| {
-            self.inherited(
-                &file,
-                file.name_at(&found),
-                name.text,
-                false,
-                &mut Trail::default(),
-            )
-        });
+        let member = self.member_of(&found, name.text, &mut Trail::default());
         member.map_or(Owned::Unknown, Owned::Found)
     }
-}
-
-fn file_start(path: &Path) -> Location {
-    let missing = || Location {
-        path: PathBuf::from(path),
-        line: 0,
-        column: 0,
-        kind: DefKind::Type,
-        preview: String::new(),
-    };
-    Source::load(path).map_or_else(missing, |source| source.start())
 }
 
 /// `my-card` is `MyCard`.
