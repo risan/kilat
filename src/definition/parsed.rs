@@ -286,6 +286,23 @@ impl<'a> Reader<'a> {
         }
     }
 
+    /// `..a.b` or `App\Models\User` from `start`, with `sign` between the names, and the index
+    /// after it.
+    pub fn path(&self, start: usize, sign: u8) -> (&'a str, usize) {
+        let mut index = start;
+
+        while self.is(index, sign) || self.is_name(index) && (index == start || self.is(index - 1, sign)) {
+            index += 1;
+        }
+
+        let path = if index > start {
+            &self.text[self.span(start, index - 1)]
+        } else {
+            ""
+        };
+        (path, index)
+    }
+
     /// After `<...>` when there is one at `index`, else `index`.
     pub fn skip_generics(&self, index: usize) -> usize {
         if !self.is(index, b'<') {

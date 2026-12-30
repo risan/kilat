@@ -149,14 +149,11 @@ fn config_alias(
         .and_then(|options| options.get("paths"))
         .map_or(&[][..], Json::entries)
     {
-        let (before, after) = pattern.split_once('*').unwrap_or((pattern, ""));
-
-        let middle = if pattern.contains('*') {
-            module
+        let middle = match pattern.split_once('*') {
+            Some((before, after)) => module
                 .strip_prefix(before)
-                .and_then(|rest| rest.strip_suffix(after))
-        } else {
-            (module == pattern).then_some("")
+                .and_then(|rest| rest.strip_suffix(after)),
+            None => (module == pattern).then_some(""),
         };
 
         if let Some(middle) = middle {

@@ -81,7 +81,7 @@ pub fn scan(folder: &Path, query: &Query, dependencies: bool, cancel: &AtomicBoo
         .require_git(false);
 
     if dependencies {
-        walk.standard_filters(false).max_filesize(Some(MAX_FILE));
+        walk.standard_filters(false);
     }
 
     walk.build_parallel().run(|| {

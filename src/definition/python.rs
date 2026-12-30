@@ -70,7 +70,7 @@ pub fn parse(reader: &mut Reader) {
                 "for" => {
                     let scope = enclosing_group(reader, index);
                     let place = scope.map_or(place.clone(), |scope| place.function(scope));
-                    targets(reader, index + 1, "in", &place);
+                    targets(reader, index + 1, &place);
                 }
                 "as" if reader.is_name(index + 1) => {
                     let start = reader.range(index + 1).start;
@@ -290,10 +290,10 @@ fn is_open(reader: &Reader, index: usize) -> bool {
     matches!(reader.sign(index), b'(' | b'[' | b'{')
 }
 
-/// Adds the names up to a keyword: `for a, (b, c) in ...`.
-fn targets(reader: &mut Reader, start: usize, end: &str, place: &Place) {
+/// Adds the names up to the `in`: `for a, (b, c) in ...`.
+fn targets(reader: &mut Reader, start: usize, place: &Place) {
     for index in start..reader.len().min(start + 50) {
-        if reader.is_keyword(index, end) {
+        if reader.is_keyword(index, "in") {
             return;
         }
 
@@ -309,14 +309,14 @@ fn modules(reader: &mut Reader, keyword: usize, place: &Place) {
     let mut index = keyword + 1;
 
     while index < reader.len() && reader.line(index) == line && reader.spend(1) {
-        let (module, after) = dotted(reader, index);
+        let (module, after) = reader.path(index, b'.');
 
         if after == index {
             return;
         }
 
         if reader.word(after) == "as" {
-            reader.add_import(after + 1, &module, None, place);
+            reader.add_import(after + 1, module, None, place);
             index = after + 3;
         } else {
             // `import a.b` binds `a`, but the way to `b` is what a reader wants.
@@ -329,24 +329,9 @@ fn modules(reader: &mut Reader, keyword: usize, place: &Place) {
     }
 }
 
-/// `a.b.c` or `..a`, and the index after it.
-fn dotted(reader: &Reader, start: usize) -> (String, usize) {
-    let mut index = start;
-
-    while reader.is(index, b'.') || reader.is_name(index) && (index == start || reader.is(index - 1, b'.')) {
-        index += 1;
-    }
-
-    if index == start {
-        (String::new(), start)
-    } else {
-        (reader.text[reader.span(start, index - 1)].to_owned(), index)
-    }
-}
-
 /// `from a.b import c, d as e`
 fn names_from(reader: &mut Reader, keyword: usize, place: &Place) {
-    let (module, after) = dotted(reader, keyword + 1);
+    let (module, after) = reader.path(keyword + 1, b'.');
 
     if reader.word(after) != "import" {
         return;
@@ -380,7 +365,7 @@ fn names_from(reader: &mut Reader, keyword: usize, place: &Place) {
         let local = index + if renamed { 2 } else { 0 };
 
         if reader.is_name(local) || reader.is(local, b'*') {
-            reader.add_import(local, &module, Some(reader.word(index)), place);
+            reader.add_import(local, module, Some(reader.word(index)), place);
         }
 
         index = local + 2;
