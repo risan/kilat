@@ -218,6 +218,109 @@ fn a_section_starts_a_page_unless_it_is_continuous() {
     assert_eq!(breaks, [false, true, false, false]);
 }
 
+/// A document with another main part.
+fn with_body(body: &str) -> Document {
+    let copy = damage::with_part(&fixture("sample.docx"), "word/document.xml", |out| {
+        out.push_str(&format!("<document><body>{body}</body></document>"));
+    });
+    let document = word::open(&copy).unwrap();
+    let _ = std::fs::remove_file(copy);
+
+    document
+}
+
+#[test]
+fn a_whole_document_has_no_warning() {
+    for name in ["sample.docx", "old.doc"] {
+        assert_eq!(word::open(&fixture(name)).unwrap().warning, None, "{name}");
+    }
+}
+
+#[test]
+fn a_document_with_missing_parts_has_a_warning() {
+    let unreadable = Some("Part of this document could not be read.");
+    let copies = [
+        damage::with_part(&fixture("sample.docx"), "word/document.xml", |out| {
+            out.push_str("<document><body><p><r><t>first</t></r></p><p><r><t>second</t></r>");
+        }),
+        damage::with_part(&fixture("sample.docx"), "word/styles.xml", |out| {
+            out.push_str("<styles><style styleId='a'></styles");
+        }),
+        damage::with_wrong_checksum(&fixture("sample.docx"), "Head", "Haed"),
+    ];
+    for copy in copies {
+        let document = word::open(&copy).unwrap();
+        assert!(document.blocks.len() >= 2);
+        assert_eq!(document.warning.as_deref(), unreadable, "{}", copy.display());
+        let _ = std::fs::remove_file(copy);
+    }
+
+    // This one says that it has more text than there is.
+    let mut bytes = std::fs::read(fixture("old.doc")).unwrap();
+    let stream = bytes.windows(2).position(|part| part == [0xEC, 0xA5]).unwrap();
+    let length = stream + 0x4C;
+    let count = u32::from_le_bytes(bytes[length..length + 4].try_into().unwrap());
+    bytes[length..length + 4].copy_from_slice(&(count + 100).to_le_bytes());
+    let copy = std::env::temp_dir().join(format!("kilat-short-{}.doc", std::process::id()));
+    std::fs::write(&copy, bytes).unwrap();
+    let document = word::open(&copy).unwrap();
+    let _ = std::fs::remove_file(copy);
+    assert_eq!(document.warning.as_deref(), unreadable);
+    assert_eq!(text(paragraphs(&document.blocks)[0]), "Café “quoted”");
+}
+
+#[test]
+fn wide_cells_do_not_add_up_without_a_limit() {
+    let cell = "<tc><tcPr><gridSpan val='1000'/></tcPr><p/></tc>";
+    let document = with_body(&format!("<tbl><tr>{}</tr></tbl>", cell.repeat(2000)));
+    let Block::Table(table) = &document.blocks[0] else {
+        panic!("no table");
+    };
+    let columns: usize = table.rows[0].iter().map(|cell| usize::from(cell.col_span)).sum();
+    assert_eq!((columns, table.columns.len()), (1024, 1024));
+    assert!(document.warning.is_some());
+}
+
+/// Each use of the marker, a link or a table grid takes memory, however often it is the same one.
+#[test]
+fn repeated_content_has_a_limit() {
+    let marker = "x".repeat(200);
+    let copy = damage::with_part(&fixture("sample.docx"), "word/numbering.xml", |out| {
+        out.push_str(&format!(
+            "<numbering><abstractNum abstractNumId='0'><lvl ilvl='0'><numFmt val='decimal'/>\
+             <lvlText val='{marker}'/></lvl></abstractNum>\
+             <num numId='1'><abstractNumId val='0'/></num></numbering>"
+        ));
+    });
+    let item = "<p><pPr><numPr><ilvl val='0'/><numId val='1'/></numPr></pPr></p>";
+    let changed = damage::with_part(&copy, "word/document.xml", |out| {
+        out.push_str(&format!(
+            "<document><body>{}</body></document>",
+            item.repeat(400_000)
+        ));
+    });
+    let document = word::open(&changed).unwrap();
+    let _ = std::fs::remove_file(copy);
+    let _ = std::fs::remove_file(changed);
+    let markers = paragraphs(&document.blocks)
+        .into_iter()
+        .filter_map(|item| item.marker.as_ref());
+    assert!(markers.map(String::len).sum::<usize>() <= 64 << 20);
+    assert_eq!(
+        document.warning.as_deref(),
+        Some("This document is too large to show completely.")
+    );
+}
+
+#[test]
+fn each_changed_copy_has_its_own_file() {
+    let copies = [0, 1].map(|_| damage::with_part(&fixture("sample.docx"), "word/document.xml", |_| {}));
+    assert_ne!(copies[0], copies[1]);
+    for copy in copies {
+        let _ = std::fs::remove_file(copy);
+    }
+}
+
 #[test]
 fn old_documents_give_their_text() {
     let document = word::open(&fixture("old.doc")).unwrap();

@@ -6,7 +6,7 @@ use crate::app::{Action, ScrollId};
 use crate::text::{Family, Font};
 use kilat_core::canvas::{Rect, mix, rgb, with_alpha};
 use kilat_core::office::sheet::{
-    CellRange, CellStyle, Chart, ChartEnd, HAlign, Layout, RowBlock, SheetEvent, Value, Workbook,
+    CellRange, CellStyle, ChartEnd, HAlign, Layout, RowBlock, SheetEvent, Value, Workbook,
 };
 use kilat_core::rows::{self, CellPos, Format, Row, RowFile};
 use regex::Regex;
@@ -40,7 +40,7 @@ struct Book {
     blocks: Vec<Arc<RowBlock>>,
     layout: Layout,
     merges: Vec<CellRange>,
-    charts: Vec<Chart>,
+    charts: Vec<chart::ChartBox>,
     rows: u64,
     columns: usize,
     loading: bool,
@@ -99,6 +99,8 @@ pub struct Grid {
 struct Shown {
     column: usize,
     text: String,
+    /// A number is never cut off, since it would look like another one.
+    number: bool,
     right: bool,
     center: bool,
     style: Option<CellStyle>,
@@ -231,23 +233,7 @@ impl Grid {
         match event {
             SheetEvent::Layout(layout) => {
                 self.default_width = layout.default_width.max(8.0);
-
-                for column in &layout.columns {
-                    let last = (column.last as usize).min(MAX_COLUMNS - 1);
-
-                    // A width for "all columns to the end" becomes the default.
-                    if last >= MAX_COLUMNS - 1 {
-                        self.default_width = column.width.max(8.0);
-                        continue;
-                    }
-
-                    if self.widths.len() <= last {
-                        self.widths.resize(last + 1, self.default_width);
-                    }
-
-                    self.widths[column.first as usize..=last].fill(column.width);
-                }
-
+                self.widths = layout.widths();
                 self.edges.clear();
                 book.layout = layout;
             }
@@ -270,7 +256,7 @@ impl Grid {
             }
             SheetEvent::Merges(merges) => book.merges = merges,
             SheetEvent::Charts(charts) => {
-                book.charts = charts;
+                book.charts = charts.into_iter().map(chart::ChartBox::new).collect();
                 self.edges.clear();
             }
         }
@@ -948,10 +934,21 @@ impl Grid {
 
     // ---- Drawing
 
+    /// How many rows and columns stay in place. A frozen part that is too large for the window
+    /// leaves a third of it to scroll the rest.
     fn frozen(&self) -> (u64, usize) {
         match &self.source {
             Source::Rows(rows) => ((rows.format != Format::Lines && rows.rows() > 1) as u64, 0),
-            Source::Book(book) => (book.layout.frozen_rows as u64, book.layout.frozen_cols as usize),
+            Source::Book(book) => {
+                let (w, h) = (self.body.w * 2 / 3, self.body.h * 2 / 3);
+                let rows = (h / self.row_height.max(1)) as u64;
+                let columns = self.edges.partition_point(|e| *e <= w as f64).max(1) - 1;
+
+                (
+                    rows.min(book.layout.frozen_rows as u64),
+                    columns.min(book.layout.frozen_cols as usize),
+                )
+            }
         }
     }
 
@@ -1065,7 +1062,6 @@ impl Grid {
         let beside = main.cut_left(frozen_w);
         let corner = above.cut_left(frozen_w);
         self.draw_cells(ui, main, font, (true, true));
-        self.draw_charts(ui, main);
 
         if frozen_h > 0 {
             self.draw_cells(ui, above, font, (true, false));
@@ -1075,6 +1071,16 @@ impl Grid {
             self.draw_cells(ui, beside, font, (false, true));
             self.draw_cells(ui, corner, font, (false, false));
         }
+
+        self.draw_charts(
+            ui,
+            &[
+                (main, (true, true)),
+                (above, (true, false)),
+                (beside, (false, true)),
+                (corner, (false, false)),
+            ],
+        );
 
         let line = mix(theme.border, theme.muted, 110);
 
@@ -1220,6 +1226,11 @@ impl Grid {
             }
 
             for (i, cell) in shown.iter().enumerate() {
+                // A hidden column shows nothing, not even text that is longer than the cell.
+                if x_of(cell.column + 1) == x_of(cell.column) {
+                    continue;
+                }
+
                 let merged = merges.iter().any(|m| {
                     (m.first_row as u64..=m.last_row as u64).contains(&row)
                         && (m.first_col as usize..=m.last_col as usize).contains(&cell.column)
@@ -1237,7 +1248,7 @@ impl Grid {
                 );
 
                 // Text runs on over empty cells, numbers never do.
-                if !cell.right && !cell.center && matches!(self.source, Source::Book(_)) {
+                if !cell.right && !cell.center && !cell.number && matches!(self.source, Source::Book(_)) {
                     let next = shown[i + 1..]
                         .iter()
                         .find(|c| !c.text.is_empty())
@@ -1259,14 +1270,15 @@ impl Grid {
             );
             let (row, column) = (merge.first_row as u64, merge.first_col as usize);
             self.collect(row, column, column + 1, &mut shown);
-            let fill = shown
-                .first()
+            // The list can also have a cell to the left.
+            let cell = shown.iter().find(|c| c.column == column);
+            let fill = cell
                 .and_then(|c| c.style)
                 .and_then(|s| s.fill)
                 .map_or(theme.editor, rgb);
             ui.canvas.fill(rect, fill);
 
-            if let Some(cell) = shown.first() {
+            if let Some(cell) = cell {
                 let rows = (merge.last_row - merge.first_row + 1) as i32;
                 draw_cell(ui, font, rect, cell, rows);
             }
@@ -1296,12 +1308,14 @@ impl Grid {
                 rows.for_each_cell(row, |column, text| {
                     if (first..last).contains(&column) {
                         let line = text.lines().next().unwrap_or("");
+                        let number = rows.format != Format::Lines && looks_like_number(text);
                         shown.push(Shown {
                             column,
                             text: line
                                 [..line.floor_char_boundary(if self.is_lines() { 20_000 } else { 1000 })]
                                 .to_owned(),
-                            right: rows.format != Format::Lines && looks_like_number(text),
+                            number,
+                            right: number,
                             center: false,
                             style: header.then(|| CellStyle {
                                 bold: true,
@@ -1347,6 +1361,7 @@ impl Grid {
                         shown.push(Shown {
                             column,
                             text: book.workbook.format(&cell),
+                            number: matches!(cell.value, Value::Number(_)),
                             right,
                             center,
                             style: Some(style),
@@ -1356,38 +1371,55 @@ impl Grid {
         }
     }
 
-    fn draw_charts(&mut self, ui: &mut Ui, pane: Rect) {
-        let Source::Book(book) = &self.source else {
+    /// Draws the charts in each pane. Like the cells below it, a chart moves only in the panes that
+    /// scroll.
+    fn draw_charts(&mut self, ui: &mut Ui, panes: &[(Rect, (bool, bool))]) {
+        let Source::Book(book) = &mut self.source else {
             return;
         };
 
-        let old = ui.canvas.push_clip(pane);
         let scale = ui.scale;
         let default_width = self.default_width as f64 * scale as f64;
+        let edges = &self.edges;
         let x_of = |col: u16, dx: f32| {
-            let known = (col as usize).min(self.edges.len().saturating_sub(1));
+            let known = (col as usize).min(edges.len().saturating_sub(1));
             let beyond = (col as usize - known) as f64 * default_width;
 
-            self.body.x + (self.edge(known) + beyond - self.scroll.x) as i32 + (dx * scale) as i32
+            (edges.get(known).copied().unwrap_or(0.0) + beyond) as i32 + (dx * scale) as i32
         };
-        let y_of = |row: u32, dy: f32| {
-            self.body.y + (row as f64 * self.row_height as f64 - self.scroll.y) as i32 + (dy * scale) as i32
-        };
+        let y_of = |row: u32, dy: f32| row as i32 * self.row_height + (dy * scale) as i32;
 
-        for c in &book.charts {
+        for c in &mut book.charts {
             let (x, y) = (x_of(c.from.col, c.from.dx), y_of(c.from.row, c.from.dy));
             let (right, bottom) = match c.to {
                 ChartEnd::Cell(to) => (x_of(to.col, to.dx), y_of(to.row, to.dy)),
                 ChartEnd::Size(w, h) => (x + (w * scale) as i32, y + (h * scale) as i32),
             };
-            let rect = Rect::new(x, y, right - x, bottom - y);
+            let mut visible = false;
 
-            if !rect.intersect(ui.canvas.clip()).is_empty() {
-                chart::draw(ui, rect, c);
+            for &(pane, scrolls) in panes {
+                let scroll_x = if scrolls.0 { self.scroll.x } else { 0.0 };
+                let scroll_y = if scrolls.1 { self.scroll.y } else { 0.0 };
+                let rect = Rect::new(
+                    self.body.x + (x as f64 - scroll_x) as i32,
+                    self.body.y + (y as f64 - scroll_y).round() as i32,
+                    right - x,
+                    bottom - y,
+                );
+                visible |= !rect.intersect(pane).is_empty();
+                let old = ui.canvas.push_clip(pane);
+
+                if !rect.intersect(ui.canvas.clip()).is_empty() {
+                    c.draw(ui, rect);
+                }
+
+                ui.canvas.set_clip(old);
+            }
+
+            if !visible {
+                c.forget_picture();
             }
         }
-
-        ui.canvas.set_clip(old);
     }
 
     fn draw_headers(&mut self, ui: &mut Ui, top: Rect, left: Rect, font: Font) {
@@ -1432,7 +1464,11 @@ impl Grid {
             ui.canvas
                 .fill(Rect::new(rect.right() - 1, rect.y, 1, rect.h), theme.border);
             let color = if selected { theme.text } else { theme.muted };
-            ui.label_centered(font, rect, &column_name(column), color);
+
+            if width > 0 {
+                ui.label_centered(font, rect, &column_name(column), color);
+            }
+
             let grip = ui.px(4.0);
             let handle = Rect::new(rect.right() - grip, rect.y, 2 * grip, rect.h);
             ui.hit(handle, Action::ColumnResize(column), Cursor::SizeH);
@@ -1448,6 +1484,11 @@ impl Grid {
             let shift = if row < frozen_rows { 0.0 } else { self.scroll.y };
             let y = left.y + (row as f64 * height as f64 - shift).round() as i32;
             let rect = Rect::new(left.x, y, left.w, height);
+
+            if rect.intersect(ui.canvas.clip()).is_empty() {
+                continue;
+            }
+
             let selected = (sel_top..=sel_bottom).contains(&row);
             ui.canvas.fill(rect, theme.panel);
 
@@ -1641,7 +1682,7 @@ fn draw_cell(ui: &mut Ui, font: Font, rect: Rect, cell: &Shown, rows: i32) {
     let mut inner = Rect::new(rect.x + pad, rect.y, rect.w - 2 * pad, rect.h);
     let old = ui.canvas.push_clip(rect);
 
-    if rows > 1 && style.wrap {
+    if rows > 1 && style.wrap && !cell.number {
         let height = (ui.text.height(font) * 1.1) as i32;
         let lines = wrap(ui, font, &cell.text, inner.w as f32);
         inner.cut_top(((inner.h - height * lines.len() as i32) / 2).max(0));
@@ -1654,11 +1695,7 @@ fn draw_cell(ui: &mut Ui, font: Font, rect: Rect, cell: &Shown, rows: i32) {
         let line = cell.text.lines().next().unwrap_or("");
         let width = ui.text.width(font, line);
 
-        // A number that does not fit must not look like a smaller one.
-        if cell.right
-            && width > (rect.w - 4) as f32
-            && matches!(cell.style, Some(s) if s.align == HAlign::General)
-        {
+        if cell.number && width > (rect.w - 4) as f32 {
             let count = (inner.w as f32 / ui.text.width(font, "#")) as usize;
             ui.label(font, inner, &"#".repeat(count), color);
         } else {
@@ -1687,7 +1724,8 @@ fn draw_cell(ui: &mut Ui, font: Font, rect: Rect, cell: &Shown, rows: i32) {
 fn align(ui: &mut Ui, font: Font, rect: Rect, text: &str, cell: &Shown, color: u32) -> f32 {
     let free = rect.w as f32 - ui.text.width(font, text);
     let shift = if cell.right {
-        free
+        // Text that does not fit shows its start.
+        free.max(0.0)
     } else if cell.center {
         (free / 2.0).max(0.0)
     } else {
@@ -1786,5 +1824,170 @@ fn loading(progress: f32) -> String {
         String::new()
     } else {
         format!("Loading {}%", (progress * 100.0) as u32)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::doc::tests::{fixture, ui};
+    use super::*;
+    use kilat_core::office::sheet::{Anchor, Chart, ChartKind, Grouping, Plot, Series};
+
+    const AREA: Rect = Rect::new(0, 0, 1000, 700);
+
+    fn grid() -> Grid {
+        let workbook = Arc::new(Workbook::open(&fixture("view.xlsx")).unwrap());
+        let mut grid = Grid::workbook(workbook.clone());
+        grid.start_sheet(0);
+        workbook
+            .load_sheet(0, &mut |event| {
+                grid.add(0, event);
+                true
+            })
+            .unwrap();
+        // The frame of the selection would be in the way.
+        grid.caret = (20, 0);
+        grid.anchor = grid.caret;
+
+        grid
+    }
+
+    fn cell(grid: &Grid, row: i32, column: usize) -> Rect {
+        let (left, right) = (grid.edge(column) as i32, grid.edge(column + 1) as i32);
+
+        Rect::new(
+            grid.body.x + left,
+            grid.body.y + row * grid.row_height,
+            right - left - 1,
+            grid.row_height - 1,
+        )
+    }
+
+    fn pixels(ui: &Ui, rect: Rect) -> Vec<u32> {
+        let mut pixels = Vec::new();
+
+        for y in rect.y..rect.bottom() {
+            let start = (y * AREA.w + rect.x) as usize;
+            pixels.extend(&ui.canvas.pixels()[start..start + rect.w as usize]);
+        }
+
+        pixels
+    }
+
+    fn column_chart(from: Anchor, to: ChartEnd) -> Chart {
+        Chart {
+            from,
+            to,
+            title: String::new(),
+            x_title: String::new(),
+            y_title: String::new(),
+            legend: None,
+            value_format: "General".into(),
+            second_format: "General".into(),
+            plots: vec![Plot {
+                kind: ChartKind::Column,
+                grouping: Grouping::Clustered,
+                secondary_axis: false,
+                series: vec![Series {
+                    values: vec![Some(1.0); 4],
+                    ..Series::default()
+                }],
+            }],
+        }
+    }
+
+    #[test]
+    fn a_merged_cell_does_not_show_its_neighbour() {
+        let (mut ui, mut grid) = (ui(AREA.w, AREA.h), grid());
+        grid.draw(&mut ui, AREA, false);
+        let first = pixels(&ui, cell(&grid, 0, 0));
+        assert!(first.contains(&rgb(0xFFFF00)));
+        let merged = pixels(&ui, cell(&grid, 0, 1));
+        assert!(merged.iter().all(|p| *p == ui.theme.editor));
+    }
+
+    #[test]
+    fn a_hidden_column_shows_nothing() {
+        let (mut ui, mut grid) = (ui(AREA.w, AREA.h), grid());
+        grid.draw(&mut ui, AREA, false);
+        assert_eq!(grid.edge(4), grid.edge(5));
+        let after = pixels(&ui, cell(&grid, 1, 5));
+        assert!(after.iter().all(|p| *p == ui.theme.editor));
+        // Hiding H and everything after it changes no other width.
+        assert_eq!(grid.edge(7) - grid.edge(6), 64.0);
+        assert_eq!(grid.edge(8), grid.edge(7));
+    }
+
+    #[test]
+    fn a_number_without_room_does_not_look_like_another_one() {
+        let (mut ui, mut grid) = (ui(AREA.w, AREA.h), grid());
+        grid.draw(&mut ui, AREA, false);
+        let (one, other) = (pixels(&ui, cell(&grid, 2, 3)), pixels(&ui, cell(&grid, 3, 3)));
+        assert!(one == other, "without room, every number looks the same");
+        assert!(one.iter().any(|p| *p != ui.theme.editor));
+    }
+
+    #[test]
+    fn a_large_frozen_part_leaves_room_to_scroll() {
+        let (mut ui, mut grid) = (ui(AREA.w, AREA.h), grid());
+        let frozen = Layout {
+            default_width: 64.0,
+            default_height: 20.0,
+            frozen_rows: 1_000_000,
+            frozen_cols: 16_000,
+            ..Layout::default()
+        };
+        grid.add(0, SheetEvent::Layout(frozen));
+        grid.draw(&mut ui, AREA, false);
+        let (rows, columns) = grid.frozen();
+        let height = rows as i32 * grid.row_height;
+        assert!(rows > 5 && height <= grid.body.h * 2 / 3);
+        assert!(columns > 2 && grid.edge(columns) <= (grid.body.w * 2 / 3) as f64);
+        // The first row that scrolls comes right after the last one that does not.
+        let below = grid.cell_at(grid.body.x + 5, grid.body.y + height + 2);
+        assert_eq!(below.0, rows);
+    }
+
+    #[test]
+    fn a_chart_moves_with_the_cells_below_it() {
+        let (mut ui, mut grid) = (ui(AREA.w, AREA.h), grid());
+        let layout = Layout {
+            default_width: 64.0,
+            default_height: 20.0,
+            frozen_rows: 10,
+            ..Layout::default()
+        };
+        grid.add(0, SheetEvent::Layout(layout));
+        let at = |row, col| Anchor {
+            row,
+            col,
+            ..Anchor::default()
+        };
+        let charts = vec![
+            column_chart(at(1, 1), ChartEnd::Cell(at(8, 5))),
+            column_chart(at(100, 1), ChartEnd::Size(200.0, 100.0)),
+        ];
+        grid.add(0, SheetEvent::Charts(charts));
+        grid.draw(&mut ui, AREA, false);
+        let place = Rect::new(
+            grid.body.x + 70,
+            grid.body.y + grid.row_height + 5,
+            100,
+            6 * grid.row_height,
+        );
+        let before = pixels(&ui, place);
+        assert!(before.contains(&ui.theme.popup));
+        grid.scroll.jump_to(0.0, 400.0);
+        grid.draw(&mut ui, AREA, false);
+        assert!(
+            pixels(&ui, place) == before,
+            "the frozen rows stay, and so does the chart on them"
+        );
+
+        let Source::Book(book) = &grid.source else {
+            unreachable!()
+        };
+        let pictures: Vec<bool> = book.charts.iter().map(|c| c.has_picture()).collect();
+        assert_eq!(pictures, [true, false], "only a visible chart keeps its picture");
     }
 }

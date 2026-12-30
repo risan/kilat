@@ -79,6 +79,8 @@ pub struct TextEngine {
     pixels: Vec<u8>,
     shaped: HashMap<(Font, Box<str>), Rc<Shaped>>,
     pub mono_family: String,
+    /// Grows when all fonts are forgotten. Until then a `Font` stays valid.
+    pub generation: u32,
 }
 
 /// One piece of a line that is measured and drawn in its own way.
@@ -148,11 +150,13 @@ impl TextEngine {
             pixels: Vec::new(),
             shaped: HashMap::new(),
             mono_family: String::new(),
+            generation: 0,
         })
     }
 
     /// Forgets all fonts, after the font or the scale of the screen changed.
     pub fn clear(&mut self) {
+        self.generation += 1;
         self.fonts.clear();
         self.by_key.clear();
         self.faces.clear();

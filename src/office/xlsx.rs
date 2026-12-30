@@ -70,7 +70,11 @@ pub fn open(file: SharedFile) -> Result<Workbook> {
     let mut strings = Strings::default();
     if let Some(part) = part("sharedStrings") {
         // Damaged strings are no reason to hide the numbers.
-        let _ = package.read(part, |input| read_strings(input, &mut strings));
+        let result = package.read(part, |input| read_strings(input, &mut strings));
+        if result.is_err() {
+            package.mark_incomplete();
+        }
+
         strings.shrink();
     }
 
@@ -559,6 +563,7 @@ impl SheetReader<'_, '_> {
                         self.read_setting(&element);
                     }
                 }
+                Event::Eof if self.in_data => bail!("the sheet is incomplete"),
                 Event::Eof => break,
                 _ => {}
             }

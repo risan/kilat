@@ -2,7 +2,9 @@
 
 use super::cfb::{Container, u16_at, u32_at};
 use super::file::SharedFile;
-use super::word::{Block, Document, Inline, Paragraph, TextStyle};
+use super::word::{
+    Block, Document, Inline, MAX_ITEMS, MAX_TEXT, Paragraph, TOO_LARGE, TextStyle, UNREADABLE,
+};
 use anyhow::{Context, Result, bail};
 use std::io::{Read, Seek, SeekFrom};
 
@@ -10,8 +12,6 @@ const PASSWORD: &str = "This file is protected with a password. Remove the passw
 const DAMAGED: &str = "the document is damaged";
 /// The `fib` starts the main stream; the offset of the piece table is the last field used here.
 const FIB_SIZE: u64 = 0x1AA;
-/// Word itself stops at 512 MB.
-const MAX_TEXT: usize = 512 << 20;
 
 /// A run of text in the main stream.
 struct Piece {
@@ -55,6 +55,7 @@ pub fn open(file: SharedFile) -> Result<Document> {
 
     let mut cleaner = Cleaner::default();
     let mut left = length.min(MAX_TEXT);
+    let mut cut = false;
     let mut bytes = Vec::new();
     for piece in read_pieces(&clx).context(DAMAGED)? {
         let chars = piece.chars.min(left);
@@ -62,6 +63,7 @@ pub fn open(file: SharedFile) -> Result<Document> {
         bytes.clear();
         main.seek(SeekFrom::Start(piece.offset))?;
         main.by_ref().take(size as u64).read_to_end(&mut bytes)?;
+        cut |= bytes.len() < size;
         left -= chars;
         if piece.compressed {
             cleaner.add(&encoding_rs::WINDOWS_1252.decode_without_bom_handling(&bytes).0);
@@ -69,7 +71,7 @@ pub fn open(file: SharedFile) -> Result<Document> {
             cleaner.add(&encoding_rs::UTF_16LE.decode_without_bom_handling(&bytes).0);
         }
 
-        if left == 0 {
+        if left == 0 || cleaner.is_full() {
             break;
         }
     }
@@ -79,10 +81,19 @@ pub fn open(file: SharedFile) -> Result<Document> {
         cleaner.end_paragraph();
     }
 
+    let warning = if length > MAX_TEXT || cleaner.is_full() {
+        Some(TOO_LARGE)
+    } else if cut || left > 0 {
+        Some(UNREADABLE)
+    } else {
+        None
+    };
+
     Ok(Document {
         blocks: cleaner.blocks,
         images: Vec::new(),
         text_width: 468.0,
+        warning: warning.map(str::to_owned),
     })
 }
 
@@ -129,11 +140,20 @@ struct Cleaner {
     /// Fields that are still in their code, which is not shown.
     codes: usize,
     last_was_cell: bool,
+    items: usize,
 }
 
 impl Cleaner {
+    fn is_full(&self) -> bool {
+        self.items >= MAX_ITEMS
+    }
+
     fn add(&mut self, text: &str) {
         for char in text.chars() {
+            if self.is_full() {
+                return;
+            }
+
             match char {
                 '\x13' => {
                     self.fields.push(false);
@@ -169,6 +189,7 @@ impl Cleaner {
                         self.end_paragraph();
                     }
 
+                    self.items += 1;
                     self.blocks.push(Block::PageBreak);
                 }
                 '\x1E' => self.text.push('-'),
@@ -183,12 +204,14 @@ impl Cleaner {
 
     fn push(&mut self, inline: Inline) {
         self.end_text();
+        self.items += 1;
         self.content.push(inline);
     }
 
     fn end_text(&mut self) {
         if !self.text.is_empty() {
             let text = std::mem::take(&mut self.text);
+            self.items += 1;
             self.content.push(Inline::Text {
                 text,
                 style: TextStyle::default(),
@@ -199,6 +222,7 @@ impl Cleaner {
 
     fn end_paragraph(&mut self) {
         self.end_text();
+        self.items += 1;
         self.blocks.push(Block::Paragraph(Paragraph {
             content: std::mem::take(&mut self.content),
             line_spacing: 1.0,

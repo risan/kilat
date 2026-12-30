@@ -1,15 +1,17 @@
 //! The zip container of .xlsx and .docx files: parts and the relationships between them.
 
 use super::file::SharedFile;
-use super::xml::Tree;
+use super::xml::{self, Tree};
 use anyhow::{Context, Result, anyhow};
 use std::collections::HashMap;
 use std::io::{self, BufReader, Read};
+use std::sync::atomic::{AtomicBool, Ordering};
 use zip::ZipArchive;
-use zip::read::{ZipFile, ZipReadOptions};
+use zip::read::ZipFile;
 
 pub struct Package {
     archive: ZipArchive<SharedFile>,
+    incomplete: AtomicBool,
 }
 
 pub struct Relation {
@@ -46,7 +48,19 @@ impl Package {
     pub fn open(file: SharedFile) -> Result<Package> {
         let archive = ZipArchive::new(file).context("the file is damaged or incomplete")?;
 
-        Ok(Package { archive })
+        Ok(Package {
+            archive,
+            incomplete: AtomicBool::new(false),
+        })
+    }
+
+    /// Notes that something of the file is not shown.
+    pub fn mark_incomplete(&self) {
+        self.incomplete.store(true, Ordering::Relaxed);
+    }
+
+    pub fn is_incomplete(&self) -> bool {
+        self.incomplete.load(Ordering::Relaxed)
     }
 
     fn index(&self, part: &str) -> Option<usize> {
@@ -69,30 +83,45 @@ impl Package {
         self.index(part).is_some()
     }
 
+    /// A wrong checksum is an error at the end of the part, after all of its content was read.
     pub fn read<T>(&self, part: &str, read: impl FnOnce(PartReader) -> Result<T>) -> Result<T> {
         let index = self
             .index(part)
             .ok_or_else(|| anyhow!("the file has no part {part:?}"))?;
         let mut archive = self.archive.clone();
-        // The checksum is ignored: what can be read of a damaged file is better than nothing.
-        let options = ZipReadOptions::new().ignore_crc32(true);
-        let file = archive.by_index_with_options(index, options)?;
+        let file = archive.by_index(index)?;
         let left = (64 << 20) + file.compressed_size().saturating_mul(100);
 
         read(BufReader::with_capacity(64 << 10, Budget { inner: file, left }))
     }
 
-    pub fn bytes(&self, part: &str) -> Result<Vec<u8>> {
-        self.read(part, |mut input| {
+    /// The content of a part of at most `limit` bytes, or None for a larger one. Of a damaged part
+    /// it returns what can be read.
+    pub fn bytes(&self, part: &str, limit: usize) -> Result<Option<Vec<u8>>> {
+        self.read(part, |input| {
             let mut bytes = Vec::new();
-            input.read_to_end(&mut bytes)?;
+            let result = input.take(limit as u64 + 1).read_to_end(&mut bytes);
+            if result.is_err() || bytes.len() > limit {
+                self.mark_incomplete();
+            }
 
-            Ok(bytes)
+            Ok(Some(bytes).filter(|bytes| bytes.len() <= limit))
         })
     }
 
+    /// Of a damaged part the tree holds what can be read.
     pub fn tree(&self, part: &str) -> Result<Tree> {
-        self.read(part, |input| Tree::read(input))
+        let mut tree = Tree::default();
+        let result = self.read(part, |input| tree.fill(&mut xml::reader(input), None));
+        if result.is_err() && self.has(part) {
+            self.mark_incomplete();
+        }
+
+        if tree.root().is_none() {
+            result?;
+        }
+
+        Ok(tree)
     }
 
     /// The relationships of a part, by id. Empty when it has none. `""` is the package itself.

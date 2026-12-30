@@ -7,6 +7,13 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 use std::sync::Arc;
 
+/// Paragraphs, cells and pieces of text. No real document comes near it.
+pub(super) const MAX_ITEMS: usize = 1_000_000;
+/// Bytes. Word itself allows 32 MB of text.
+pub(super) const MAX_TEXT: usize = 64 << 20;
+pub(super) const UNREADABLE: &str = "Part of this document could not be read.";
+pub(super) const TOO_LARGE: &str = "This document is too large to show completely.";
+
 /// Lengths are in points (1/72 inch).
 #[derive(Clone, Debug)]
 pub struct Document {
@@ -15,6 +22,8 @@ pub struct Document {
     pub images: Vec<Arc<[u8]>>,
     /// Page width without the margins.
     pub text_width: f32,
+    /// A sentence for the reader when something is missing.
+    pub warning: Option<String>,
 }
 
 #[derive(Clone, Debug)]

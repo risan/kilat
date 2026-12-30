@@ -154,6 +154,24 @@ def charts_xlsx():
     book.save(HERE / "charts.xlsx")
 
 
+def view_xlsx():
+    """What is hard to draw: a merge next to long text, hidden columns, numbers without room."""
+    book = Workbook()
+    sheet = book.active
+    sheet["A1"] = "long text that runs on"
+    sheet["A1"].fill = PatternFill("solid", fgColor="FFFFFF00")
+    sheet.merge_cells("B1:C1")
+    sheet["E2"] = "hidden text that is longer than its column"
+    sheet.column_dimensions["E"].hidden = True
+    for row, number in [(3, 123456789012), (4, 987654321098)]:
+        sheet.cell(row, 4, number).alignment = Alignment(horizontal="right")
+        sheet.cell(row, 4).number_format = "0"
+    sheet.column_dimensions["D"].width = 5
+    # Excel writes one range for all columns to the end.
+    sheet.column_dimensions.group("H", "XFD", hidden=True)
+    book.save(HERE / "view.xlsx")
+
+
 SHEET = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
 RELATION = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
 PACKAGE_RELATION = "http://schemas.openxmlformats.org/package/2006/relationships"
@@ -495,6 +513,7 @@ if __name__ == "__main__":
     styles_xlsx()
     charts_xlsx()
     by_hand_xlsx()
+    view_xlsx()
     book_xls()
     sample_docx()
     old_doc()
