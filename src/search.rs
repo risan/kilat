@@ -209,21 +209,15 @@ pub fn search(
         }
     };
 
-    if let Some(files) = wsl_files_with(root, &query.needle(), cancel) {
-        let next = AtomicUsize::new(0);
-        std::thread::scope(|scope| {
-            for _ in 0..files.len().min(16) {
-                scope.spawn(|| {
-                    let pattern = pattern.clone();
-                    let mut bytes = Vec::new();
+    if let Some(files) = wsl_files_with(root, &query.needle(), true, cancel) {
+        for_each_path(&files, || {
+            let pattern = pattern.clone();
+            let mut bytes = Vec::new();
 
-                    while let Some(path) = files
-                        .get(next.fetch_add(1, Ordering::Relaxed))
-                        .filter(|_| !done())
-                    {
-                        check(path, &mut bytes, &pattern);
-                    }
-                });
+            move |path| {
+                if !done() {
+                    check(path, &mut bytes, &pattern);
+                }
             }
         });
 
@@ -255,7 +249,12 @@ pub fn search(
 
 /// The files in a WSL folder that contain a text, in upper or lower case. None when the folder is
 /// not in WSL or git there gives no answer; then the caller has to read all files itself.
-pub(crate) fn wsl_files_with(root: &Path, text: &str, cancel: &AtomicBool) -> Option<Vec<PathBuf>> {
+pub(crate) fn wsl_files_with(
+    root: &Path,
+    text: &str,
+    skip_ignored: bool,
+    cancel: &AtomicBool,
+) -> Option<Vec<PathBuf>> {
     // One at a time: while the user types, all but the last search are cancelled.
     static TURN: Mutex<()> = Mutex::new(());
 
@@ -266,21 +265,34 @@ pub(crate) fn wsl_files_with(root: &Path, text: &str, cancel: &AtomicBool) -> Op
         return Some(Vec::new());
     }
 
-    let options = [
-        "grep",
-        "--no-index",
-        "--exclude-standard",
-        "-a",
-        "-l",
-        "-z",
-        "-i",
-        "-F",
-        "-e",
-    ];
-    let (code, output) = wsl::git(root, &[&options[..], &[text]].concat())?;
+    let mut options = vec!["grep", "--no-index", "-a", "-l", "-z", "-i"];
+
+    if skip_ignored {
+        options.push("--exclude-standard");
+    }
+
+    options.extend(["-F", "-e", text]);
+    let (code, output) = wsl::git(root, &options)?;
 
     // 1 means that nothing was found.
     (code <= 1).then(|| wsl_paths(&output).map(|p| git::join(root, p)).collect())
+}
+
+/// Runs work on all paths in several threads. `worker` makes the function for each thread.
+pub(crate) fn for_each_path<F: FnMut(&Path)>(paths: &[PathBuf], worker: impl Fn() -> F + Sync) {
+    let next = AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        // Reading over the WSL share is mostly waiting.
+        for _ in 0..paths.len().min(16) {
+            scope.spawn(|| {
+                let mut work = worker();
+
+                while let Some(path) = paths.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    work(path);
+                }
+            });
+        }
+    });
 }
 
 fn wsl_paths(output: &[u8]) -> impl Iterator<Item = &str> {
@@ -472,6 +484,18 @@ pub fn rank<'a>(query: &str, items: impl Iterator<Item = &'a str>, limit: usize)
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn each_path_is_visited_once() {
+        let paths: Vec<PathBuf> = (0..100).map(|i| i.to_string().into()).collect();
+        let seen = Mutex::new(Vec::new());
+        for_each_path(&paths, || {
+            |path: &Path| seen.lock().unwrap().push(path.to_owned())
+        });
+        let mut seen = seen.into_inner().unwrap();
+        seen.sort_by_key(|p| p.to_str().unwrap().parse::<u32>().unwrap());
+        assert_eq!(seen, paths);
+    }
+
     #[test]
     fn the_needle_is_in_every_match() {
         let needle = |text: &str, regex| {

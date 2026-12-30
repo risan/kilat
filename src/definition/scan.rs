@@ -4,6 +4,7 @@
 use super::resolve::{Family, family};
 use super::source::{MAX_FILE, Source};
 use super::{DefKind, Location};
+use crate::search::{for_each_path, wsl_files_with};
 use crate::syntax::Lang;
 use ignore::{WalkBuilder, WalkState};
 use memchr::memmem;
@@ -44,6 +45,28 @@ pub fn scan(folder: &Path, query: &Query, dependencies: bool, cancel: &AtomicBoo
 
     let finder = memmem::Finder::new(needle);
     let found = Mutex::new(Vec::new());
+    let look = |path: &Path| {
+        let candidates = search_file(path, query, &finder);
+
+        if !candidates.is_empty()
+            && let Ok(mut found) = found.lock()
+        {
+            found.extend(candidates);
+        }
+    };
+
+    if let Some(files) = wsl_files_with(folder, needle, !dependencies, cancel) {
+        for_each_path(&files, || {
+            |path| {
+                if !cancel.load(Ordering::Relaxed) {
+                    look(path);
+                }
+            }
+        });
+
+        return best(found.into_inner().unwrap_or_default());
+    }
+
     let threads = std::thread::available_parallelism().map_or(1, |count| count.get().div_ceil(2));
     let mut walk = WalkBuilder::new(folder);
     walk.threads(threads)
@@ -63,13 +86,7 @@ pub fn scan(folder: &Path, query: &Query, dependencies: bool, cancel: &AtomicBoo
             if let Ok(entry) = entry
                 && entry.file_type().is_some_and(|kind| kind.is_file())
             {
-                let candidates = search_file(entry.path(), query, &finder);
-
-                if !candidates.is_empty()
-                    && let Ok(mut found) = found.lock()
-                {
-                    found.extend(candidates);
-                }
+                look(entry.path());
             }
 
             WalkState::Continue

@@ -1,0 +1,22 @@
+write util.ts export function area(w: number, h: number) {\n  return w * h;\n}\n
+write main.ts import { area } from './util';\n\nconst size = area(2, 3);\n
+open main.ts
+folder .
+key ctrl+end
+key up
+key end
+key left
+key left
+key left
+key left
+key left
+key left
+key left
+key left
+key f12
+wait 600
+expect-title util.ts
+expect-line 1
+key alt+left
+expect-title main.ts
+expect-line 3
