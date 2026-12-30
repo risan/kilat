@@ -55,3 +55,6 @@ strip = true
 
 [profile.dev]
 opt-level = 1
+
+[dev-dependencies]
+calamine = "0.41"
