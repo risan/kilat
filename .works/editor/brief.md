@@ -8,7 +8,7 @@ Risk: high (it writes the user's files; it reads untrusted documents)
 - AC2 Searches a project with streamed results, honours .gitignore: search tests
 - AC3 Ctrl+click and F12 go to the definition: `tests/definition.rs`
 - AC4 Shows changed lines, the list of changed files and a side by side diff: git tests, screenshot
-- AC5 Opens .csv, .xls and .xlsx as a grid, charts included: `tests/sheet.rs`, screenshot
+- AC5 Opens .csv, .xls and .xlsx as a grid, with the charts of .xlsx (the user left out those of old .xls files): `tests/sheet.rs`, screenshot
 - AC6 Opens a CSV of 1 GB: first rows at once, memory does not grow with the file: measured
 - AC7 Opens .docx with styles, lists, tables and images, and .doc as text: `tests/word.rs`, screenshot
 - AC8 Starts faster and uses less memory than Zed and Sublime Text on this PC: measured
