@@ -13,7 +13,6 @@ use regex::Regex;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Instant;
 
 const MAX_ROWS: u64 = 1_048_576;
 const MAX_COLUMNS: usize = 16_384;
@@ -925,7 +924,7 @@ impl Grid {
             self.reveal_caret();
         }
 
-        ui.animating |= self.scroll.tick(Instant::now());
+        ui.animating |= self.scroll.tick(ui.now);
         ui.canvas.fill(area, theme.editor);
         ui.hit(area, Action::View, Cursor::Arrow);
 

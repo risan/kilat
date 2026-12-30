@@ -172,12 +172,12 @@ fn step(app: &mut App, line: &str, folder: &Path) -> Result<()> {
         }
         "time" => {
             // The time of full frames, without the first one that fills the caches.
-            app.draw(app.ui.canvas.bounds());
+            app.render(app.ui.canvas.bounds(), |_, _| {});
             let started = Instant::now();
             const FRAMES: u32 = 100;
 
             for _ in 0..FRAMES {
-                app.draw(app.ui.canvas.bounds());
+                app.render(app.ui.canvas.bounds(), |_, _| {});
             }
 
             println!(
@@ -193,7 +193,7 @@ fn step(app: &mut App, line: &str, folder: &Path) -> Result<()> {
     }
 
     app.receive();
-    app.draw(app.ui.canvas.bounds());
+    app.render(app.ui.canvas.bounds(), |_, _| {});
 
     Ok(())
 }
@@ -204,7 +204,7 @@ fn settle(app: &mut App, time: Duration) {
 
     loop {
         app.receive();
-        app.draw(app.ui.canvas.bounds());
+        app.render(app.ui.canvas.bounds(), |_, _| {});
 
         if Instant::now() >= end && !app.ui.animating {
             return;
@@ -258,7 +258,7 @@ fn parse_key(text: &str) -> Result<(VIRTUAL_KEY, Mods)> {
     Ok((key, mods))
 }
 
-fn write_bitmap(app: &App, path: &Path) -> Result<()> {
+fn write_bitmap(app: &mut App, path: &Path) -> Result<()> {
     let bounds = app.ui.canvas.bounds();
     let size = bounds.w as u32 * bounds.h as u32 * 4;
     let mut data = Vec::with_capacity(size as usize + 54);
@@ -272,7 +272,9 @@ fn write_bitmap(app: &App, path: &Path) -> Result<()> {
     data.extend(1u16.to_le_bytes());
     data.extend(32u16.to_le_bytes());
     data.extend([0; 24]);
-    data.extend(app.ui.canvas.pixels().iter().flat_map(|p| p.to_le_bytes()));
+    app.render(bounds, |_, pixels| {
+        data.extend(pixels.iter().flat_map(|p| p.to_le_bytes()))
+    });
     std::fs::write(path, data)?;
 
     Ok(())

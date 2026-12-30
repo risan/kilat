@@ -7,7 +7,6 @@ use kilat_core::git;
 use kilat_core::syntax::{Highlighter, Kind, Lang, Span, StateId};
 use std::ops::Range;
 use std::path::Path;
-use std::time::Instant;
 
 struct Side {
     text: String,
@@ -203,7 +202,7 @@ impl DiffView {
             self.scroll.set_size(body, body.w as f64 + extra, content);
         }
 
-        ui.animating |= self.scroll.tick(Instant::now());
+        ui.animating |= self.scroll.tick(ui.now);
         let old_clip = ui.canvas.push_clip(body);
         let first = (self.scroll.y / height as f64) as usize;
         let last = (first + (body.h / height) as usize + 2).min(self.rows.len());

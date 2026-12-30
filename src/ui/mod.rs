@@ -54,6 +54,8 @@ pub struct Ui {
     pub caret_rect: Rect,
     /// Something moves; draw the next frame too.
     pub animating: bool,
+    /// The time of the frame. All bands of a frame see the same time, so they fit together.
+    pub now: Instant,
 }
 
 impl Ui {
@@ -294,6 +296,10 @@ impl Scroll {
         if dx.abs() < 0.5 && dy.abs() < 0.5 {
             self.stop();
             return false;
+        }
+
+        if self.last == Some(now) {
+            return true;
         }
 
         let elapsed = self

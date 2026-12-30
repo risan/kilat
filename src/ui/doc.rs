@@ -8,7 +8,6 @@ use kilat_core::office::word::{Align, Block, Document, Inline, Paragraph, Table,
 use regex::Regex;
 use std::ops::Range;
 use std::sync::Arc;
-use std::time::Instant;
 
 const PAPER: u32 = rgb(0xFFFFFF);
 const INK: u32 = rgb(0x1F2329);
@@ -160,7 +159,7 @@ impl DocView {
                 .reveal_y(y, y + self.lines[line].height as f64, area.h as f64 * 0.3);
         }
 
-        ui.animating |= self.scroll.tick(Instant::now());
+        ui.animating |= self.scroll.tick(ui.now);
         let old = ui.canvas.push_clip(area);
         let top = area.y - self.scroll.y.round() as i32;
         let paper = Rect::new(

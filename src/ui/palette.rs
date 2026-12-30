@@ -8,7 +8,6 @@ use kilat_core::search;
 use kilat_core::syntax::Lang;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Instant;
 
 const LIMIT: usize = 200;
 
@@ -244,7 +243,7 @@ impl Palette {
         let list = Rect::new(rect.x + ui.px(6.0), inner.y, rect.w - ui.px(12.0), list_height);
         self.scroll
             .set_size(list, 0.0, (self.shown.len() as i32 * row) as f64);
-        ui.animating |= self.scroll.tick(Instant::now());
+        ui.animating |= self.scroll.tick(ui.now);
         let old = ui.canvas.push_clip(list);
         let first = (self.scroll.y / row as f64) as usize;
 

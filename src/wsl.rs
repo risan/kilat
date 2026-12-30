@@ -150,13 +150,13 @@ mod tests {
         assert_eq!(shell.run("exit 3", PATIENCE), Some((3, Vec::new())));
         let odd = "it's $HOME; `ls` \"x\" \\";
         assert_eq!(
-            shell.run(&format!("printf %s {}", quote(odd))),
+            shell.run(&format!("printf %s {}", quote(odd)), PATIENCE),
             Some((0, odd.into()))
         );
         let (code, output) = shell.run("head -c 300000 /dev/zero", PATIENCE).unwrap();
         assert_eq!((code, output.len()), (0, 300_000));
         assert_eq!(
-            shell.run("cat"),
+            shell.run("cat", PATIENCE),
             Some((0, Vec::new())),
             "a command cannot read the next one"
         );

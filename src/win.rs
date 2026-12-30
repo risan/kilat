@@ -605,43 +605,35 @@ fn paint(hwnd: HWND) {
         let clip = Rect::new(r.left, r.top, r.right - r.left, r.bottom - r.top);
 
         with_app(|app| {
-            if clip.is_empty() {
-                return;
-            }
-
-            app.draw(clip);
-            let bounds = app.ui.canvas.bounds();
-            let clip = clip.intersect(bounds);
-            let info = BITMAPINFO {
-                bmiHeader: BITMAPINFOHEADER {
-                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                    biWidth: bounds.w,
-                    // Negative: the first row is at the top.
-                    biHeight: -clip.h,
-                    biPlanes: 1,
-                    biBitCount: 32,
-                    biCompression: BI_RGB.0,
+            app.render(clip.intersect(app.ui.canvas.bounds()), |band, pixels| {
+                let info = BITMAPINFO {
+                    bmiHeader: BITMAPINFOHEADER {
+                        biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                        biWidth: band.w,
+                        // Negative: the first row is at the top.
+                        biHeight: -band.h,
+                        biPlanes: 1,
+                        biBitCount: 32,
+                        biCompression: BI_RGB.0,
+                        ..Default::default()
+                    },
                     ..Default::default()
-                },
-                ..Default::default()
-            };
-            // Only the rows that changed are handed to Windows.
-            let rows =
-                &app.ui.canvas.pixels()[(clip.y * bounds.w) as usize..(clip.bottom() * bounds.w) as usize];
-            SetDIBitsToDevice(
-                dc,
-                clip.x,
-                clip.y,
-                clip.w as u32,
-                clip.h as u32,
-                clip.x,
-                0,
-                0,
-                clip.h as u32,
-                rows.as_ptr() as _,
-                &info,
-                DIB_RGB_COLORS,
-            );
+                };
+                SetDIBitsToDevice(
+                    dc,
+                    clip.x,
+                    band.y,
+                    clip.w as u32,
+                    band.h as u32,
+                    clip.x,
+                    0,
+                    0,
+                    band.h as u32,
+                    pixels.as_ptr() as _,
+                    &info,
+                    DIB_RGB_COLORS,
+                );
+            });
         });
 
         let _ = EndPaint(hwnd, &ps);

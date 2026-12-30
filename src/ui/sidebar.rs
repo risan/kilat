@@ -11,7 +11,6 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Instant;
 
 const ICON_FILES: char = '\u{E8B7}';
 const ICON_SEARCH: char = '\u{E721}';
@@ -371,7 +370,7 @@ impl Sidebar {
         let height = ui.px(24.0);
         self.scroll
             .set_size(area, 0.0, (count as i32 * height + ui.px(12.0)) as f64);
-        ui.animating |= self.scroll.tick(Instant::now());
+        ui.animating |= self.scroll.tick(ui.now);
         let old = ui.canvas.push_clip(area);
         let first = (self.scroll.y / height as f64) as usize;
         let shown = (area.h / height) as usize + 2;

@@ -132,11 +132,14 @@ pub struct Image {
     pub pixels: Vec<u32>,
 }
 
+/// Holds a few rows of the window at a time. Such a band fits into the cache of the processor, which
+/// makes drawing faster than into a picture of the whole window, and costs less memory.
 #[derive(Default)]
 pub struct Canvas {
     pixels: Vec<u32>,
     width: i32,
     height: i32,
+    band: Rect,
     clip: Rect,
     /// Text colour and its coverage curve, for the last few colours.
     curves: Vec<(u32, [u8; 256])>,
@@ -145,26 +148,28 @@ pub struct Canvas {
 
 impl Canvas {
     pub fn resize(&mut self, width: i32, height: i32) {
-        let (width, height) = (width.max(1), height.max(1));
+        self.width = width.max(1);
+        self.height = height.max(1);
+        self.set_band(0, 0);
+    }
 
-        if (width, height) != (self.width, self.height) {
-            self.width = width;
-            self.height = height;
-            self.pixels.clear();
-            self.pixels.resize((width * height) as usize, 0xFF00_0000);
+    /// Moves the band to the rows from `y` on. Drawing changes only pixels inside the band.
+    pub fn set_band(&mut self, y: i32, rows: i32) {
+        self.band = Rect::new(0, y, self.width, rows).intersect(self.bounds());
+        self.pixels
+            .resize((self.width * self.band.h) as usize, 0xFF00_0000);
+        self.clip = self.band;
+    }
 
-            if self.pixels.capacity() > self.pixels.len() * 2 {
-                self.pixels.shrink_to_fit();
-            }
-        }
-
-        self.clip = self.bounds();
+    pub fn band(&self) -> Rect {
+        self.band
     }
 
     pub fn bounds(&self) -> Rect {
         Rect::new(0, 0, self.width, self.height)
     }
 
+    /// The pixels of the band.
     pub fn pixels(&self) -> &[u32] {
         &self.pixels
     }
@@ -182,11 +187,11 @@ impl Canvas {
     }
 
     pub fn set_clip(&mut self, clip: Rect) {
-        self.clip = clip.intersect(self.bounds());
+        self.clip = clip.intersect(self.band);
     }
 
     fn row(&mut self, y: i32, x: i32, w: i32) -> &mut [u32] {
-        let start = (y * self.width + x) as usize;
+        let start = ((y - self.band.y) * self.width + x) as usize;
         &mut self.pixels[start..start + w as usize]
     }
 
@@ -541,6 +546,7 @@ mod tests {
     fn canvas() -> Canvas {
         let mut canvas = Canvas::default();
         canvas.resize(40, 30);
+        canvas.set_band(0, 30);
 
         canvas
     }
@@ -612,5 +618,16 @@ mod tests {
             rgb(0xFFFFFF),
         );
         assert_eq!((at(&c, 10, 5), at(&c, 5, 5), at(&c, 5, 12)), (255, 255, 255));
+    }
+
+    #[test]
+    fn a_band_has_only_its_rows() {
+        let mut canvas = Canvas::default();
+        canvas.resize(4, 10);
+        canvas.set_band(6, 100);
+        assert_eq!(canvas.band(), Rect::new(0, 6, 4, 4));
+        canvas.fill(Rect::new(1, 0, 1, 8), rgb(0xFFFFFF));
+        let lit: Vec<usize> = (0..16).filter(|i| canvas.pixels()[*i] & 1 == 1).collect();
+        assert_eq!(lit, [1, 5]);
     }
 }

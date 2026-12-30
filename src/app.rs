@@ -457,6 +457,7 @@ impl App {
             focused: true,
             caret_rect: Rect::default(),
             animating: false,
+            now: Instant::now(),
         };
         window.set_dark(theme.dark);
 
@@ -1095,7 +1096,7 @@ impl App {
                 }
 
                 if let Some(error) = error {
-                    self.say(&format!("Part of this sheet could not be read: {error}"));
+                    self.say(&format!("Part of this sheet could not be read: {error:#}"));
                 }
             }
             Msg::Rows => {}
@@ -2551,8 +2552,22 @@ impl App {
         self.redraw();
     }
 
-    /// Draws everything inside `clip`.
-    pub fn draw(&mut self, clip: Rect) {
+    /// Draws everything inside `clip`, band by band. `show` gets each band with its pixels.
+    pub fn render(&mut self, clip: Rect, mut show: impl FnMut(Rect, &[u32])) {
+        const ROWS: i32 = 128;
+        self.ui.now = Instant::now();
+        // Without pixels first: it moves the scroll positions, so that all bands see the same ones.
+        self.ui.canvas.set_band(0, 0);
+        self.draw(Rect::default());
+
+        for y in (clip.y..clip.bottom()).step_by(ROWS as usize) {
+            self.ui.canvas.set_band(y, ROWS.min(clip.bottom() - y));
+            self.draw(clip);
+            show(self.ui.canvas.band(), self.ui.canvas.pixels());
+        }
+    }
+
+    fn draw(&mut self, clip: Rect) {
         self.update_hunks();
         let bounds = self.ui.canvas.bounds();
         self.ui.canvas.set_clip(clip);

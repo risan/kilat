@@ -233,8 +233,7 @@ impl Editor {
     }
 
     /// Makes the states up to `last` known, as far as the time allows. False when there is more to do.
-    fn lex_to(&mut self, last: usize) -> bool {
-        let started = Instant::now();
+    fn lex_to(&mut self, last: usize, started: Instant) -> bool {
         let mut text = String::new();
         let mut spans = Vec::new();
         let mut count = 0;
@@ -696,13 +695,13 @@ impl Editor {
             self.scroll.skip_long_way(far);
         }
 
-        ui.animating |= self.scroll.tick(Instant::now());
+        ui.animating |= self.scroll.tick(ui.now);
         let first_row = (self.scroll.y / row_height as f64) as usize;
         let last_row = ((self.scroll.y + area.h as f64) / row_height as f64) as usize;
         let first_line = self.line_at_row(first_row);
         let last_line = self.line_at_row(last_row);
 
-        if !self.lex_to(last_line) {
+        if !self.lex_to(last_line, ui.now) {
             ui.animating = true;
         }
 
