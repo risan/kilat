@@ -1,5 +1,7 @@
 # Starts a program with a file and prints when its window appears, when text is visible in it,
-# and what it uses a few seconds later. Only processes that this script started are closed.
+# and what it uses a few seconds later. All processes of the program count. A run without visible text
+# is a failure. -Shot saves a picture of the last run, to check that the text is the right one.
+# Only processes that this script started are closed.
 param([string]$Exe, [string]$Arguments = "", [string]$Shot = "", [int]$Runs = 3, [int]$Settle = 3000)
 
 Add-Type -ReferencedAssemblies System.Drawing @"
@@ -52,12 +54,15 @@ for ($run = 1; $run -le $Runs; $run++) {
     $watch = [Diagnostics.Stopwatch]::StartNew()
     $process = if ($Arguments) { Start-Process $Exe $Arguments -PassThru } else { Start-Process $Exe -PassThru }
     $ids = [System.Collections.Generic.HashSet[uint32]]::new(); [void]$ids.Add($process.Id)
-    $window = [IntPtr]::Zero; $shown = 0; $text = 0
+    $window = [IntPtr]::Zero; $shown = 0; $text = 0; $looked = 0
     while ($watch.ElapsedMilliseconds -lt 15000 -and $text -eq 0) {
+        # Some programs open their window in a second process.
+        if ($window -eq [IntPtr]::Zero -and $watch.ElapsedMilliseconds - $looked -gt 1000) { $ids = Family $process.Id; $looked = $watch.ElapsedMilliseconds }
         if ($window -eq [IntPtr]::Zero) { $window = [Win]::Find($ids); if ($window -ne [IntPtr]::Zero) { $shown = $watch.ElapsedMilliseconds } }
         elseif ([Win]::Edges($window) -gt 150) { $text = $watch.ElapsedMilliseconds }
         Start-Sleep -Milliseconds 1
     }
+    if ($text -eq 0) { "{0}: FAILED, no text within 15 s" -f $run }
     Start-Sleep -Milliseconds $Settle
     $ids = Family $process.Id
     $family = Get-Process -Id @($ids) -ErrorAction SilentlyContinue
@@ -65,8 +70,9 @@ for ($run = 1; $run -le $Runs; $run++) {
     Start-Sleep -Milliseconds 3000
     $family | ForEach-Object { $_.Refresh() }
     $after = ($family | Measure-Object CPU -Sum).Sum
-    "{0}: window {1} ms, text {2} ms, private {3:n1} MB, working set {4:n1} MB, processes {5}, CPU to start {6:n2} s, idle CPU {7:n0} ms in 3 s" -f $run, $shown, $text,
-        (($family | Measure-Object PrivateMemorySize64 -Sum).Sum / 1MB), (($family | Measure-Object WorkingSet64 -Sum).Sum / 1MB), @($family).Count, $before, (($after - $before) * 1000)
+    $peak = ($family | Measure-Object PeakPagedMemorySize64 -Sum).Sum / 1MB
+    if ($text -ne 0) { "{0}: window {1} ms, text {2} ms, private {3:n1} MB (peak {8:n1}), working set {4:n1} MB, processes {5}, CPU to start {6:n2} s, idle CPU {7:n0} ms in 3 s" -f $run, $shown, $text,
+        (($family | Measure-Object PrivateMemorySize64 -Sum).Sum / 1MB), (($family | Measure-Object WorkingSet64 -Sum).Sum / 1MB), @($family).Count, $before, (($after - $before) * 1000), $peak }
     if ($Shot -and $run -eq $Runs) { [Win]::Save($window, $Shot) }
     if ($window -ne [IntPtr]::Zero) { [void][Win]::PostMessage($window, 0x10, [IntPtr]::Zero, [IntPtr]::Zero) }
     if (-not $process.WaitForExit(4000)) { $family | Stop-Process -Force -ErrorAction SilentlyContinue }

@@ -9,8 +9,8 @@ A small, fast text editor for Windows. It also opens large CSV files, Excel and 
 - Search in a whole project, with regular expressions. `.gitignore` is respected.
 - Changed lines in the margin, a list of changed files and a side by side diff. Needs `git`.
 - CSV and TSV files of any size as a table. You can edit cells and save.
-- Excel files (`.xlsx`, `.xlsm`, `.xls`) with formats and charts, and Word files (`.docx`, `.doc`).
-  These are read-only.
+- Excel files (`.xlsx`, `.xlsm`, `.xls`) with formats and, except for `.xls`, charts. Word files
+  (`.docx`, `.doc`). These are read-only.
 - Projects inside WSL work well: open `\\wsl.localhost\Ubuntu\home\...`. The git inside WSL is used.
 
 ## Keys
@@ -31,7 +31,8 @@ A small, fast text editor for Windows. It also opens large CSV files, Excel and 
 the files to the window that is already open.
 
 Settings are in `%APPDATA%\Kilat\settings.txt`. The environment variable `KILAT_DATA` sets another
-folder. After a crash or a shutdown, unsaved text is in the folder `recovered` next to it.
+folder. After a crash or a shutdown, unsaved text and the changed rows of tables are in the
+folder `recovered` next to it.
 
 ## Build
 

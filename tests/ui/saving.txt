@@ -25,7 +25,7 @@ expect-question The file changed on the disk
 key esc
 expect-file open.csv x,y\nother program,2\n
 # Without own changes the new version appears, at the same place.
-key ctrl+z
+key esc
 check-disk
 settle
 type mine
