@@ -1,7 +1,8 @@
 //! What one lookup may ask the disk. The paths come from the text of a project, so they must not
 //! lead out of it, also not through a link, and they must not make work without end.
 
-use std::cell::Cell;
+use std::cell::{Cell, OnceCell, RefCell};
+use std::collections::HashMap;
 use std::fs::Metadata;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -25,9 +26,11 @@ const MANIFESTS: [&str; 6] = [
 pub struct Project<'a> {
     /// The dependencies are in here too: `node_modules`, `vendor` and `.venv`.
     pub root: PathBuf,
-    /// The root with its links followed, unless the drive cannot tell.
-    real: Option<PathBuf>,
+    /// The root with its links followed, asked for the first link; None when the drive cannot tell.
+    real: OnceCell<Option<PathBuf>>,
     left: Cell<usize>,
+    /// Whether each folder that was on the way to a path is part of the project.
+    folders: RefCell<HashMap<PathBuf, bool>>,
     cancel: &'a AtomicBool,
 }
 
@@ -51,9 +54,10 @@ impl<'a> Project<'a> {
             .unwrap_or_default();
 
         Self {
-            real: std::fs::canonicalize(&root).ok(),
+            real: OnceCell::new(),
             root,
             left: Cell::new(MAX_PROBES),
+            folders: RefCell::default(),
             cancel,
         }
     }
@@ -77,16 +81,41 @@ impl<'a> Project<'a> {
             return None;
         }
 
-        let inside = match &self.real {
-            Some(real) => std::fs::canonicalize(&path).ok()?.starts_with(real),
-            // Some drives cannot tell where a path leads: then no link may be on the way.
-            None => path
-                .ancestors()
-                .take_while(|part| *part != self.root)
-                .all(|part| !part.is_symlink()),
-        };
-        let info = std::fs::metadata(&path).ok()?;
-        inside.then_some((path, info))
+        let info = self.look(&path)?;
+        Some((path, info))
+    }
+
+    /// What is at `path`, which starts with the root, when no link on the way leads out of the
+    /// project. Only links are followed to their end: that takes several round trips in WSL.
+    fn look(&self, path: &Path) -> Option<Metadata> {
+        if path == self.root {
+            return std::fs::metadata(path).ok();
+        }
+
+        let folder = path.parent()?;
+        let known = self.folders.borrow().get(folder).copied();
+        let inside = known.unwrap_or_else(|| {
+            let inside = folder == self.root || self.look(folder).is_some();
+            self.folders.borrow_mut().insert(folder.to_owned(), inside);
+            inside
+        });
+
+        if !inside {
+            return None;
+        }
+
+        let info = std::fs::symlink_metadata(path).ok()?;
+
+        if !info.is_symlink() {
+            return Some(info);
+        }
+
+        // A drive that cannot tell where its links lead gets none of them followed.
+        let root = self.real.get_or_init(|| std::fs::canonicalize(&self.root).ok());
+        let real = std::fs::canonicalize(path).ok()?;
+        real.starts_with(root.as_ref()?)
+            .then(|| std::fs::metadata(path).ok())
+            .flatten()
     }
 
     /// The path without `.` and `..`, when it is a file of the project.

@@ -311,6 +311,8 @@ fn links_are_followed_only_within_the_root() {
             ("outside/far.ts", "export const far = 1;"),
             ("outside/far.go", "package store\nfunc Far() {}"),
             ("outside/index.d.ts", "export const far: number;"),
+            ("outside/Card.vue", "<p></p>"),
+            ("inside/card.vue", "<template><Card /></template>"),
             ("inside/lib/index.ts", "export const lib = 1;"),
             (
                 "inside/node_modules/.pnpm/dep@1/node_modules/dep/index.d.ts",
@@ -339,6 +341,7 @@ fn links_are_followed_only_within_the_root() {
     };
     link("../outside", "linked");
     link("../outside/far.ts", "far_link.ts");
+    link("../../outside/Card.vue", "parts/Card.vue");
     link("../../outside/far.go", "store/far.go");
     link("../../outside", "node_modules/evil");
     link(".pnpm/dep@1/node_modules/dep", "node_modules/dep");
@@ -351,6 +354,7 @@ fn links_are_followed_only_within_the_root() {
             ("file.ts", "{ |far"),
             ("pnpm.ts", "{ |far"),
             ("main.go", "store.|Far"),
+            ("card.vue", "<|Card"),
         ],
     );
     assert!(found.is_empty(), "{found:#?}");
@@ -431,6 +435,41 @@ fn a_list_of_candidates_has_an_end() {
     let root = Path::new(&root);
     assert_eq!(targets(root, "main.vue", "<|Card").len(), 50);
     assert_eq!(targets(root, "main.ts", "other.|same").len(), 50);
+}
+
+/// Windows lets anyone make a junction, the link to a folder.
+#[cfg(windows)]
+#[test]
+fn junctions_are_followed_only_within_the_root() {
+    let walls = write_project(
+        "junctions",
+        &[
+            ("outside/far.ts", "export const far = 1;"),
+            ("inside/lib/near.ts", "export const near = 1;"),
+            (
+                "inside/main.ts",
+                "import { far } from \"./out/far\";\nimport { near } from \"./in/near\";",
+            ),
+        ],
+    );
+    let walls = Path::new(&walls);
+
+    for (name, target) in [("out", "outside"), ("in", "lib")] {
+        let target = match name {
+            "in" => walls.join("inside").join(target),
+            _ => walls.join(target),
+        };
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .args([walls.join("inside").join(name), target])
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+    }
+
+    let root = walls.join("inside");
+    assert!(escapes(&root, &[("main.ts", "{ |far")]).is_empty());
+    assert_eq!(targets(&root, "main.ts", "{ |near"), [root.join("in/near.ts")]);
 }
 
 /// Stops the lookup after some seconds, so that a wrong one fails and does not hang.

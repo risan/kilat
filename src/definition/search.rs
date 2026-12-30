@@ -674,7 +674,10 @@ impl Search<'_> {
         let file = format!("{name}.vue");
         let walk = ignore::WalkBuilder::new(root).require_git(false).build();
         let entries = walk.take_while(|_| !self.cancelled()).flatten();
-        let found = entries.filter(|entry| entry.file_name().to_str() == Some(&file));
+        // Like the scan of the project: no links, which may lead out of it.
+        let found = entries.filter(|entry| {
+            entry.file_name().to_str() == Some(&file) && entry.file_type().is_some_and(|kind| kind.is_file())
+        });
         found
             .take(MAX_RESULTS)
             .map(|entry| file_start(entry.path()))
