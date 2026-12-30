@@ -41,8 +41,8 @@ svg { width: 1.25em; height: 1.25em; fill: none; stroke: currentColor; stroke-wi
 
 /* The first screen */
 header { position: absolute; inset: 0 0 auto; z-index: 3; display: flex; justify-content: space-between; align-items: center; padding-top: 1.1rem; }
-.brand { display: flex; align-items: center; gap: .3rem; font: 750 1.35rem/1 var(--display); letter-spacing: -.02em; text-decoration: none; }
-.brand img { width: 3rem; margin: -.3rem 0 -.3rem -.5rem; }
+.brand { display: flex; align-items: center; gap: .6rem; font: 750 1.35rem/1 var(--display); letter-spacing: -.02em; text-decoration: none; }
+.brand img { width: 2.6rem; }
 nav { display: flex; gap: 1.6rem; font-size: .9375rem; font-weight: 550; }
 nav a { text-decoration: none; }
 nav a:hover { text-decoration: underline; }
@@ -54,13 +54,14 @@ h1 { font-size: clamp(3rem, 5vw, 4.4rem); line-height: .94; letter-spacing: -.04
 .pitch > p { margin: 1rem 0 1.25rem; font-size: 1.0625rem; }
 .pitch .small { margin: .7rem 0 0; font-size: .875rem; }
 .steps { grid-area: steps; align-self: end; display: grid; gap: .6rem; margin-top: 1.4rem; }
-.steps button { position: relative; display: block; width: 100%; padding: .6rem 1rem .8rem; border: 0; border-radius: 10px; background: #ffffff38; text-align: left; cursor: pointer; }
-.steps b { display: block; font: 700 1.0625rem/1.3 var(--display); }
-.steps span { display: block; font-size: .875rem; line-height: 1.4; }
+.steps button { position: relative; display: grid; grid-template-columns: 2.7rem 1fr; column-gap: .8rem; align-content: center; width: 100%; min-height: 4.1rem; overflow: hidden; padding: .55rem .9rem .65rem .7rem; border: 0; border-radius: 10px; background: #ffffff38; text-align: left; cursor: pointer; }
+.steps img { grid-row: 1 / 3; align-self: center; width: 2.7rem; }
+.steps b { align-self: end; font: 700 1.0625rem/1.3 var(--display); }
+.steps span { grid-column: 2; font-size: .875rem; line-height: 1.35; }
 .steps button:disabled { color: inherit; cursor: default; }
 .steps button:enabled:hover { background: #ffffff70; }
 .steps [aria-current], .steps [aria-current]:enabled:hover { background: #ffffffc9; }
-.steps [aria-current]::after { content: ""; position: absolute; inset: auto 1rem .4rem; height: 3px; border-radius: 3px; background: var(--coral); transform-origin: left; animation: fill var(--time, 7s) linear forwards; }
+.steps [aria-current]::after { content: ""; position: absolute; inset: auto 0 0; height: 2px; background: var(--coral); transform-origin: left; animation: fill var(--time, 7s) linear forwards; }
 @keyframes fill { from { transform: scaleX(0); } }
 .pause { grid-area: pause; justify-self: start; display: flex; align-items: center; gap: .4rem; margin: .5rem 0 0 .6rem; padding: .3rem; border: 0; background: none; font-size: .8125rem; font-weight: 600; cursor: pointer; }
 .pause svg { width: 1rem; }
@@ -167,9 +168,7 @@ td:nth-child(2) { text-align: left; }
 #speed .act { margin-top: 1.6rem; }
 #speed p { color: #d9cfe2; }
 #speed .small { grid-column: 1; align-self: end; }
-label { cursor: pointer; }
-.act label { display: flex; align-items: center; gap: .5rem; color: #fff; font-size: .9375rem; }
-input[type="checkbox"] { width: 1.1rem; height: 1.1rem; accent-color: var(--lime); }
+#speed .act > span { flex: 1 1 11rem; font-size: .875rem; line-height: 1.4; }
 .jars { grid-area: 1 / 2 / 3; display: grid; grid-template-columns: repeat(3, 1fr); gap: 1.5rem; text-align: center; }
 .glass { position: relative; aspect-ratio: 480 / 766; max-width: 15rem; margin: 0 auto 1rem; }
 .glass canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
@@ -179,64 +178,66 @@ input[type="checkbox"] { width: 1.1rem; height: 1.1rem; accent-color: var(--lime
 .ms small { font-size: 1rem; }
 .mb { margin-top: .4rem; font-size: .9375rem; }
 
-/* One gigabyte. The script moves the world, the hills and the time of the day. */
-.giga { overflow: clip; padding: 4.5rem 0 3.5rem; background: #ffd8c7; }
+/* One gigabyte. All places on the map are in km: --k is the length of one. The paper goes from 0 to 74.1. */
+.giga { container-type: inline-size; overflow: clip; padding: 4.5rem 0 3.5rem; background: #ffd8c7; }
 .giga > .wrap:first-child { display: flex; flex-wrap: wrap; align-items: end; justify-content: space-between; gap: 1.4rem 3rem; }
 .giga .intro { max-width: 44rem; }
-.scene { --fly: 32%; position: relative; height: 29rem; margin-top: 2rem; background: linear-gradient(var(--sky, #ffcf9f), var(--low, #fff1d2) 80%); }
-.scene > * { position: absolute; }
-.sky, .hills { inset: 0; }
-.sky { overflow: hidden; }
-.sky img { position: absolute; left: 0; top: 2.2rem; width: 8rem; opacity: calc(.95 - .75 * var(--night)); }
-.sky img:nth-of-type(2) { top: 8.4rem; width: 5.5rem; }
-.sky img:nth-of-type(3) { top: 4.6rem; width: 6.6rem; }
-.stars { position: absolute; inset: 0; background: url(/img/stars.svg) 0 0 / 40rem 16rem; opacity: var(--night, 0); }
-.sun { position: absolute; left: 0; top: 0; width: 5rem; height: 5rem; border-radius: 50%; background: #fff6b8; box-shadow: 0 0 3rem 1rem #fff3a566; }
-.hills { mask: 0 100% repeat-x; }
-.hills.far { background: #cbd9a0; bottom: 2rem; mask-image: url(/img/hills-far.svg); mask-size: 100rem 16rem; }
-.hills.near { background: #93c25f; mask-image: url(/img/hills-near.svg); mask-size: 87.5rem 9.4rem; }
-.world { left: var(--fly); bottom: 0; height: 100%; transform: translateX(var(--x)); will-change: transform; }
-.paper { position: absolute; left: 0; bottom: .7rem; height: 3.4rem; border-bottom: .35rem solid #d9c79f; background: #fffaf0 url(/img/paper.svg) 0 0 / 10.5rem 3.05rem; filter: brightness(var(--light)); transform: skewX(-35deg); transform-origin: 0 100%; }
-.spot { position: absolute; bottom: 3rem; width: max-content; transform-origin: 0 100%; }
-.spot img { width: auto; filter: brightness(var(--light)); height: 13.5rem; max-width: none; margin-left: 4.5rem; }
-.spot[data-km="0"] img { height: 8.6rem; margin: 0 0 -1.6rem -9.2rem; }
-.spot[data-km="33"] img { height: 10.6rem; }
-.spot[data-km="42.2"] img, .spot[data-km="74.1"] img { height: 11.5rem; }
-.spot b { display: block; width: max-content; margin: 0 0 .7rem 4.5rem; padding: .35rem .8rem; border-radius: 8px; background: var(--ink); color: #fff; font-size: .9375rem; font-weight: 600; }
-.tree img { height: 6.2rem; margin: 0; }
-.guide { left: var(--fly); bottom: 5.2rem; width: 8.5rem; height: 8.5rem; margin-left: -4.25rem; }
-.guide::before { content: ""; position: absolute; inset: 0 -70% -70%; background: radial-gradient(#eaff7a, #eaff7a55 30%, #eaff7a00 65%); opacity: calc(.25 + .5 * var(--night)); }
+.scene, .road { --k: calc(max(12.5px * 91.5, min(100cqw - 1rem, max(90rem, 62cqw))) / 91.5); --start: calc((100cqw - 91.5 * var(--k)) / 2 + 8.4 * var(--k)); }
+.scene { position: relative; height: calc(34 * var(--k)); margin-top: 2rem; overflow: hidden; background: #2583e6; }
+.scene > *, .world > * { position: absolute; }
+.world { left: 0; bottom: 0; transform: translateX(var(--start)); }
+.map { left: calc(-42 * var(--k)); bottom: 0; width: calc(156 * var(--k)); max-width: none; }
+.land { translate: -50%; color: #ffffffd9; font: 750 calc(1.7 * var(--k))/1 var(--display); letter-spacing: .06em; white-space: nowrap; }
+.water { color: #cfe8ff; font-size: calc(1.45 * var(--k)); }
+.town { translate: -50%; color: #fff; font-size: max(.75rem, .95 * var(--k)); font-weight: 600; text-shadow: 0 1px 3px #0b3b2b, 0 0 6px #0b3b2b; }
+.waves i { position: absolute; width: calc(2.6 * var(--k)); height: calc(.8 * var(--k)); background: url(/img/wave.svg) center / contain no-repeat; animation: swell 5s ease-in-out infinite; }
+@keyframes swell { 0%, 100% { opacity: 0; translate: 0; } 50% { opacity: .75; translate: calc(1.1 * var(--k)); } }
+.ferry { left: var(--k); bottom: calc(1.2 * var(--k)); width: calc(12 * var(--k)); height: calc(10 * var(--k)); animation: sail 44s ease-in-out infinite; }
+.ferry::before { content: ""; position: absolute; inset: 62% 8% 12%; border-radius: 50%; background: #ffffff59; filter: blur(calc(.35 * var(--k))); }
+.ferry i { position: absolute; inset: 0; background: url(/img/ferry.webp) 0 0 / 200% 100%; animation: turn 44s step-end infinite, rock 2.6s ease-in-out infinite alternate; }
+@keyframes sail { 0%, 100% { translate: 0; } 48%, 52% { translate: calc(37 * var(--k)); } }
+@keyframes turn { 50% { background-position-x: 100%; } }
+@keyframes rock { from { rotate: -1.6deg; } to { rotate: 1.8deg; } }
+.cloth { left: calc(74 * var(--k)); bottom: calc(13.5 * var(--k)); width: calc(9 * var(--k)); height: calc(7.5 * var(--k)); background: url(/img/cloth.webp) 0 0 / 1600% 100%; animation: wave 1.5s steps(16) infinite; }
+@keyframes wave { to { background-position-x: 106.6667%; } }
+.tape { left: calc(27 * var(--k)); bottom: calc(4.5 * var(--k)); width: calc(28 * var(--k)); height: calc(17 * var(--k)); background: url(/img/tape.webp) 0 0 / 1400% 100%; z-index: 2; }
+.torn .tape { background-position-x: 100%; }
+.tears .tape { animation: tear .9s steps(13); }
+@keyframes tear { from { background-position-x: 0; } }
+.post { left: calc(34 * var(--k)); bottom: calc(8 * var(--k)); width: calc(4.5 * var(--k)); max-width: none; z-index: 2; }
+.bits { left: calc(42.2 * var(--k)); bottom: calc(17 * var(--k)); z-index: 4; }
+.bits i { position: absolute; width: calc(.55 * var(--k)); height: calc(.8 * var(--k)); border-radius: 1px; opacity: 0; }
+.tears .bits i { animation: burst 1.5s cubic-bezier(.15, .7, .5, 1) forwards; }
+@keyframes burst { from { opacity: 1; } 70% { opacity: 1; } to { opacity: 0; transform: translate(calc(var(--dx) * var(--k)), calc(var(--dy) * var(--k))) rotate(var(--r)); } }
+.sign { bottom: calc(10.4 * var(--k)); z-index: 5; translate: -50% 100%; padding: .4rem .75rem .45rem; border: 0; border-radius: 8px; background: var(--ink); color: #e6dcec; font-size: .8125rem; line-height: 1.25; text-align: center; white-space: nowrap; cursor: pointer; }
+.sign::before { content: ""; position: absolute; left: 50%; bottom: 100%; margin-left: -.45rem; border: .45rem solid transparent; border-top: 0; border-bottom-color: var(--ink); }
+.sign b { display: block; color: #fff; font: 750 1.0625rem/1.15 var(--display); }
+.sign:enabled:hover { background: #38264a; }
+.guide { --size: calc(8.6 * var(--k)); left: calc(var(--size) / -2); bottom: calc(12 * var(--k)); width: var(--size); height: var(--size); z-index: 1; }
+.torn .guide { z-index: 3; }
+.guide::before { content: ""; position: absolute; inset: 0 -70% -70%; background: radial-gradient(#eaff7a, #eaff7a55 30%, #eaff7a00 65%); opacity: .4; }
+.guide::after { content: ""; position: absolute; z-index: -1; inset: 88% 18% -4%; border-radius: 50%; background: #1f142966; filter: blur(calc(.3 * var(--k))); }
 .guide i, .bug i { position: absolute; inset: 0; background: url(/img/fly.webp) 0 0 / 600% 100%; animation: flap .3s steps(6) infinite, bob 2.4s ease-in-out infinite alternate; }
 .busy i, .run i { animation-duration: .16s, 2.4s; }
 .back i { scale: -1 1; }
 .still *, .still ::before, .still ::after { animation-play-state: paused !important; }
 @keyframes flap { to { background-position-x: 120%; } }
 @keyframes bob { from { translate: 0 -.25rem; } to { translate: 0 .35rem; } }
-.scene > .wrap { inset: 1.5rem 0 auto; height: 100%; pointer-events: none; }
+.scene > .wrap { inset: 1.5rem 0 auto; height: 100%; z-index: 6; pointer-events: none; }
 .count { width: max-content; padding: .8rem 1.1rem .9rem; border-radius: 10px; background: var(--paper); font-size: .9375rem; box-shadow: 0 .6rem 1.4rem -.6rem #1f142966; }
 .count b { display: block; min-width: 13.5rem; font: 750 2.3rem/1 var(--display); letter-spacing: -.03em; font-variant-numeric: tabular-nums; }
 .count span { display: block; margin-top: .25rem; font-variant-numeric: tabular-nums; }
 .count .nth { font-weight: 650; }
 .scene .sheet { position: absolute; top: 0; right: 0; width: 41%; overflow: hidden; border-radius: 10px; color: #cdd3df; font-size: .8125rem; line-height: 1.4; box-shadow: 0 1rem 2rem -.8rem #1f1429b0; }
-.giga .cells > div { grid-template-columns: 6.6em 11.5em 7em 5.2em 1fr; }
+.giga .sheet { container-type: inline-size; }
+.giga .cells > div { grid-template-columns: 7.2em 11.5em 7em 5.2em 1fr; }
 .giga .cells span:first-child { display: none; }
 .giga .cells span:nth-child(2) { background: #16181e; color: #a5adbd; }
-.giga .road { padding-top: 1rem; }
+.road { width: calc(74.1 * var(--k) + 2rem); margin: .7rem 0 0 calc(var(--start) - 1rem); }
 .road input { display: block; width: 100%; height: 2.4rem; appearance: none; background: linear-gradient(#b9563c, #b9563c) center / 100% 6px no-repeat; cursor: grab; }
 .road input:active { cursor: grabbing; }
 .road input::-webkit-slider-thumb { width: 2rem; height: 2rem; border: .4rem solid var(--ink); border-radius: 50%; background: var(--lime); appearance: none; }
 .road input::-moz-range-thumb { width: 2rem; height: 2rem; border: .4rem solid var(--ink); border-radius: 50%; background: var(--lime); box-sizing: border-box; }
-.road ol { position: relative; height: 3rem; font-size: .875rem; line-height: 1.35; }
-.road li { --at: 0; position: absolute; left: calc(1rem + (100% - 2rem) * var(--at)); translate: -50%; }
-.road li:nth-child(1) { translate: -1rem; }
-.road li:nth-child(2) { --at: .2915; }
-.road li:nth-child(3) { --at: .4453; }
-.road li:nth-child(4) { --at: .5695; }
-.road li:nth-child(5) { --at: 1; translate: calc(1rem - 100%); }
-.road button { padding: .2rem 0; border: 0; background: none; font-weight: 550; white-space: nowrap; cursor: pointer; }
-.road button:hover { text-decoration: underline; }
-.road li:first-child button { text-align: left; }
-.road li:last-child button { text-align: right; }
 
 /* The collection */
 .box { padding: 4.5rem 0; background: #fff; }
@@ -271,10 +272,8 @@ footer p { margin: .8rem 0 1.4rem; font-size: 1.0625rem; }
   #speed .wrap, .ask .wrap { grid-template-columns: minmax(0, 1fr); }
   .jars { grid-area: auto; }
   .case { grid-template-columns: repeat(3, 1fr); }
-  .scene { height: 26rem; margin-bottom: 15.2rem; }
-  .scene .sheet { top: calc(100% + 1rem); left: 0; width: 100%; }
-  .giga .road { padding-top: 0; }
-  .road li:nth-child(3) { display: none; }
+  .scene { margin-bottom: 11.4rem; overflow: visible; }
+  .scene .sheet { top: calc(100% - .5rem); left: 0; width: 100%; }
 }
 
 @media (max-width: 44rem) {
@@ -283,16 +282,11 @@ footer p { margin: .8rem 0 1.4rem; font-size: 1.0625rem; }
   .win[data-scene="search"] { grid-template-columns: 1fr 0; }
   .folder { display: none; }
   .bug { width: 5rem; height: 5rem; margin: -2.5rem 0 0 -2.5rem; }
-  .scene { --fly: 20%; height: 25rem; }
   .count { padding: .6rem .9rem .7rem; font-size: .875rem; }
   .count b { min-width: 0; font-size: 1.7rem; }
   .count span { margin-top: .1rem; }
-  .spot { scale: .8; }
-  .giga .cells > div { grid-template-columns: 7em 12em 1fr; }
-  .spot b { max-width: min(11rem, 100vw - 9rem); }
   #csv .cells > div { grid-template-columns: 6.6em 10.8em 6em 1fr; }
   #csv .cells span:is(:nth-child(2), :nth-child(5)) { display: none; }
-  .giga .cells span:nth-child(n + 5) { display: none; }
   #excel { flex-direction: column; }
   #excel table { width: 100%; }
   #excel tr:nth-child(n + 8) { display: none; }
@@ -316,17 +310,29 @@ footer p { margin: .8rem 0 1.4rem; font-size: 1.0625rem; }
   html { scroll-behavior: auto; }
   *, ::before, ::after { animation: none !important; transition: none !important; }
 }
-[hidden], html:not(.js) :is(.pause, .bug, .act, .glass, #speed .intro > p, .count, .scene .sheet, #km, .spot:not([data-km="0"])) { display: none; }
-html:not(.js) .paper { width: 100vw; }
-html:not(.js) .sun { left: 60%; }
-html:not(.js) .sky img:nth-of-type(2) { left: 40%; }
-html:not(.js) .sky img:nth-of-type(3) { left: 78%; }
+[hidden], html:not(.js) :is(.pause, .bug, .act, .glass, #speed .intro > p, .count, .scene .sheet, #km, .guide, .sign, [data-x]) { display: none; }
 
-@media (max-width: 26rem) {
-  .road li:nth-child(4) { display: none; }
+/* Without the script, the whole map is visible, and nothing moves. */
+html:not(.js) .scene { --k: calc(min(100cqw - 1rem, max(90rem, 62cqw)) / 91.5); }
+html:not(.js) :is(.ferry, .ferry i, .cloth) { animation: none; }
+
+/* The table shows only the columns that have room. */
+@container (max-width: 38em) {
+  .giga .cells > div { grid-template-columns: 7.2em 11.5em 1fr 5.2em; }
+  .giga .cells span:nth-child(6) { display: none; }
 }
 
-@media (max-width: 20rem) {
-  .road li:nth-child(2) { display: none; }
+@container (max-width: 30em) {
+  .giga .cells > div { grid-template-columns: 7.2em 11.3em 1fr; }
+  .giga .cells span:nth-child(5) { display: none; }
 }
 
+@container (max-width: 24em) {
+  .giga .cells > div { grid-template-columns: 7.2em 1fr; }
+  .giga .cells span:nth-child(4) { display: none; }
+}
+
+/* The map does not fit on the screen: it moves with the firefly. */
+@container (max-width: 72.5rem) {
+  .road { width: calc(100% - 2.5rem); margin-inline: auto; }
+}

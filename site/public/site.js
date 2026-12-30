@@ -268,13 +268,9 @@ async function play(name) {
   bug.getAnimations().forEach((a) => a.cancel());
   bug.classList.remove("run");
   $("#link").classList.remove("linked");
-  buttons.forEach((b) => {
-    if (b.dataset.step === name) {
-      b.setAttribute("aria-current", "true");
-    } else {
-      b.removeAttribute("aria-current");
-    }
-  });
+  buttons.forEach((b) => b.removeAttribute("aria-current"));
+  void win.offsetWidth; // The line of the same step also starts again.
+  $(`[data-step="${name}"]`).setAttribute("aria-current", "true");
   buttons.forEach((b) => b.style.setProperty("--time", { code: "5.6s", search: "6.2s", csv: "8.4s", excel: "5.6s", diff: "5.4s" }[name]));
 
   try {
@@ -378,19 +374,49 @@ const jars = all(".jar").map((li) => {
   canvas.height = 766;
   const flies = Array.from({ length: +li.dataset.flies }, (_, i) => ({
     x: random(i * 3 + 1), y: random(i * 3 + 2), turn: random(i * 3 + 3) * 7, pace: 0.4 + random(i + 900),
+    away: [0, 0], speed: [0, 0],
   }));
+  const jar = { li, flies, pointer: null, pen: canvas.getContext("2d"), label: $(".ms", li), text: $(".ms", li).innerHTML, light: 1 };
 
-  return { li, flies, pen: canvas.getContext("2d"), label: $(".ms", li), text: $(".ms", li).innerHTML, light: 1 };
+  li.addEventListener("pointermove", (event) => {
+    const box = canvas.getBoundingClientRect();
+    jar.pointer = [(event.clientX - box.left) / box.width * 480, (event.clientY - box.top) / box.height * 766];
+  });
+  li.addEventListener("pointerleave", () => {
+    jar.pointer = null;
+  });
+
+  return jar;
 });
 let lit = false;
-let begin = null; // The start of the race, and how much slower it is.
-let slower = 1;
+let begin = null; // The start of the race.
+const SLOWER = 10;
+const SCARE = 130; // How near the pointer may come.
+
+/** Moves a light away from the pointer, and slowly back when the pointer has gone. */
+function flee(fly, x, y, pointer) {
+  const { away, speed } = fly;
+
+  if (!paused && !still) {
+    const dx = x + away[0] - (pointer?.[0] ?? Infinity);
+    const dy = y + away[1] - (pointer?.[1] ?? Infinity);
+    const far = Math.hypot(dx, dy) || 1;
+    const push = far < SCARE ? (1 - far / SCARE) * 5 : 0;
+    speed[0] = (speed[0] + (push && dx / far * push) - away[0] * 0.008) * 0.88;
+    speed[1] = (speed[1] + (push && dy / far * push) - away[1] * 0.008) * 0.88;
+    away[0] += speed[0];
+    away[1] += speed[1];
+  }
+
+  // The glass stops it.
+  return [Math.max(44, Math.min(436, x + away[0])), Math.max(222, Math.min(716, y + away[1]))];
+}
 
 function drawJars() {
   const now = clock();
 
   for (const jar of jars) {
-    const passed = begin === null ? Infinity : (now - begin) / slower;
+    const passed = begin === null ? Infinity : (now - begin) / SLOWER;
     const ready = passed >= +jar.li.dataset.ms;
 
     if (begin !== null && !ready) {
@@ -398,7 +424,7 @@ function drawJars() {
       jar.label.innerHTML = `${Math.floor(passed)} <small>ms</small>`;
       jar.counts = true;
     } else {
-      jar.light = Math.min(1, jar.light + 0.12);
+      jar.light = Math.min(1, jar.light + (paused ? 0 : 0.12));
 
       if (jar.counts) {
         jar.label.innerHTML = jar.text;
@@ -411,8 +437,9 @@ function drawJars() {
 
     for (const f of jar.flies) {
       const t = still ? 0 : now / 1000 * f.pace;
-      const x = 58 + f.x * 364 + Math.sin(t + f.turn) * 16;
-      const y = 252 + f.y * 440 + Math.cos(t * 0.8 + f.turn * 2) * 18;
+      const [x, y] = flee(
+        f, 58 + f.x * 364 + Math.sin(t + f.turn) * 16, 252 + f.y * 440 + Math.cos(t * 0.8 + f.turn * 2) * 18, jar.pointer,
+      );
       pen.globalAlpha = jar.light * (0.75 + 0.2 * Math.sin(t * 1.7 + f.turn * 3)) + 0.05;
       pen.drawImage(dot, x - 24, y - 24, 48, 48);
     }
@@ -435,85 +462,87 @@ new IntersectionObserver(([entry]) => {
 $("#start").addEventListener("click", () => {
   setPaused(false);
   begin = clock();
-  slower = $("#slow").checked ? 10 : 1;
 });
 
 /* The flight along one gigabyte of paper */
 
 const END = 74.1; // km: 14,820,000 rows of 5 mm
-const STOPS = [21.6, 33, 42.2, END];
-const SKY = [ // hour, sky, horizon, far hills, near hills, light, night
-  [8, [255, 207, 159], [255, 241, 210], [203, 217, 160], [147, 194, 95], 1, 0],
-  [11, [143, 211, 255], [226, 246, 255], [169, 219, 160], [111, 191, 98], 1, 0],
-  [15.5, [140, 198, 245], [255, 236, 203], [179, 209, 140], [125, 179, 86], 1, 0],
-  [18, [138, 75, 143], [255, 154, 107], [167, 98, 127], [109, 63, 102], 0.85, 0.3],
-  [20, [27, 16, 38], [84, 50, 112], [66, 41, 90], [47, 29, 68], 0.58, 1],
-  [24, [27, 16, 38], [74, 45, 99], [58, 36, 80], [42, 26, 60], 0.58, 1],
-];
+const FRANCE = 33;
+const FINISH = 42.2;
 const scene = $(".scene");
+const world = $(".world");
 const guide = $(".guide");
 const slider = $("#km");
 const flyButton = $("#fly");
-const clouds = all(".sky img");
-const farHills = $(".hills.far");
-const nearHills = $(".hills.near");
 const paperRows = $(".scene .cells");
-const rem = parseFloat(getComputedStyle(document.documentElement).fontSize);
-const SCALE = 5.6 * rem; // px for each km
 let at = 0;
 let flight = 0;
 let flying = false;
 
-for (const spot of all(".spot")) {
-  spot.style.left = `${spot.dataset.km * SCALE}px`;
+/** Puts something on the map: `x` along the paper and `y` up from it, in km. */
+function pin(element, x, y) {
+  element.style.left = `calc(${x} * var(--k))`;
+  element.style.bottom = `calc(${y + 11.5} * var(--k))`;
 }
 
-$(".paper").style.width = `${END * SCALE + 5 * rem}px`;
+all(".world > [data-x]").forEach((name) => pin(name, +name.dataset.x, +name.dataset.y));
+all(".sign").forEach((sign) => {
+  sign.style.left = `calc(${sign.dataset.km} * var(--k))`;
+});
 
-function mix(a, b, part) {
-  const between = (from, to) => from + (to - from) * part;
+for (const [x, y] of [[4, 15], [12, 18], [24, 15.5], [27, 6.4], [9, 6.6], [18, 5.6], [5, -3.4], [14, -5.6], [22, -3], [29, -8.8], [37, -9.6], [3.5, -9.8], [-12, 17], [-24, 15]]) {
+  const wave = document.createElement("i");
+  pin(wave, x, y);
+  wave.style.animationDelay = `${-random(x * 10 + 400) * 5}s`;
+  $(".waves").append(wave);
+}
 
-  return Array.isArray(a) ? `rgb(${a.map((v, i) => Math.round(between(v, b[i]))).join(" ")})` : between(a, b).toFixed(2);
+for (let i = 0; i < 34; i++) {
+  const bit = document.createElement("i");
+  const angle = random(i + 700) * Math.PI * 2;
+  const far = 3 + random(i + 800) * 6;
+  bit.style.background = ["#ff5a3c", "#d6f65c", "#ffffff", "#ffb62e"][i % 4];
+  bit.style.setProperty("--dx", (Math.cos(angle) * far + 2).toFixed(1));
+  bit.style.setProperty("--dy", (Math.sin(angle) * far * 0.8 + 2).toFixed(1));
+  bit.style.setProperty("--r", `${Math.round(random(i + 900) * 900 - 450)}deg`);
+  $(".bits").append(bit);
+}
+
+function whereIs(km) {
+  if (km === END) {
+    return "The last row";
+  }
+
+  if (km < 0.5) {
+    return "In England";
+  }
+
+  return km < FRANCE ? "Above the sea" : "In France";
 }
 
 function setPlace(km) {
   at = km;
   const row = Math.min(ROWS, 1 + Math.round(km / END * ROWS));
-  const moved = km * SCALE;
+  const k = $(".map").clientWidth / 156;
   const width = scene.clientWidth;
+  // At the end, it stops next to the flag.
+  guide.style.translate = `${(km - 3.6 * Math.max(0, (km - 60) / (END - 60)) ** 2) * k}px`;
 
-  // A walker makes 5 km in an hour.
-  const hour = 8 + km / 5;
-  const minutes = Math.round(hour * 60);
-  const time = `${Math.floor(minutes / 60)}:${String(minutes % 60).padStart(2, "0")}`;
-  const later = SKY.findIndex((line) => line[0] > hour);
-  const [from, to] = [SKY[later - 1], SKY[later]];
-  const part = (hour - from[0]) / (to[0] - from[0]);
-  const [sky, low, far, near, light, night] = from.slice(1).map((value, i) => mix(value, to[i + 1], part));
-
-  for (const [name, value] of Object.entries({ x: `${-moved}px`, sky, low, light, night })) {
-    scene.style.setProperty(`--${name}`, value);
+  if (world.classList.contains("torn") !== km >= FINISH) {
+    world.classList.toggle("torn", km >= FINISH);
+    world.classList.toggle("tears", km >= FINISH && !paused);
   }
 
-  farHills.style.backgroundColor = far;
-  farHills.style.maskPosition = `${-moved * 0.12}px 100%`;
-  nearHills.style.backgroundColor = near;
-  nearHills.style.maskPosition = `${-moved * 0.4}px 100%`;
-
-  const day = Math.min(1, (hour - 8) / 11.5);
-  $(".sun").style.transform = `translate(${width * (0.3 + 0.42 * day)}px, ${(1 + 26 * day ** 2.4) * rem}px)`;
-  clouds.forEach((cloud, i) => {
-    const loop = width + 12 * rem;
-    const x = width * (0.12 + i * 0.33) - moved * (0.05 + i * 0.02);
-    cloud.style.transform = `translateX(${(x % loop + loop) % loop - 10 * rem}px)`;
-  });
+  // On a small screen, the map moves, and shows the printer first and the flag last. A sign with the focus stays visible.
+  const focused = $(".sign:focus-visible");
+  const shown = focused ? +focused.dataset.km : km;
+  const fits = width >= 91 * k;
+  world.style.transform = fits ? "" : `translateX(${Math.min(8.4 * k, Math.max(width - 83.5 * k, width * 0.42 - shown * k))}px)`;
 
   $(".count b").textContent = `${km.toFixed(1)} km`;
   $(".nth").textContent = `Row ${row.toLocaleString("en")}`;
-  $(".clock").textContent = km === 0
-    ? "You start to walk at 8:00"
-    : `On foot, ${km === END ? "you arrive at" : "it is now"} ${time}`;
-  drawRows(paperRows, Math.min(row, ROWS - 5), 6);
+  $(".where").textContent = whereIs(km);
+  drawRows(paperRows, Math.min(row, ROWS - 3), 4);
   nameButton();
   slider.value = Math.round(km * 1000);
   slider.setAttribute("aria-valuetext", `${km.toFixed(1)} km, row ${row.toLocaleString("en")}`);
@@ -528,45 +557,31 @@ function land() {
   flight++;
   flying = false;
   guide.classList.remove("busy", "back");
-  guide.style.transform = "";
+  guide.style.rotate = "";
   nameButton();
 }
 
-/** Flies to each of the places, and rests there for a moment. */
-async function flyTo(places) {
+async function flyTo(to) {
   land();
   const mine = flight;
+  const from = at;
+  const time = 700 + Math.abs(to - from) * 60;
+  const begun = clock();
+  let part = 0;
   flying = true;
+  guide.classList.toggle("back", to < from);
+  guide.classList.add("busy");
 
-  for (const to of still ? places.slice(-1) : places) {
-    const from = at;
-    const time = 700 + Math.abs(to - from) * 75;
-    const begun = clock();
-    let part = 0;
-    guide.classList.toggle("back", to < from);
-    guide.classList.add("busy");
-
-    while (part < 1) {
-      await nextFrame();
-
-      if (mine !== flight) {
-        return;
-      }
-
-      part = still ? 1 : Math.min(1, (clock() - begun) / time);
-      setPlace(part === 1 ? to : from + (to - from) * part * part * (3 - 2 * part));
-      guide.style.transform = `rotate(${Math.sign(to - from) * 64 * part * (1 - part)}deg)`;
-    }
-
-    guide.classList.remove("busy");
-
-    if (to !== places.at(-1)) {
-      await sleep(1100);
-    }
+  while (part < 1) {
+    await nextFrame();
 
     if (mine !== flight) {
       return;
     }
+
+    part = still ? 1 : Math.min(1, (clock() - begun) / time);
+    setPlace(part === 1 ? to : from + (to - from) * part * part * (3 - 2 * part));
+    guide.style.rotate = `${Math.sign(to - from) * 64 * part * (1 - part)}deg`;
   }
 
   land();
@@ -592,15 +607,17 @@ flyButton.addEventListener("click", () => {
     setPlace(0);
   }
 
-  flyTo(STOPS.filter((km) => km > at));
+  flyTo(END);
 });
 
-all(".road button").forEach((b) => {
-  b.disabled = false;
-  b.addEventListener("click", () => {
+all(".sign").forEach((sign) => {
+  sign.disabled = false;
+  sign.addEventListener("click", () => {
     setPaused(false);
-    flyTo([+b.dataset.km]);
+    flyTo(+sign.dataset.km);
   });
+  sign.addEventListener("focus", () => setPlace(at));
+  sign.addEventListener("blur", () => setPlace(at));
 });
 addEventListener("resize", () => setPlace(at));
 setPlace(0);
@@ -614,7 +631,7 @@ if (!still) {
       first.disconnect();
 
       if (!paused && at === 0 && flight === 0) {
-        flyTo(STOPS);
+        flyTo(END);
       }
     }
   }, { threshold: [0.3, 0.4, 0.5, 0.6, 0.71, 0.8, 0.9] });
@@ -627,6 +644,10 @@ if (!still) {
   const bugs = all(".case img");
 
   $(".case").addEventListener("pointermove", (event) => {
+    if (paused) {
+      return;
+    }
+
     for (const img of bugs) {
       const box = img.getBoundingClientRect();
       const x = event.clientX - box.left - box.width / 2;
