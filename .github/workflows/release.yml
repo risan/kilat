@@ -31,4 +31,4 @@ jobs:
           cp target/release/kilat.exe kilat.exe
           hash=$(sha256sum kilat.exe | cut -c 1-64)
           echo "${GITHUB_REF_NAME#v} $hash" > latest.txt
-          gh release create "$GITHUB_REF_NAME" kilat.exe latest.txt --verify-tag --generate-notes
+          gh release create "$GITHUB_REF_NAME" kilat.exe latest.txt LICENSE --verify-tag --generate-notes
