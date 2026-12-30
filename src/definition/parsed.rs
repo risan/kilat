@@ -3,9 +3,13 @@
 use super::tokens::Token;
 use super::{Def, DefKind};
 use crate::syntax::Kind;
-use std::cell::OnceCell;
+use std::cell::{Cell, OnceCell};
 use std::collections::HashSet;
 use std::ops::Range;
+
+/// How far all look aheads of one parse may go together, for each token. The most that real code
+/// was seen to need is 3.5.
+const LOOK_AHEAD: usize = 8;
 
 /// Where an imported name comes from, in the words of the language.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -106,6 +110,8 @@ pub struct Reader<'a> {
     /// For each opening bracket the index of its partner, or the count of tokens.
     pairs: Vec<u32>,
     pub out: Parsed,
+    /// What is left of `LOOK_AHEAD`.
+    budget: Cell<usize>,
     /// Languages without declarations of variables define a name where it gets a value first.
     first_values: HashSet<(usize, &'a str)>,
 }
@@ -118,6 +124,7 @@ impl<'a> Reader<'a> {
             line_starts: OnceCell::new(),
             pairs: vec![tokens.len() as u32; tokens.len()],
             out: Parsed::default(),
+            budget: Cell::new(LOOK_AHEAD * tokens.len() + 10_000),
             first_values: HashSet::new(),
         };
         reader.pair_brackets();
@@ -162,6 +169,28 @@ impl<'a> Reader<'a> {
                 }
                 _ => {}
             }
+        }
+    }
+
+    /// Charges a look ahead over so many tokens. False when the parse has looked far enough: broken
+    /// code would else be read from each of its parts to the end.
+    pub fn spend(&self, tokens: usize) -> bool {
+        let left = self.budget.get();
+        self.budget.set(left.saturating_sub(tokens));
+        left > 0
+    }
+
+    /// The index after the token at `index`, or after its group when it opens one. The end of the
+    /// file once the parse has looked far enough.
+    pub fn step(&self, index: usize) -> usize {
+        if !self.spend(1) {
+            return self.len();
+        }
+
+        if matches!(self.sign(index), b'(' | b'[' | b'{') {
+            self.close(index) + 1
+        } else {
+            index + 1
         }
     }
 
@@ -278,7 +307,7 @@ impl<'a> Reader<'a> {
         let mut depth = 0;
         let mut at = index;
 
-        while at < self.len() && at < index + 500 {
+        while at < self.len() && at < index + 500 && self.spend(1) {
             match self.sign(at) {
                 b'<' => depth += 1,
                 // The arrow in `<T: Fn() -> U>` is not a bracket.
@@ -303,13 +332,11 @@ impl<'a> Reader<'a> {
         let mut at = index;
 
         while at < self.len() && at < index + 5000 {
-            match self.sign(at) {
-                b'(' | b'[' | b'{' => at = self.close(at),
-                b',' | b';' | b')' | b']' | b'}' => return at,
-                _ => {}
+            if matches!(self.sign(at), b',' | b';' | b')' | b']' | b'}') {
+                return at;
             }
 
-            at += 1;
+            at = self.step(at);
         }
 
         at.min(self.len())
@@ -362,6 +389,10 @@ impl<'a> Reader<'a> {
         let mut depth = 0;
 
         for index in open..end {
+            if !self.spend(1) {
+                break;
+            }
+
             match self.sign(index) {
                 b'<' | b'(' | b'[' | b'{' => depth += 1,
                 b'>' | b')' | b']' | b'}' => depth -= 1,

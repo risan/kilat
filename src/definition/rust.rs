@@ -132,7 +132,7 @@ fn use_tree(reader: &mut Reader, tokens: Range<usize>, prefix: &str, place: &Pla
             let close = reader.close(index).min(tokens.end);
             index += 1;
 
-            while index < close {
+            while index < close && reader.spend(1) {
                 let next = use_tree(reader, index..close, &path, place, depth + 1);
                 index = next.max(index + 1);
             }
@@ -196,12 +196,13 @@ fn function(reader: &mut Reader, name: usize, place: &Place) -> Option<(usize, P
     let close = reader.close(open);
     let mut body = close + 1;
 
-    while body < reader.len() && !matches!(reader.sign(body), b'{' | b';' | b'}') {
-        body = if matches!(reader.sign(body), b'(' | b'[') {
-            reader.close(body)
-        } else {
-            body
-        } + 1;
+    // A bracket that closes without one that opened it: this head stands inside another one. A
+    // macro may list heads with commas between them; `fn(u8)` is a type and no head.
+    while body < reader.len()
+        && !matches!(reader.sign(body), b'{' | b';' | b'}' | b')' | b']')
+        && !(reader.word(body) == "fn" && reader.is_name(body + 1))
+    {
+        body = reader.step(body);
     }
 
     if !reader.is(body, b'{') {
@@ -213,6 +214,10 @@ fn function(reader: &mut Reader, name: usize, place: &Place) -> Option<(usize, P
     reader.add_type_parameters(name + 1, &inner);
 
     for index in open + 1..close {
+        if !reader.spend(1) {
+            break;
+        }
+
         let named = reader.is_name(index) && reader.is(index + 1, b':') && !reader.is(index + 2, b':');
 
         if named && !reader.is(index - 1, b':') {
@@ -239,11 +244,7 @@ fn shape(reader: &mut Reader, keyword: usize, place: &Place) -> Option<(usize, P
 
     while open < reader.len() && open < name + 300 && !matches!(reader.sign(open), b'{' | b';' | b'}') {
         // The body of `struct A(B);` has no names.
-        open = if matches!(reader.sign(open), b'(' | b'[') {
-            reader.close(open)
-        } else {
-            open
-        } + 1;
+        open = reader.step(open);
     }
 
     if !reader.is(open, b'{') {
@@ -272,11 +273,7 @@ fn shape(reader: &mut Reader, keyword: usize, place: &Place) -> Option<(usize, P
                     reader.add_member(index, DefKind::Constant, &inner);
                 }
 
-                index = if matches!(reader.sign(index), b'(' | b'{' | b'[') {
-                    reader.close(index)
-                } else {
-                    index
-                } + 1;
+                index = reader.step(index);
             }
         }
         _ => {
@@ -288,11 +285,7 @@ fn shape(reader: &mut Reader, keyword: usize, place: &Place) -> Option<(usize, P
                     reader.add_member(index, DefKind::Variable, &inner).type_name = hint;
                 }
 
-                index = if matches!(reader.sign(index), b'(' | b'{' | b'[') {
-                    reader.close(index)
-                } else {
-                    index
-                } + 1;
+                index = reader.step(index);
             }
         }
     }
@@ -322,7 +315,10 @@ fn implementation(reader: &mut Reader, keyword: usize, place: &Place) -> Option<
             b'<' => index = reader.skip_generics(index).max(index + 1) - 1,
             b'(' | b'[' => index = reader.close(index),
             _ if reader.word(index) == "where" => {
-                index = (index..reader.len()).find(|at| reader.is(*at, b'{'))?;
+                while index < reader.len() && !matches!(reader.sign(index), b'{' | b';' | b'}') {
+                    index = reader.step(index);
+                }
+
                 break;
             }
             _ if reader.kind(index) == Some(Kind::Type) => owner = Some(index),
@@ -368,11 +364,7 @@ fn local(reader: &mut Reader, keyword: usize, place: &Place) {
             break;
         }
 
-        end = if matches!(reader.sign(end), b'(' | b'[') {
-            reader.close(end)
-        } else {
-            end
-        } + 1;
+        end = reader.step(end);
     }
 
     // `let Point { x, y } = point`
@@ -406,11 +398,7 @@ fn block_place(reader: &Reader, from: usize, start: usize, place: &Place) -> Pla
     let mut brace = from;
 
     while brace < reader.len() && brace < from + 300 && !matches!(reader.sign(brace), b'{' | b';' | b'}') {
-        brace = if matches!(reader.sign(brace), b'(' | b'[') {
-            reader.close(brace)
-        } else {
-            brace
-        } + 1;
+        brace = reader.step(brace);
     }
 
     if reader.is(brace, b'{') {
@@ -423,6 +411,10 @@ fn block_place(reader: &Reader, from: usize, start: usize, place: &Place) -> Pla
 /// Adds the names that a pattern binds: lower case, no path, no call, no field.
 fn pattern(reader: &mut Reader, start: usize, end: usize, place: &Place) {
     for index in start..end.min(start + 300) {
+        if !reader.spend(1) {
+            break;
+        }
+
         let path = reader.are(index + 1, b"::") || index > 1 && reader.are(index - 2, b"::");
         let field = reader.is(index + 1, b':');
         let lower = matches!(reader.kind(index), Some(Kind::Variable | Kind::Property));
@@ -438,7 +430,7 @@ fn pattern(reader: &mut Reader, start: usize, end: usize, place: &Place) {
 fn match_arm(reader: &mut Reader, arrow: usize, place: &Place) {
     let mut start = arrow;
 
-    while start > 0 && arrow - start < 100 {
+    while start > 0 && arrow - start < 100 && reader.spend(1) {
         let before = start - 1;
         let opens = matches!(reader.sign(before), b'{' | b',' | b'}');
 

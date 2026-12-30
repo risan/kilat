@@ -23,6 +23,8 @@ struct Open {
     close: usize,
     context: Context,
     place: Place,
+    /// The place of the function around, where `var` puts its names.
+    function: Place,
 }
 
 /// How deep patterns may nest before the rest is ignored.
@@ -40,6 +42,7 @@ pub fn parse(reader: &mut Reader) {
         close: usize::MAX,
         context: Context::Statements,
         place: reader.whole_file(),
+        function: reader.whole_file(),
     };
     let mut parser = Parser {
         reader,
@@ -79,18 +82,23 @@ impl Parser<'_, '_> {
     }
 
     fn open_group(&mut self, index: usize) {
-        let place = self.place();
         self.stack.push(Open {
             close: self.reader.close(index),
             context: Context::Group,
-            place,
+            ..self.top().clone()
         });
     }
 
     fn open_brace(&mut self, index: usize) {
         let close = self.reader.close(index);
+        let planned = self.planned.remove(&index);
+        let function = match &planned {
+            // The body of a function or of a namespace.
+            Some((Context::Statements, place)) => place.clone(),
+            _ => self.top().function.clone(),
+        };
 
-        let (context, place) = self.planned.remove(&index).unwrap_or_else(|| {
+        let (context, place) = planned.unwrap_or_else(|| {
             let mut place = self.place();
             let value = index > 0
                 && (matches!(
@@ -111,6 +119,7 @@ impl Parser<'_, '_> {
             close,
             context,
             place,
+            function,
         });
     }
 
@@ -415,7 +424,7 @@ impl Parser<'_, '_> {
         if self.reader.is(body, b'{') {
             self.reader.close(body)
         } else {
-            self.reader.expression_end(body)
+            expression_end(self.reader, body)
         }
     }
 
@@ -509,17 +518,22 @@ impl Parser<'_, '_> {
     /// `const a = 1, { b, c: [d] } = e`
     fn variables(&mut self, keyword: usize) {
         let constant = self.reader.word(keyword) == "const";
-        let mut place = self.place();
+        let var = self.reader.word(keyword) == "var";
+        let mut place = if var {
+            self.top().function.clone()
+        } else {
+            self.place()
+        };
 
         // `for (const x of list) { ... }`
-        if keyword >= 2 && self.reader.is(keyword - 1, b'(') {
+        if !var && keyword >= 2 && self.reader.is(keyword - 1, b'(') {
             let close = self.reader.close(keyword - 1);
             place = place.function(self.reader.span(keyword, self.body_end(close + 1)));
         }
 
         let mut index = keyword + 1;
 
-        loop {
+        while self.reader.spend(1) {
             if self.reader.is_name(index) {
                 self.variable(index, constant, &place);
             } else if matches!(self.reader.sign(index), b'{' | b'[') {
@@ -593,7 +607,11 @@ impl Parser<'_, '_> {
         let mut index = start;
         let mut generics = true;
 
-        while index < self.reader.len().min(start + 2000) {
+        while index < self.reader.len().min(start + 2000) && self.reader.spend(1) {
+            if index > start && ends_statement(self.reader, index - 1, index) {
+                return None;
+            }
+
             match self.reader.sign(index) {
                 b'(' | b'[' | b'{' => index = self.reader.close(index),
                 // `a: Map<string, number>` has a comma too.
@@ -605,13 +623,6 @@ impl Parser<'_, '_> {
                 }
                 b',' => return Some(index),
                 b';' | b')' | b']' | b'}' => return None,
-                // Without semicolons the next statement ends this one.
-                0 if index > start
-                    && self.reader.kind(index) == Some(Kind::Keyword)
-                    && self.reader.line(index) > self.reader.line(index - 1) =>
-                {
-                    return None;
-                }
                 _ => {}
             }
 
@@ -634,7 +645,7 @@ impl Parser<'_, '_> {
     fn bind(&mut self, start: usize, end: usize, place: &Place, depth: usize) {
         let mut index = start;
 
-        while index < end && depth < MAX_DEPTH {
+        while index < end && depth < MAX_DEPTH && self.reader.spend(1) {
             while self.reader.kind(index) == Some(Kind::Keyword)
                 || self.reader.is(index, b'.')
                 || self.reader.kind(index) == Some(Kind::Attribute)
@@ -669,7 +680,7 @@ impl Parser<'_, '_> {
     fn bind_object(&mut self, start: usize, end: usize, place: &Place, depth: usize) {
         let mut index = start;
 
-        while index < end && depth < MAX_DEPTH {
+        while index < end && depth < MAX_DEPTH && self.reader.spend(1) {
             while self.reader.is(index, b'.') {
                 index += 1;
             }
@@ -694,7 +705,7 @@ impl Parser<'_, '_> {
         let mut index = start;
         let mut generics = true;
 
-        while index < end {
+        while index < end && self.reader.spend(1) {
             match self.reader.sign(index) {
                 b',' => return index + 1,
                 b'(' | b'[' | b'{' => index = self.reader.close(index),
@@ -941,7 +952,7 @@ impl Parser<'_, '_> {
 
         let place = self.place();
         self.reader.add(name, DefKind::Type, &place);
-        let inner = place.function(self.reader.span(name, self.reader.expression_end(equals + 1)));
+        let inner = place.function(self.reader.span(name, expression_end(self.reader, equals + 1)));
         self.reader.add_type_parameters(name + 1, &inner);
 
         if self.reader.is(equals + 1, b'{') {
@@ -954,8 +965,85 @@ fn expression_or_body_end(reader: &Reader, body: usize) -> usize {
     if reader.is(body, b'{') {
         reader.close(body)
     } else {
-        reader.expression_end(body)
+        expression_end(reader, body)
     }
+}
+
+/// The last token of the expression from `start`, or the sign that stops it.
+fn expression_end(reader: &Reader, start: usize) -> usize {
+    let mut at = start;
+
+    while at < reader.len() && at < start + 5000 {
+        if matches!(reader.sign(at), b',' | b';' | b')' | b']' | b'}') {
+            return at;
+        }
+
+        let next = reader.step(at);
+
+        if next < reader.len() && ends_statement(reader, next - 1, next) {
+            return next - 1;
+        }
+
+        at = next;
+    }
+
+    at.min(reader.len())
+}
+
+/// Whether the line break between two tokens ends the statement, as the automatic semicolons of
+/// JavaScript do: not when the line before wants more, or the new one goes on.
+fn ends_statement(reader: &Reader, last: usize, next: usize) -> bool {
+    // A template over several lines is a string token on each, and only a quote starts a new one.
+    if reader.line(next) == reader.line(last)
+        || reader.kind(next) == Some(Kind::String) && !reader.word(next).starts_with(['"', '\''])
+    {
+        return false;
+    }
+
+    let wants_more = match reader.sign(last) {
+        // `a++` is complete.
+        sign @ (b'+' | b'-') => !reader.is(last.wrapping_sub(1), sign),
+        // The `>` of a tag and of a type are punctuation, the one of `=>` and `a >` is not.
+        b'>' => reader.kind(last) == Some(Kind::Operator),
+        0 => matches!(
+            reader.word(last),
+            "return"
+                | "new"
+                | "typeof"
+                | "void"
+                | "delete"
+                | "await"
+                | "yield"
+                | "in"
+                | "instanceof"
+                | "of"
+                | "as"
+                | "satisfies"
+                | "extends"
+                | "keyof"
+        ),
+        // `a!` in TypeScript is complete.
+        b')' | b']' | b'}' | b'!' => false,
+        _ => true,
+    };
+    let goes_on = match reader.sign(next) {
+        // `++a`
+        sign @ (b'+' | b'-') => !reader.is(next + 1, sign),
+        b'!' => reader.is(next + 1, b'='),
+        // `{...}` in a JSX element, not a block after a name.
+        b'{' => reader.sign(last) != 0 || matches!(reader.kind(last), Some(Kind::Tag | Kind::Attribute)),
+        b'~' | b'@' | b'#' => false,
+        // The attributes of a tag on lines of their own; decorators are attributes too.
+        0 => {
+            matches!(
+                reader.word(next),
+                "in" | "instanceof" | "as" | "satisfies" | "extends"
+            ) || reader.kind(next) == Some(Kind::Attribute) && !reader.word(next).starts_with('@')
+        }
+        _ => true,
+    };
+
+    !wants_more && !goes_on
 }
 
 fn is_modifier(word: &str) -> bool {

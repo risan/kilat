@@ -653,6 +653,63 @@ fn finds_declarations_in_every_form() {
 }
 
 #[test]
+fn a_new_line_ends_an_arrow_without_semicolons() {
+    let script = [
+        "const n = 1",
+        "const f = n => n",
+        "console.log(n)",
+        "const g = (m) => m",
+        "  + m.a",
+        "  .toFixed(m.b) &&",
+        "  m.c",
+        "const h = k => k.d",
+        "  ? k.e",
+        "  : `${k.f}",
+        "  ${k.g}`",
+        "interface T {}",
+        "type Box<T> = T[]",
+        "let box: T",
+        "const c = 0",
+        "function sum() {",
+        "  if (n) {",
+        "    var total = 1",
+        "    let other = 2",
+        "  }",
+        "  const a = 1",
+        "  x = 2, c = 3",
+        "  return total + other + c",
+        "}",
+    ]
+    .join("\n");
+    let view = [
+        "const List = item => <li",
+        "  key={item.id}",
+        ">",
+        "  {item.name}",
+        "</li>",
+        "export default List",
+    ]
+    .join("\n");
+    let root = write_project("semicolons", &[("a.ts", &script), ("view.tsx", &view)]);
+    check(
+        &root,
+        "a.ts",
+        &[
+            ("console.log(|n)", &["a.ts:1"]),
+            ("+ |m.a", &["a.ts:4"]),
+            (".toFixed(|m.b)", &["a.ts:4"]),
+            ("  |m.c", &["a.ts:4"]),
+            ("? |k.e", &["a.ts:8"]),
+            ("${|k.g}", &["a.ts:8"]),
+            ("let box: |T", &["a.ts:12"]),
+            ("return |total", &["a.ts:18"]),
+            ("other + |c", &["a.ts:15"]),
+        ],
+    );
+    check(&root, "view.tsx", &[("{|item.name}", &["view.tsx:1"])]);
+}
+
+#[test]
 fn follows_scopes_and_imports_in_typescript() {
     check(
         "web",
@@ -1220,6 +1277,7 @@ fn outlines_long_files_in_linear_time() {
         (Lang::TypeScript, "const a: b<"),
         (Lang::TypeScript, "class A {static\n"),
         (Lang::Go, "func f(a, b, "),
+        (Lang::Rust, "impl A where "),
     ];
 
     for (lang, part) in cases {
@@ -1229,4 +1287,31 @@ fn outlines_long_files_in_linear_time() {
         let took = start.elapsed() - before;
         assert!(took.as_secs() < 5, "{part:?} took {took:?}");
     }
+}
+
+/// Heads inside the heads before them, and many on one long line.
+#[test]
+fn outlines_nested_heads_in_linear_time() {
+    for (lang, open, close, count) in [
+        (Lang::Rust, "fn a(", "){}", 50_000),
+        (Lang::Go, "func (", ") a{}", 100_000),
+        (Lang::Python, "def f(a): ", "", 400_000),
+    ] {
+        let start = std::time::Instant::now();
+        outline(lang, &format!("{}{}", open.repeat(count), close.repeat(count)));
+        let took = start.elapsed();
+        assert!(took.as_secs() < 5, "{open:?} took {took:?}");
+    }
+}
+
+/// A macro as in the bindings for C libraries lists many heads with no body. The functions after
+/// it must not pay for them.
+#[test]
+fn a_list_of_heads_in_a_macro_leaves_the_rest_of_the_file_alone() {
+    let script = format!(
+        "external! {{\n{}}}\nfn last(wanted: u8) {{\n    wanted;\n}}\n",
+        "fn a(x: u8) -> u8,\n".repeat(1000)
+    );
+    let root = write_project("heads", &[("a.rs", &script)]);
+    check(&root, "a.rs", &[("    |wanted;", &["a.rs:1003"])]);
 }

@@ -70,11 +70,7 @@ fn group(reader: &mut Reader, keyword: usize, mut read: impl FnMut(&mut Reader, 
             read(reader, index);
         }
 
-        index = if matches!(reader.sign(index), b'(' | b'[' | b'{') {
-            reader.close(index)
-        } else {
-            index
-        } + 1;
+        index = reader.step(index);
     }
 }
 
@@ -95,7 +91,7 @@ fn imports(reader: &mut Reader, keyword: usize) {
 fn names(reader: &mut Reader, start: usize, kind: DefKind, place: &Place) {
     let mut index = start;
 
-    while reader.is_name(index) {
+    while reader.is_name(index) && reader.spend(1) {
         let hint = reader.type_after(index).or_else(|| type_next(reader, index + 1));
         reader.add(index, kind, place).type_name = hint;
 
@@ -174,11 +170,7 @@ fn type_name(reader: &mut Reader, name: usize, place: &Place) {
             reader.add_member(index, kind, &place).type_name = hint;
         }
 
-        index = if matches!(reader.sign(index), b'(' | b'[' | b'{') {
-            reader.close(index)
-        } else {
-            index
-        } + 1;
+        index = reader.step(index);
     }
 }
 
@@ -194,7 +186,7 @@ fn function(reader: &mut Reader, keyword: usize, place: &Place) -> Option<(usize
 
     if reader.is_name(index) {
         if let Some(open) = receiver {
-            let owner = (open + 1..index).find(|at| reader.kind(*at) == Some(Kind::Type));
+            let owner = (open + 1..index.min(open + 20)).find(|at| reader.kind(*at) == Some(Kind::Type));
             let place = Place {
                 owner: owner.map(|at| reader.range(at)),
                 ..place.clone()
@@ -271,11 +263,7 @@ fn parameters(reader: &mut Reader, open: usize, place: &Place) {
             reader.add(index, DefKind::Variable, place).type_name = hint;
         }
 
-        index = if matches!(reader.sign(index), b'(' | b'[' | b'{') {
-            reader.close(index)
-        } else {
-            index
-        } + 1;
+        index = reader.step(index);
     }
 }
 
@@ -285,11 +273,7 @@ fn statement_end(reader: &Reader, start: usize) -> usize {
 
     while index < reader.len().min(start + 2000) {
         let last = matches!(reader.sign(index), 0 | b')' | b']' | b'}');
-        index = if matches!(reader.sign(index), b'(' | b'[' | b'{') {
-            reader.close(index)
-        } else {
-            index
-        } + 1;
+        index = reader.step(index);
 
         if last || reader.is(index - 1, b')') || reader.is(index - 1, b'}') {
             let ended =
@@ -309,7 +293,7 @@ fn short_variables(reader: &mut Reader, sign: usize, place: &Place) {
     let mut names = Vec::new();
     let mut index = sign;
 
-    while index > 0 && reader.is_name(index - 1) {
+    while index > 0 && reader.is_name(index - 1) && reader.spend(1) {
         names.push(index - 1);
         index = index.saturating_sub(2);
 
@@ -335,10 +319,12 @@ fn short_variables(reader: &mut Reader, sign: usize, place: &Place) {
         }
     }
 
+    // The same for all names, so asked once: a long list would else read a long value once for each.
+    let hint = reader
+        .type_after(sign + 1)
+        .or_else(|| type_next(reader, sign + 2 + usize::from(reader.is(sign + 2, b'&'))));
+
     for name in names {
-        let hint = reader
-            .type_after(sign + 1)
-            .or_else(|| type_next(reader, sign + 2 + usize::from(reader.is(sign + 2, b'&'))));
-        reader.add(name, DefKind::Variable, &place).type_name = hint;
+        reader.add(name, DefKind::Variable, &place).type_name = hint.clone();
     }
 }
