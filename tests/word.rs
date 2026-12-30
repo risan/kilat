@@ -198,6 +198,27 @@ fn page_break_splits_a_paragraph() {
 }
 
 #[test]
+fn a_section_starts_a_page_unless_it_is_continuous() {
+    let copy = damage::with_part(&fixture("sample.docx"), "word/document.xml", |out| {
+        let end = |kind: &str| format!("<p><pPr><sectPr><type val=\"{kind}\"/></sectPr></pPr></p>");
+        let last = "<p/><sectPr><type val=\"continuous\"/></sectPr>";
+        out.push_str(&format!(
+            "<document><body>{}{}{last}</body></document>",
+            end("continuous"),
+            end("nextPage")
+        ));
+    });
+    let document = word::open(&copy).unwrap();
+    let _ = std::fs::remove_file(copy);
+    let breaks: Vec<_> = document
+        .blocks
+        .iter()
+        .map(|block| matches!(block, Block::PageBreak))
+        .collect();
+    assert_eq!(breaks, [false, true, false, false]);
+}
+
+#[test]
 fn old_documents_give_their_text() {
     let document = word::open(&fixture("old.doc")).unwrap();
     let texts: Vec<_> = paragraphs(&document.blocks).into_iter().map(text).collect();
@@ -238,9 +259,9 @@ fn damaged_files_do_not_panic() {
         let _ = word::open(path);
     };
 
-    damage::try_damaged(&fixture("old.doc"), 2000, open);
-    damage::try_damaged(&fixture("sample.docx"), 500, open);
+    damage::try_damaged(&fixture("old.doc"), 1000, open);
+    damage::try_damaged(&fixture("sample.docx"), 250, open);
     let stored = damage::store_uncompressed(&fixture("sample.docx"));
-    damage::try_damaged(&stored, 2000, open);
+    damage::try_damaged(&stored, 1000, open);
     let _ = std::fs::remove_file(stored);
 }

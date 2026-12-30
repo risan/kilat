@@ -15,7 +15,7 @@ use std::sync::Arc;
 
 const EMU_PER_POINT: f32 = 12_700.0;
 /// Paragraphs, cells and pieces of text. No real document comes near it.
-const MAX_ITEMS: usize = 3_000_000;
+const MAX_ITEMS: usize = 1_000_000;
 const MAX_IMAGE_BYTES: usize = 256 << 20;
 const MAX_COLUMNS: usize = 1024;
 
@@ -35,6 +35,8 @@ struct Converter<'a> {
     codes: usize,
     /// Style of the paragraph before, and whether it wants no space next to its own kind.
     previous: Option<(String, bool)>,
+    /// Where the last section ended, with a page break that the next one may not want.
+    section_break: Option<usize>,
     text_width: f32,
 }
 
@@ -87,6 +89,7 @@ pub fn open(file: SharedFile) -> Result<Document> {
         fields: Vec::new(),
         codes: 0,
         previous: None,
+        section_break: None,
         text_width: 468.0,
     };
 
@@ -147,18 +150,32 @@ impl Converter<'_> {
                     out.push(Block::Table(table));
                 }
             }
-            "sectPr" => self.read_section(node),
+            "sectPr" if !around.in_table => {
+                self.start_section(node, out);
+                self.read_page_size(node);
+            }
             "AlternateContent" => {
                 if let Some(chosen) = choose_alternate(node) {
                     self.read_blocks(chosen, around, out);
                 }
             }
-            "sdt" | "sdtContent" | "customXml" | "ins" | "moveTo" => self.read_blocks(node, around, out),
+            "body" | "sdt" | "sdtContent" | "customXml" | "ins" | "moveTo" => {
+                self.read_blocks(node, around, out)
+            }
             _ => {}
         }
     }
 
-    fn read_section(&mut self, section: Node) {
+    /// The settings of a section come at its end, and say how it started.
+    fn start_section(&mut self, section: Node, out: &mut Vec<Block>) {
+        if let Some(page_break) = self.section_break.take()
+            && section.child_val("type") == Some("continuous")
+        {
+            out.remove(page_break);
+        }
+    }
+
+    fn read_page_size(&mut self, section: Node) {
         let size = |child: &str, name: &str| section.child(child)?.number::<f32>(name);
         let Some(width) = size("pgSz", "w") else {
             return;
@@ -248,11 +265,11 @@ impl Converter<'_> {
             self.read_blocks(text_box, around, out);
         }
 
-        // The settings of a section stand in its last paragraph. The next one starts a page.
         if let Some(section) = settings.and_then(|settings| settings.child("sectPr"))
             && !around.in_table
-            && section.child_val("type") != Some("continuous")
         {
+            self.start_section(section, out);
+            self.section_break = Some(out.len());
             out.push(Block::PageBreak);
         }
     }
@@ -345,6 +362,12 @@ impl Converter<'_> {
                     _ => self.push(Inline::LineBreak, line),
                 },
                 "cr" => self.push(Inline::LineBreak, line),
+                // Text with its pronunciation above it, which is left out.
+                "ruby" => {
+                    if let Some(base) = node.child("rubyBase") {
+                        self.read_inline(base, link, line);
+                    }
+                }
                 "drawing" | "pict" | "object" => self.read_graphics(node, None, line),
                 "AlternateContent" => {
                     if let Some(chosen) = choose_alternate(node) {

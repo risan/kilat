@@ -311,7 +311,16 @@ def book_xls():
     other = book.add_sheet("Second")
     other.write(4, 3, "second sheet")
     other.visibility = 1
+    other.write(6, 0, 111.25)
+    other.write(6, 2, 222.25)
     book.save(str(HERE / "book.xls"))
+
+    # Some programs write cells out of order: move the first of these two behind the second.
+    path = HERE / "book.xls"
+    number = struct.pack("<HHHH", 0x27E, 10, 6, 0)
+    data = path.read_bytes()
+    assert data.count(number) == 1
+    path.write_bytes(data.replace(number, struct.pack("<HHHH", 0x27E, 10, 6, 5)))
 
 
 def png():

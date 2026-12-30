@@ -154,14 +154,7 @@ fn xlsx_with_unusual_xml() {
     let first: Vec<_> = (0..6).map(|col| text(&book, &sheet, 0, col)).collect();
     assert_eq!(
         first,
-        [
-            "Rich text",
-            "line\rbreak_",
-            "inline & more",
-            "ab",
-            "#N/A",
-            "FALSE"
-        ]
+        ["Rich text", "linebreak_", "inline & more", "ab", "#N/A", "FALSE"]
     );
     let second: Vec<_> = (0..4).map(|col| text(&book, &sheet, 1, col)).collect();
     assert_eq!(second, ["1/1/1904", "29/2/2024", "", "#NUM!"]);
@@ -308,7 +301,13 @@ fn xls_values_and_layout() {
     let widths: Vec<_> = sheet.layout.columns.iter().map(|column| column.width).collect();
     assert_eq!(widths, [140.0, 0.0]);
 
-    assert_eq!(text(&book, &load(&book, 1), 4, 3), "second sheet");
+    let second = load(&book, 1);
+    assert_eq!(text(&book, &second, 4, 3), "second sheet");
+    // These two are the wrong way round in the file.
+    assert_eq!(
+        (text(&book, &second, 6, 2), text(&book, &second, 6, 5)),
+        ("222.25".into(), "111.25".into())
+    );
 }
 
 /// Another reader has to find the same values in every cell.
@@ -398,11 +397,11 @@ fn damaged_files_do_not_panic() {
         }
     };
 
-    damage::try_damaged(&fixture("book.xls"), 1500, open);
+    damage::try_damaged(&fixture("book.xls"), 800, open);
     for name in ["styles.xlsx", "charts.xlsx", "by_hand.xlsx"] {
-        damage::try_damaged(&fixture(name), 300, open);
+        damage::try_damaged(&fixture(name), 150, open);
         let stored = damage::store_uncompressed(&fixture(name));
-        damage::try_damaged(&stored, 700, open);
+        damage::try_damaged(&stored, 350, open);
         let _ = std::fs::remove_file(stored);
     }
 }

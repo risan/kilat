@@ -147,6 +147,7 @@ pub struct RowBlock {
 #[derive(Clone, Copy)]
 pub(super) struct PackedValue(u64);
 
+const DATA: u64 = 0xFFFF_FFFF_FFFF;
 const KIND_EMPTY: u64 = 0xFFF9;
 const KIND_SHARED: u64 = 0xFFFA;
 const KIND_LOCAL: u64 = 0xFFFB;
@@ -251,6 +252,14 @@ pub(super) struct BlockWriter<'a> {
     block_rows: usize,
     /// The first position that is still free, as row and column.
     next: (u32, u32),
+    /// All cells of a sheet that are not in order, until the end.
+    disorder: Option<Vec<LooseCell>>,
+}
+
+struct LooseCell {
+    position: (u32, u32),
+    style: u16,
+    value: PackedValue,
 }
 
 impl<'a> BlockWriter<'a> {
@@ -266,7 +275,14 @@ impl<'a> BlockWriter<'a> {
             block: RowBlock::new(),
             block_rows: Self::FIRST_ROWS,
             next: (0, 0),
+            disorder: None,
         }
+    }
+
+    /// From now on cells may come in any order. It takes more memory, and nothing is sent until
+    /// the end.
+    pub fn allow_disorder(&mut self) {
+        self.disorder = Some(Vec::new());
     }
 
     /// Adds a cell. Returns false when the receiver wants no more.
@@ -296,7 +312,15 @@ impl<'a> BlockWriter<'a> {
     }
 
     fn make_room(&mut self, row: u32, col: u32) -> Room {
-        if (row, col) < self.next || row >= MAX_ROWS || col >= MAX_COLS {
+        if row >= MAX_ROWS || col >= MAX_COLS {
+            return Room::Taken;
+        }
+
+        if self.disorder.is_some() {
+            return Room::Ready;
+        }
+
+        if (row, col) < self.next {
             return Room::Taken;
         }
 
@@ -316,6 +340,15 @@ impl<'a> BlockWriter<'a> {
     }
 
     fn add(&mut self, row: u32, col: u32, style: u16, value: PackedValue) {
+        if let Some(cells) = &mut self.disorder {
+            cells.push(LooseCell {
+                position: (row, col),
+                style,
+                value,
+            });
+            return;
+        }
+
         self.block.cols.push(col as u16);
         self.block.styles.push(style);
         self.block.values.push(value);
@@ -327,7 +360,37 @@ impl<'a> BlockWriter<'a> {
         (self.sink)(event)
     }
 
-    pub fn flush(&mut self) -> bool {
+    /// Sends what is left. Returns false when the receiver wants no more.
+    pub fn finish(&mut self) -> bool {
+        let Some(mut cells) = self.disorder.take() else {
+            return self.flush();
+        };
+
+        // Of cells in the same place the last one counts, but an empty one never hides another.
+        cells.sort_by_key(|cell| (cell.position, cell.value.0 != PackedValue::EMPTY.0));
+        let text = std::mem::take(&mut self.block.text);
+        let mut cells = cells.into_iter().peekable();
+        while let Some(cell) = cells.next() {
+            if cells.peek().is_some_and(|next| next.position == cell.position) {
+                continue;
+            }
+
+            let (row, col) = cell.position;
+            let go_on = if cell.value.0 >> 48 == KIND_LOCAL {
+                let text = text.get((cell.value.0 & DATA) as usize);
+                self.push_text(row, col, cell.style, text).unwrap_or(false)
+            } else {
+                self.push(row, col, cell.style, cell.value)
+            };
+            if !go_on {
+                return false;
+            }
+        }
+
+        self.flush()
+    }
+
+    fn flush(&mut self) -> bool {
         if self.block.rows.is_empty() {
             return true;
         }
@@ -451,7 +514,9 @@ pub struct Chart {
     pub from: Anchor,
     pub to: ChartEnd,
     pub title: String,
+    /// Below the chart. For horizontal bars that is the title of the values.
     pub x_title: String,
+    /// Left of the chart.
     pub y_title: String,
     pub legend: Option<LegendPos>,
     /// Number format code of the value axis, such as `0%`.
@@ -538,7 +603,7 @@ impl Workbook {
 
     fn unpack<'a>(&'a self, block: &'a RowBlock, index: usize) -> Cell<'a> {
         let bits = block.values[index].0;
-        let data = (bits & 0xFFFF_FFFF_FFFF) as usize;
+        let data = (bits & DATA) as usize;
         let value = match bits >> 48 {
             KIND_EMPTY => Value::Empty,
             KIND_SHARED => Value::Text(self.strings.get(data)),

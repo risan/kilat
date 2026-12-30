@@ -11,6 +11,8 @@ pub struct NumberFormat {
     pub code: String,
     /// For numbers: positive, negative, zero, or as their conditions say.
     sections: Vec<Section>,
+    /// For numbers that meet no condition.
+    fallback: Section,
     text: Option<Section>,
 }
 
@@ -74,9 +76,8 @@ enum Token {
     Minute(usize),
     Second(usize),
     SubSecond(usize),
-    AmPm {
-        short: bool,
-    },
+    /// The texts before and after noon.
+    AmPm(&'static str, &'static str),
     Elapsed(char, usize),
 }
 
@@ -175,6 +176,7 @@ impl NumberFormat {
         NumberFormat {
             code: code.to_string(),
             sections,
+            fallback: parse_section("General"),
             text,
         }
     }
@@ -205,8 +207,17 @@ impl NumberFormat {
         let mut out = String::new();
         let shows_digits = match section.kind {
             Kind::Date => {
-                // A section for negative numbers shows them without their sign.
-                let days = if with_minus { value } else { value.abs() };
+                // A section for negative numbers shows them without their sign. Only the 1904 system
+                // has negative times.
+                let days = if with_minus && !date1904 {
+                    value
+                } else {
+                    value.abs()
+                };
+                if with_minus && date1904 {
+                    out.push('-');
+                }
+
                 write_date(section, days, date1904, &mut out);
                 return out;
             }
@@ -250,13 +261,10 @@ impl NumberFormat {
                 ((Some(_), Some(_)), Some(third)) => third,
                 _ => second,
             },
-            None => first,
+            None => &self.fallback,
         };
-        // A condition that only fits negative numbers says itself how to show the sign.
-        let only_negative = matches!(
-            chosen.condition,
-            Some((Compare::Less | Compare::LessEqual | Compare::Equal, limit)) if limit <= 0.0
-        );
+        // Such a section says itself how to show the sign.
+        let only_negative = matches!(chosen.condition, Some((Compare::Less | Compare::LessEqual, 0.0)));
 
         (chosen, value < 0.0 && !only_negative)
     }
@@ -382,11 +390,15 @@ fn parse_section(code: &str) -> Section {
                 at += 6;
             }
             'A' | 'a' if starts_with(&chars[at - 1..], "am/pm") => {
-                tokens.push(Token::AmPm { short: false });
+                tokens.push(Token::AmPm("AM", "PM"));
                 at += 4;
             }
             'A' | 'a' if starts_with(&chars[at - 1..], "a/p") => {
-                tokens.push(Token::AmPm { short: true });
+                tokens.push(if char == 'a' {
+                    Token::AmPm("a", "p")
+                } else {
+                    Token::AmPm("A", "P")
+                });
                 at += 2;
             }
             'y' | 'Y' | 'm' | 'M' | 'd' | 'D' | 'h' | 'H' | 's' | 'S' | 'e' | 'E' | 'a' | 'A' => {
@@ -509,7 +521,7 @@ fn section_kind(tokens: &[Token]) -> Kind {
             | Token::Day(_)
             | Token::Hour(_)
             | Token::Second(_)
-            | Token::AmPm { .. }
+            | Token::AmPm(..)
             | Token::Elapsed(..) => return Kind::Date,
             Token::Exponent { .. } => kind = Kind::Scientific,
             Token::Fraction { .. } if kind == Kind::Number => kind = Kind::Fraction,
@@ -543,6 +555,7 @@ fn finish_date(section: &mut Section) {
     let mut last_is_hour = false;
     let mut seen_seconds = false;
     let tokens = std::mem::take(&mut section.tokens);
+    let has_elapsed = tokens.iter().any(|token| matches!(token, Token::Elapsed(..)));
     let mut index = 0;
     while index < tokens.len() {
         let mut token = tokens[index].clone();
@@ -550,7 +563,10 @@ fn finish_date(section: &mut Section) {
         match token {
             Token::Month(width) if width <= 2 => {
                 let next = tokens[index..].iter().find(|token| is_date_part(token));
-                if last_is_hour || matches!(next, Some(Token::Second(_) | Token::Elapsed('s', _))) {
+                if last_is_hour
+                    || has_elapsed
+                    || matches!(next, Some(Token::Second(_) | Token::Elapsed('s', _)))
+                {
                     token = Token::Minute(width);
                 }
 
@@ -562,7 +578,7 @@ fn finish_date(section: &mut Section) {
                 seen_seconds = true;
             }
             Token::Year(_) | Token::Day(_) | Token::Month(_) | Token::Elapsed(..) => last_is_hour = false,
-            Token::AmPm { .. } => section.twelve_hours = true,
+            Token::AmPm(..) => section.twelve_hours = true,
             Token::Point if seen_seconds => {
                 let zeros = tokens[index..]
                     .iter()
@@ -935,7 +951,7 @@ fn write_fraction(section: &Section, value: f64, out: &mut String) -> bool {
     let rest = value - whole;
     let (mut numerator, denominator) = match denominator {
         Some(fixed) => ((rest * f64::from(*fixed)).round(), f64::from(*fixed)),
-        None => nearest_fraction(rest, 10f64.powi((*width).min(5) as i32) - 1.0),
+        None => nearest_fraction(rest, 10f64.powi((*width).min(9) as i32) - 1.0),
     };
     if has_integer && numerator >= denominator {
         whole += 1.0;
@@ -961,10 +977,12 @@ fn write_fraction(section: &Section, value: f64, out: &mut String) -> bool {
     }
 
     write_integer(&tokens[slash + 1..], "", false, out);
-    whole + numerator > 0.0
+    // Unlike decimals, a fraction rounded to zero keeps its sign in Excel.
+    value > 0.0
 }
 
-/// The closest fraction with a denominator up to `limit`, by continued fractions.
+/// A close fraction with a denominator up to `limit`. Excel stops at the last convergent of the
+/// continued fraction, although there can be a closer fraction.
 fn nearest_fraction(value: f64, limit: f64) -> (f64, f64) {
     if value > 1e9 {
         return (value.round(), 1.0);
@@ -976,7 +994,7 @@ fn nearest_fraction(value: f64, limit: f64) -> (f64, f64) {
         let whole = rest.floor();
         let next = q0 + whole * q1;
         if next > limit {
-            break;
+            return (p1, q1);
         }
 
         (p0, q0, p1, q1) = (p1, q1, p0 + whole * p1, next);
@@ -986,14 +1004,6 @@ fn nearest_fraction(value: f64, limit: f64) -> (f64, f64) {
         }
 
         rest = 1.0 / rest;
-    }
-
-    let steps = ((limit - q0) / q1).floor();
-    let other = (p0 + steps * p1, q0 + steps * q1);
-    if (other.0 / other.1 - value).abs() < (p1 / q1 - value).abs() {
-        other
-    } else {
-        (p1, q1)
     }
 }
 
@@ -1041,9 +1051,8 @@ fn write_date(section: &Section, value: f64, date1904: bool, out: &mut String) {
                 let fraction = time % 1000 / 10i64.pow(3 - *digits as u32);
                 write!(out, ".{fraction:0width$}", width = *digits)
             }
-            Token::AmPm { short } => {
-                let half = if hours < 12 { "AM" } else { "PM" };
-                write!(out, "{}", if *short { &half[..1] } else { half })
+            Token::AmPm(morning, evening) => {
+                write!(out, "{}", if hours < 12 { morning } else { evening })
             }
             Token::Elapsed(unit, width) => {
                 let total = match unit {
@@ -1194,6 +1203,9 @@ mod tests {
             (5.0, ";;;", ""),
             (50.0, r#"[<100]"low";[>=100]"high""#, "low"),
             (500.0, r#"[<100]"low";[>=100]"high""#, "high"),
+            (10.0, "[<10]0.00", "10"),
+            (-11.0, "[<-10]0.00", "-11.00"),
+            (-5.0, "[<0](0);0", "(5)"),
             (5551234.0, "[<=9999999]###-####;(###) ###-####", "555-1234"),
             (-1234.5, r##""$"#,##0.00_);[Red]("$"#,##0.00)"##, "($1,234.50)"),
             (1234.5, r##"_("$"* #,##0.00_);_(@_)"##, " $ 1,234.50 "),
@@ -1218,6 +1230,7 @@ mod tests {
             (0.333, "# ??/??", "  1/3 "),
             (2.3, "# ?/8", "2 2/8"),
             (1.5, "?/?", "3/2"),
+            (0.97, "# ??/??", " 32/33"),
         ]);
     }
 
@@ -1231,7 +1244,9 @@ mod tests {
             (45351.0, "dddd, d mmmm yyyy", "Thursday, 29 February 2024"),
             (45351.5, "m/d/yy h:mm AM/PM", "2/29/24 12:00 PM"),
             (0.0, "h:mm A/P", "12:00 A"),
+            (0.6, "h:mm a/p", "2:24 p"),
             (1.5, "[h]:mm", "36:00"),
+            (1.5, "m [h]", "0 36"),
             (0.999999, "hh:mm:ss", "00:00:00"),
             (0.5 + 1.234 / 86400.0, "mm:ss.00", "00:01.23"),
             (0.52, "mm:ss", "28:48"),
@@ -1240,6 +1255,7 @@ mod tests {
             (2958465.0, "d.m.yyyy", "31.12.9999"),
         ]);
         assert_eq!(NumberFormat::parse("yyyy-mm-dd").number(0.0, true), "1904-01-01");
+        assert_eq!(NumberFormat::parse("[h]:mm").number(-1.5, true), "-36:00");
         assert_eq!(parse_iso_date("2024-02-29T12:00:00"), Some(45351.5));
         assert_eq!(parse_iso_date("1900-01-01"), Some(1.0));
     }

@@ -52,8 +52,16 @@ impl Package {
     fn index(&self, part: &str) -> Option<usize> {
         let part = part.trim_start_matches('/');
         self.archive.index_for_name_raw(part.as_bytes()).or_else(|| {
+            // Some programs write other letter cases, or backslashes.
+            let plain = |byte: &u8| {
+                if *byte == b'\\' {
+                    b'/'
+                } else {
+                    byte.to_ascii_lowercase()
+                }
+            };
             let mut names = self.archive.file_names_raw();
-            names.position(|name| name.eq_ignore_ascii_case(part.as_bytes()))
+            names.position(|name| name.iter().map(plain).eq(part.as_bytes().iter().map(plain)))
         })
     }
 
