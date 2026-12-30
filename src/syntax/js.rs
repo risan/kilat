@@ -246,7 +246,11 @@ fn decorator(lx: &mut Lexer) {
 
 fn private_name(lx: &mut Lexer) {
     let end = lx.js_word_end(lx.pos + 1);
-    let kind = if lx.solid(end) == b'(' { Kind::Function } else { Kind::Property };
+    let kind = if lx.solid(end) == b'(' {
+        Kind::Function
+    } else {
+        Kind::Property
+    };
     lx.to(end, kind);
     lx.top.prev = Prev::Value;
 }
@@ -277,7 +281,11 @@ fn operator(lx: &mut Lexer, byte: u8) {
             lx.top.prev = Prev::Op;
         }
         b':' => {
-            let kind = if lx.top.ternary > 0 { Kind::Operator } else { Kind::Punctuation };
+            let kind = if lx.top.ternary > 0 {
+                Kind::Operator
+            } else {
+                Kind::Punctuation
+            };
             lx.top.ternary = lx.top.ternary.saturating_sub(1);
             lx.take(1, kind);
             lx.top.prev = Prev::Op;
@@ -412,9 +420,10 @@ fn is_member_name(lx: &Lexer, word: &[u8], end: usize, next_at: usize) -> bool {
         b'?' => matches!(lx.at(next_at + 1), b':' | b'('),
         b'!' => class && lx.at(next_at + 1) == b':',
         // `if (` here means that a block was taken for an object.
-        b'(' => {
-            !matches!(word, b"if" | b"for" | b"while" | b"switch" | b"return" | b"function" | b"await")
-        }
+        b'(' => !matches!(
+            word,
+            b"if" | b"for" | b"while" | b"switch" | b"return" | b"function" | b"await"
+        ),
         b'<' => is_typed(lx.top.lang) && end == next_at,
         b'=' => class && lx.at(next_at + 1) != b'=',
         b';' => class,
@@ -437,10 +446,10 @@ fn keyword(word: &[u8]) -> Option<Prev> {
     }
 
     let after = match word {
-        b"if" | b"for" | b"while" | b"do" | b"else" | b"try" | b"finally" | b"catch" | b"with" | b"switch"
-        | b"break" | b"continue" | b"debugger" => Prev::Start,
-        b"return" | b"throw" | b"typeof" | b"delete" | b"void" | b"in" | b"instanceof" | b"await" | b"yield"
-        | b"default" => Prev::Op,
+        b"if" | b"for" | b"while" | b"do" | b"else" | b"try" | b"finally" | b"catch" | b"with"
+        | b"switch" | b"break" | b"continue" | b"debugger" => Prev::Start,
+        b"return" | b"throw" | b"typeof" | b"delete" | b"void" | b"in" | b"instanceof" | b"await"
+        | b"yield" | b"default" => Prev::Op,
         b"import" | b"export" => Prev::Import,
         b"function" => Prev::Func,
         b"class" | b"new" | b"extends" => Prev::Type,
@@ -538,7 +547,9 @@ fn is_function_binding(lx: &Lexer, next_at: usize) -> bool {
             let end = lx.src.len().min(next_at + AHEAD);
             let text = &lx.src[next_at..end];
 
-            text.windows(3).position(|bytes| bytes == b" = ").is_some_and(|at| is_function(lx, next_at + at + 3))
+            text.windows(3)
+                .position(|bytes| bytes == b" = ")
+                .is_some_and(|at| is_function(lx, next_at + at + 3))
         }
         _ => false,
     }
@@ -648,7 +659,11 @@ pub fn jsx_tag(lx: &mut Lexer) {
                 end = lx.dashed_end(end + 1);
             }
 
-            let kind = if lx.top.prev == Prev::Start { Kind::Tag } else { Kind::Attribute };
+            let kind = if lx.top.prev == Prev::Start {
+                Kind::Tag
+            } else {
+                Kind::Attribute
+            };
             lx.to(end, kind);
             lx.top.prev = Prev::Value;
         }

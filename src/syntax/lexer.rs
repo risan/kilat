@@ -130,7 +130,16 @@ pub struct Frame {
 
 impl Frame {
     pub fn new(mode: Mode, lang: Lang) -> Self {
-        Self { tag: 0, parens: 0, flags: 0, mode, lang, prev: Prev::Start, term: Term::None, ternary: 0 }
+        Self {
+            tag: 0,
+            parens: 0,
+            flags: 0,
+            mode,
+            lang,
+            prev: Prev::Start,
+            term: Term::None,
+            ternary: 0,
+        }
     }
 
     /// The first frame of a language.
@@ -224,7 +233,10 @@ pub struct Stack {
 
 impl Stack {
     pub fn new(lang: Lang) -> Self {
-        let mut stack = Self { nodes: Vec::new(), index: HashMap::default() };
+        let mut stack = Self {
+            nodes: Vec::new(),
+            index: HashMap::default(),
+        };
 
         // A PHP file starts as HTML; the first line of a Markdown file may open front matter.
         let frame = match lang {
@@ -247,9 +259,18 @@ impl Stack {
 
         let id = self.nodes.len() as u32;
         let above = self.nodes.get(parent as usize);
-        let region = if frame.term != Term::None { id } else { above.map_or(NONE, |node| node.region) };
+        let region = if frame.term != Term::None {
+            id
+        } else {
+            above.map_or(NONE, |node| node.region)
+        };
         let depth = above.map_or(0, |node| node.depth + 1);
-        self.nodes.push(Node { frame, parent, region, depth });
+        self.nodes.push(Node {
+            frame,
+            parent,
+            region,
+            depth,
+        });
         self.index.insert((parent, frame), id);
         id
     }
@@ -337,7 +358,9 @@ pub fn starts_ident(byte: u8) -> bool {
 pub fn is_screaming(word: &[u8]) -> bool {
     word.len() > 1
         && word[0].is_ascii_uppercase()
-        && word.iter().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || *b == b'_')
+        && word
+            .iter()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || *b == b'_')
 }
 
 pub fn is_capital(word: &[u8]) -> bool {
@@ -346,7 +369,9 @@ pub fn is_capital(word: &[u8]) -> bool {
 
 /// Enough to recognise the closing name of a heredoc.
 pub fn hash(word: &[u8]) -> u32 {
-    word.iter().fold(0x811c_9dc5, |hash, &byte| (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193))
+    word.iter().fold(0x811c_9dc5, |hash, &byte| {
+        (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193)
+    })
 }
 
 /// Writes the lower case of a short ASCII word into `buffer`; longer words come out empty.
@@ -388,7 +413,11 @@ pub fn line(
     line: &str,
     spans: &mut Vec<Span>,
 ) -> StateId {
-    let id = if (state.0 as usize) < stack.nodes.len() { state.0 } else { 0 };
+    let id = if (state.0 as usize) < stack.nodes.len() {
+        state.0
+    } else {
+        0
+    };
     let Node { frame, parent, .. } = stack.nodes[id as usize];
 
     let mut lexer = Lexer {
@@ -551,7 +580,11 @@ impl<'a> Lexer<'a> {
     /// Enters a context. The current one must have eaten what opened it.
     pub fn push(&mut self, frame: Frame) {
         self.region_changed |= frame.term != Term::None;
-        let depth = self.stack.nodes.get(self.parent as usize).map_or(0, |node| node.depth + 1);
+        let depth = self
+            .stack
+            .nodes
+            .get(self.parent as usize)
+            .map_or(0, |node| node.depth + 1);
 
         // Past the limit the new context replaces the current one: the nesting is wrong then,
         // but no real file goes there.
@@ -622,7 +655,10 @@ impl<'a> Lexer<'a> {
 
         match self.spans.last_mut() {
             Some(last) if last.kind == kind => last.end = end as u32,
-            _ => self.spans.push(Span { end: end as u32, kind }),
+            _ => self.spans.push(Span {
+                end: end as u32,
+                kind,
+            }),
         }
     }
 
@@ -731,8 +767,11 @@ impl<'a> Lexer<'a> {
     /// Starts `/*` or `/**`, with the position on the slash.
     pub fn open_comment(&mut self, lang: Lang) {
         let doc = self.at(self.pos + 2) == b'*' && self.at(self.pos + 3) != b'/';
-        let (mode, kind) =
-            if doc { (Mode::DocComment, Kind::DocComment) } else { (Mode::Comment, Kind::Comment) };
+        let (mode, kind) = if doc {
+            (Mode::DocComment, Kind::DocComment)
+        } else {
+            (Mode::Comment, Kind::Comment)
+        };
         self.take(2, kind);
         self.push(Frame::new(mode, lang));
     }
@@ -761,7 +800,9 @@ impl<'a> Lexer<'a> {
         let tag = self.pos + at;
         let before = &self.src[self.pos..tag];
 
-        if !before.iter().all(|b| is_space(*b) || matches!(b, b'*' | b'{' | b'/'))
+        if !before
+            .iter()
+            .all(|b| is_space(*b) || matches!(b, b'*' | b'{' | b'/'))
             || !self.at(tag + 1).is_ascii_lowercase()
         {
             return;
@@ -900,6 +941,8 @@ fn find_closing_tag(name: &[u8], text: &[u8]) -> Option<usize> {
     memchr_iter(b'<', text).find(|&at| {
         let rest = &text[at + 1..];
         rest.first() == Some(&b'/')
-            && rest.get(1..=name.len()).is_some_and(|found| found.eq_ignore_ascii_case(name))
+            && rest
+                .get(1..=name.len())
+                .is_some_and(|found| found.eq_ignore_ascii_case(name))
     })
 }

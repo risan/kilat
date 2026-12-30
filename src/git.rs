@@ -1,6 +1,7 @@
 //! Reads changes from git, by running the installed `git`. It never writes to the repository.
 
 use crate::files::wsl_path;
+use crate::wsl;
 use imara_diff::{Algorithm, Diff, InternedInput};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -44,47 +45,36 @@ pub fn find_root(path: &Path) -> Option<PathBuf> {
         .map(Path::to_owned)
 }
 
-/// A command that shows no console window. Files inside WSL use the git of WSL.
-fn git(root: &Path) -> Command {
-    let mut command = match wsl_path(root).filter(|_| cfg!(windows)) {
-        Some((distro, inside)) => {
-            let mut command = Command::new("wsl.exe");
-            command.args(["-d", &distro, "--cd", &inside, "--exec", "git"]);
+#[cfg(windows)]
+pub(crate) const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-            command
-        }
-        None => {
-            let mut command = Command::new("git");
-            command.current_dir(root);
-
-            command
-        }
-    };
-
+/// The output of git, or None when it fails.
+fn git(root: &Path, args: &[&str]) -> Option<Vec<u8>> {
     // A folder from someone else may name a program in core.fsmonitor; git status would run it.
-    command.args(["-c", "core.fsmonitor=false", "--no-optional-locks"]);
+    let args = [&["-c", "core.fsmonitor=false", "--no-optional-locks"], args].concat();
+
+    if cfg!(windows) && wsl_path(root).is_some() {
+        return wsl::git(root, &args).filter(|r| r.0 == 0).map(|r| r.1);
+    }
+
+    let mut command = Command::new("git");
+    command.current_dir(root).args(args);
 
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         command.creation_flags(CREATE_NO_WINDOW);
     }
 
-    command
+    let output = command.output().ok()?;
+
+    output.status.success().then_some(output.stdout)
 }
 
 pub fn status(root: &Path) -> Option<RepoStatus> {
-    let output = git(root)
-        .args(["status", "--porcelain=v1", "-z", "-uall", "--branch"])
-        .output()
-        .ok()?;
+    let output = git(root, &["status", "--porcelain=v1", "-z", "-uall", "--branch"])?;
 
-    if !output.status.success() {
-        return None;
-    }
-
-    Some(parse_status(root, &String::from_utf8_lossy(&output.stdout)))
+    Some(parse_status(root, &String::from_utf8_lossy(&output)))
 }
 
 fn parse_status(root: &Path, text: &str) -> RepoStatus {
@@ -131,7 +121,7 @@ fn parse_status(root: &Path, text: &str) -> RepoStatus {
     status
 }
 
-fn join(root: &Path, relative: &str) -> PathBuf {
+pub(crate) fn join(root: &Path, relative: &str) -> PathBuf {
     let mut path = root.to_owned();
     path.extend(relative.split('/'));
 
@@ -140,12 +130,7 @@ fn join(root: &Path, relative: &str) -> PathBuf {
 
 /// The content of a file in the last commit, or None when it is not there.
 pub fn head_file(root: &Path, relative: &str) -> Option<Vec<u8>> {
-    let output = git(root)
-        .args(["cat-file", "blob", &format!("HEAD:{relative}")])
-        .output()
-        .ok()?;
-
-    output.status.success().then_some(output.stdout)
+    git(root, &["cat-file", "blob", &format!("HEAD:{relative}")])
 }
 
 /// The path that git uses for a file below `root`.

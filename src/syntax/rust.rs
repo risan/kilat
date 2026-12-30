@@ -114,7 +114,10 @@ fn prefixed_literal(lx: &mut Lexer) -> bool {
         _ => return false,
     };
 
-    let hashes = lx.src[lx.pos + prefix..].iter().take_while(|byte| **byte == b'#').count();
+    let hashes = lx.src[lx.pos + prefix..]
+        .iter()
+        .take_while(|byte| **byte == b'#')
+        .count();
 
     if lx.at(lx.pos + prefix + hashes) == b'"' {
         lx.top.prev = Prev::Value;
@@ -182,7 +185,11 @@ fn open_comment(lx: &mut Lexer) {
 
 /// Block comments nest: `parens` counts the inner ones.
 pub fn comment(lx: &mut Lexer) {
-    let kind = if lx.top.flags == 1 { Kind::DocComment } else { Kind::Comment };
+    let kind = if lx.top.flags == 1 {
+        Kind::DocComment
+    } else {
+        Kind::Comment
+    };
     let start = lx.pos;
     // The end of the last delimiter, because `/*/` opens but does not close.
     let mut used = 0;
@@ -226,8 +233,14 @@ pub fn string(lx: &mut Lexer) {
 pub fn raw_string(lx: &mut Lexer) {
     let hashes = lx.top.tag as usize;
     let rest = lx.rest();
-    let close = memchr_iter(b'"', rest)
-        .find(|&at| rest[at + 1..].iter().take_while(|byte| **byte == b'#').take(hashes).count() == hashes);
+    let close = memchr_iter(b'"', rest).find(|&at| {
+        rest[at + 1..]
+            .iter()
+            .take_while(|byte| **byte == b'#')
+            .take(hashes)
+            .count()
+            == hashes
+    });
 
     match close {
         Some(at) => {
@@ -242,7 +255,10 @@ pub fn raw_string(lx: &mut Lexer) {
 pub fn attribute(lx: &mut Lexer) {
     let rest = lx.rest();
     let special = |byte: &u8| matches!(*byte, b'[' | b']' | b'"');
-    lx.take(rest.iter().position(special).unwrap_or(rest.len()), Kind::Attribute);
+    lx.take(
+        rest.iter().position(special).unwrap_or(rest.len()),
+        Kind::Attribute,
+    );
 
     match lx.at(lx.pos) {
         b'"' => {

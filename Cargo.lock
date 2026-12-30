@@ -343,6 +343,7 @@ dependencies = [
  "memchr",
  "quick-xml 0.43.0",
  "regex",
+ "regex-syntax",
  "unicode-segmentation",
  "windows",
  "windows-core",

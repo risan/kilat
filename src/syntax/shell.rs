@@ -85,7 +85,11 @@ pub fn code(lx: &mut Lexer) {
             }
             b'{' | b'}' => {
                 lx.take(1, Kind::Punctuation);
-                lx.top.prev = if byte == b'{' && lx.top.prev != Prev::Value { Prev::Start } else { Prev::Value };
+                lx.top.prev = if byte == b'{' && lx.top.prev != Prev::Value {
+                    Prev::Start
+                } else {
+                    Prev::Value
+                };
             }
             b'[' | b']' => {
                 argument(lx);
@@ -93,7 +97,14 @@ pub fn code(lx: &mut Lexer) {
             }
             b'|' | b'&' | b';' | b'`' => {
                 lx.top.prev = Prev::Start;
-                lx.take(1, if byte == b'`' { Kind::Punctuation } else { Kind::Operator });
+                lx.take(
+                    1,
+                    if byte == b'`' {
+                        Kind::Punctuation
+                    } else {
+                        Kind::Operator
+                    },
+                );
             }
             b'<' if lx.starts_with(lx.pos, b"<<") && lx.at(lx.pos + 2) != b'<' => open_heredoc(lx),
             b'<' if lx.starts_with(lx.pos, b"<<<") => lx.take(3, Kind::Operator),
@@ -144,8 +155,22 @@ fn word(lx: &mut Lexer) {
         is_space(*byte)
             || matches!(
                 *byte,
-                b'|' | b'&' | b';' | b'(' | b')' | b'<' | b'>' | b'"' | b'\'' | b'`' | b'$' | b'\\' | b'='
-                    | b'{' | b'}' | b'[' | b']'
+                b'|' | b'&'
+                    | b';'
+                    | b'('
+                    | b')'
+                    | b'<'
+                    | b'>'
+                    | b'"'
+                    | b'\''
+                    | b'`'
+                    | b'$'
+                    | b'\\'
+                    | b'='
+                    | b'{'
+                    | b'}'
+                    | b'['
+                    | b']'
             )
     };
     let end = start + rest.iter().position(ends).unwrap_or(rest.len()).max(1);

@@ -11,7 +11,9 @@ const HOLE: u8 = 1;
 
 /// Finds `<?php`, `<?=` or a short `<?`, but not `<?xml`.
 pub fn find_open_tag(text: &[u8]) -> Option<usize> {
-    memchr_iter(b'?', text).find(|&at| at > 0 && text[at - 1] == b'<' && open_tag_len(&text[at - 1..]) > 0).map(|at| at - 1)
+    memchr_iter(b'?', text)
+        .find(|&at| at > 0 && text[at - 1] == b'<' && open_tag_len(&text[at - 1..]) > 0)
+        .map(|at| at - 1)
 }
 
 fn open_tag_len(text: &[u8]) -> usize {
@@ -19,7 +21,13 @@ fn open_tag_len(text: &[u8]) -> usize {
         Some([b'=', ..]) => 3,
         Some([]) => 2,
         Some([byte, ..]) if is_space(*byte) => 2,
-        Some(rest) if rest.get(..3).is_some_and(|name| name.eq_ignore_ascii_case(b"php")) => 5,
+        Some(rest)
+            if rest
+                .get(..3)
+                .is_some_and(|name| name.eq_ignore_ascii_case(b"php")) =>
+        {
+            5
+        }
         _ => 0,
     }
 }
@@ -127,11 +135,19 @@ pub fn code(lx: &mut Lexer) {
         }
         b',' => {
             // `const A = 1, B = 2` is rare, `#[One, Two]` is not.
-            lx.top.prev = if lx.top.prev == Prev::Attribute { Prev::Attribute } else { Prev::Op };
+            lx.top.prev = if lx.top.prev == Prev::Attribute {
+                Prev::Attribute
+            } else {
+                Prev::Op
+            };
             lx.take(1, Kind::Punctuation);
         }
         b':' => {
-            let kind = if lx.top.ternary > 0 { Kind::Operator } else { Kind::Punctuation };
+            let kind = if lx.top.ternary > 0 {
+                Kind::Operator
+            } else {
+                Kind::Punctuation
+            };
             lx.top.ternary = lx.top.ternary.saturating_sub(1);
             lx.top.prev = Prev::Op;
             lx.take(1, kind);
@@ -179,7 +195,11 @@ fn variable(lx: &mut Lexer) {
 }
 
 fn variable_kind(name: &[u8]) -> Kind {
-    if name == b"$this" { Kind::SpecialVariable } else { Kind::Variable }
+    if name == b"$this" {
+        Kind::SpecialVariable
+    } else {
+        Kind::Variable
+    }
 }
 
 fn word(lx: &mut Lexer) {
@@ -272,8 +292,8 @@ fn keyword(word: &[u8]) -> Option<Prev> {
         | b"require" | b"require_once" | b"clone" | b"and" | b"or" | b"xor" | b"as" | b"use" | b"default"
         | b"isset" | b"unset" | b"empty" | b"exit" | b"die" | b"list" => Prev::Op,
         b"function" | b"fn" => Prev::Func,
-        b"class" | b"interface" | b"trait" | b"enum" | b"extends" | b"implements" | b"new" | b"instanceof"
-        | b"insteadof" | b"namespace" => Prev::Type,
+        b"class" | b"interface" | b"trait" | b"enum" | b"extends" | b"implements" | b"new"
+        | b"instanceof" | b"insteadof" | b"namespace" => Prev::Type,
         b"const" => Prev::Const,
         b"case" => Prev::Case,
         _ => return None,
@@ -399,7 +419,11 @@ fn open_heredoc(lx: &mut Lexer) {
         return;
     }
 
-    let mode = if quote == b'\'' { Mode::PhpNowdoc } else { Mode::PhpHeredoc };
+    let mode = if quote == b'\'' {
+        Mode::PhpNowdoc
+    } else {
+        Mode::PhpHeredoc
+    };
     let name = hash(&lx.src[start..end]);
     lx.top.prev = Prev::Value;
     lx.to(lx.src.len(), Kind::String);
@@ -425,7 +449,10 @@ pub fn heredoc(lx: &mut Lexer) {
     }
 
     let rest = lx.rest();
-    lx.take(memchr3(b'\\', b'$', b'{', rest).unwrap_or(rest.len()), Kind::String);
+    lx.take(
+        memchr3(b'\\', b'$', b'{', rest).unwrap_or(rest.len()),
+        Kind::String,
+    );
 
     if lx.pos < lx.src.len() {
         interpolation(lx);

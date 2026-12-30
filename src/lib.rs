@@ -9,3 +9,4 @@ pub mod office;
 pub mod rows;
 pub mod search;
 pub mod syntax;
+pub mod wsl;

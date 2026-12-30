@@ -46,7 +46,9 @@ fn key(lx: &mut Lexer) {
     }
 
     let rest = lx.rest();
-    let quote = matches!(rest[0], b'"' | b'\'').then(|| memchr(rest[0], &rest[1..])).flatten();
+    let quote = matches!(rest[0], b'"' | b'\'')
+        .then(|| memchr(rest[0], &rest[1..]))
+        .flatten();
     let name = quote.map_or(0, |at| at + 2);
     let end = memchr2(b'=', b':', &rest[name..]).map(|at| name + at);
 
@@ -111,7 +113,10 @@ fn plain(lx: &mut Lexer) {
     let ends = |byte: &u8| is_space(*byte) || matches!(*byte, b',' | b']' | b'}' | b'"' | b'$');
     let len = rest.iter().position(ends).unwrap_or(rest.len()).max(1);
     let word = &rest[..len.min(rest.len())];
-    let digits = word.strip_prefix(b"-").or(word.strip_prefix(b"+")).unwrap_or(word);
+    let digits = word
+        .strip_prefix(b"-")
+        .or(word.strip_prefix(b"+"))
+        .unwrap_or(word);
     let number = |byte: &u8| is_ident(*byte) || matches!(*byte, b'.' | b':' | b'-' | b'+');
 
     let kind = match word {

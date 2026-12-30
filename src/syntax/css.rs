@@ -243,7 +243,17 @@ fn name(lx: &mut Lexer, end: usize, prelude: bool) {
     let keyword = prelude
         && matches!(
             word,
-            b"and" | b"or" | b"not" | b"only" | b"in" | b"from" | b"to" | b"through" | b"if" | b"as" | b"with"
+            b"and"
+                | b"or"
+                | b"not"
+                | b"only"
+                | b"in"
+                | b"from"
+                | b"to"
+                | b"through"
+                | b"if"
+                | b"as"
+                | b"with"
         );
 
     let kind = match word {

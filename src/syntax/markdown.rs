@@ -45,7 +45,10 @@ pub fn start_line(lx: &mut Lexer) {
     }
 
     let name = info.trim_ascii_start();
-    let len = name.iter().position(|b| is_space(*b) || matches!(*b, b'{' | b',' | b':')).unwrap_or(name.len());
+    let len = name
+        .iter()
+        .position(|b| is_space(*b) || matches!(*b, b'{' | b',' | b':'))
+        .unwrap_or(name.len());
     let lang = by_tag(&String::from_utf8_lossy(&name[..len]));
     lx.to(start + count, Kind::Punctuation);
     lx.spaces();
@@ -106,7 +109,11 @@ fn block_start(lx: &mut Lexer) -> bool {
         let gap = lx.pos + 1 >= lx.src.len() || is_space(lx.at(lx.pos + 1));
 
         if is_rule(lx.rest()) {
-            let kind = if byte == b'=' { Kind::Heading } else { Kind::Punctuation };
+            let kind = if byte == b'=' {
+                Kind::Heading
+            } else {
+                Kind::Punctuation
+            };
             lx.to(lx.src.len(), kind);
             return true;
         }
@@ -244,7 +251,8 @@ impl Inline {
                 && (lx.pos == 0 || !is_ident(lx.at(lx.pos - 1))) =>
             {
                 let rest = lx.rest();
-                let ends = |byte: &u8| is_space(*byte) || matches!(*byte, b')' | b'>' | b'"' | b'|' | b'`' | b'*');
+                let ends =
+                    |byte: &u8| is_space(*byte) || matches!(*byte, b')' | b'>' | b'"' | b'|' | b'`' | b'*');
                 lx.take(rest.iter().position(ends).unwrap_or(rest.len()), Kind::Link);
             }
             _ => lx.take(1, self.kind()),
@@ -293,7 +301,11 @@ impl Inline {
         let bit = count as u8 * if byte == b'*' { 1 } else { 4 };
         let after = lx.at(lx.pos + count);
         let inside_word = byte == b'_' && lx.pos > 0 && is_ident(lx.at(lx.pos - 1));
-        let taken = if count == 2 { self.strong.is_some() } else { self.emphasis.is_some() };
+        let taken = if count == 2 {
+            self.strong.is_some()
+        } else {
+            self.emphasis.is_some()
+        };
 
         if taken || inside_word || after == 0 || is_space(after) || self.lonely_marks & bit != 0 {
             lx.take(count, self.kind());
@@ -341,7 +353,10 @@ impl Inline {
                 lx.take(1, Kind::Punctuation);
                 lx.spaces();
                 let rest = lx.rest();
-                lx.take(rest.iter().position(|b| is_space(*b)).unwrap_or(rest.len()), Kind::String);
+                lx.take(
+                    rest.iter().position(|b| is_space(*b)).unwrap_or(rest.len()),
+                    Kind::String,
+                );
             }
             _ => {}
         }
@@ -369,7 +384,10 @@ impl Inline {
         };
 
         let inside = &lx.rest()[1..at];
-        let address = inside.iter().take(MAX_ADDRESS).any(|byte| *byte == b'@' || *byte == b':');
+        let address = inside
+            .iter()
+            .take(MAX_ADDRESS)
+            .any(|byte| *byte == b'@' || *byte == b':');
 
         if address && !inside.iter().take(MAX_ADDRESS).any(|byte| is_space(*byte)) {
             lx.take(at + 1, Kind::Link);
@@ -380,10 +398,17 @@ impl Inline {
 }
 
 fn closes(text: &[u8], index: usize, byte: u8, count: usize) -> bool {
-    let run = text[index..].iter().take(count).take_while(|found| **found == byte).count();
+    let run = text[index..]
+        .iter()
+        .take(count)
+        .take_while(|found| **found == byte)
+        .count();
     let after = text.get(index + count).copied().unwrap_or(b' ');
 
-    run == count && index > 0 && !is_space(text[index - 1]) && (byte == b'*' || !is_ident(after) || after == byte)
+    run == count
+        && index > 0
+        && !is_space(text[index - 1])
+        && (byte == b'*' || !is_ident(after) || after == byte)
 }
 
 /// `(url "title")`, with the position on the parenthesis.

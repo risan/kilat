@@ -119,7 +119,9 @@ fn is_number(word: &[u8]) -> bool {
     let digits = word.strip_prefix(b"-").unwrap_or(word);
 
     digits.first().is_some_and(|byte| is_digit(*byte))
-        && digits.iter().all(|byte| byte.is_ascii_hexdigit() || matches!(*byte, b'.' | b'_' | b'x' | b'o'))
+        && digits
+            .iter()
+            .all(|byte| byte.is_ascii_hexdigit() || matches!(*byte, b'.' | b'_' | b'x' | b'o'))
         && digits.iter().filter(|byte| **byte == b'.').count() < 2
 }
 

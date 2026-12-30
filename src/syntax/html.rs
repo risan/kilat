@@ -149,7 +149,11 @@ fn less(lx: &mut Lexer) {
         }
     }
 
-    let default = if flags == STYLE { Lang::Css } else { Lang::JavaScript };
+    let default = if flags == STYLE {
+        Lang::Css
+    } else {
+        Lang::JavaScript
+    };
     lx.push(Frame::new(Mode::HtmlTag, lang).flags(flags).tag(default as u32));
 }
 
@@ -197,7 +201,10 @@ pub fn tag(lx: &mut Lexer) {
         _ if hole(lx, Kind::Attribute) => {}
         _ if flags & VALUE_NEXT != 0 => {
             let rest = lx.rest();
-            let end = rest.iter().position(|b| is_space(*b) || *b == b'>').unwrap_or(rest.len());
+            let end = rest
+                .iter()
+                .position(|b| is_space(*b) || *b == b'>')
+                .unwrap_or(rest.len());
             lx.top.flags &= !VALUE_NEXT;
             lx.take(end.max(1), Kind::String);
         }
@@ -232,7 +239,11 @@ fn open_value(lx: &mut Lexer, quote: u8) {
     lx.top.flags &= !(LANG_VALUE | CODE_VALUE | VALUE_NEXT);
 
     if flags & CODE_VALUE != 0 {
-        let term = if quote == b'"' { Term::DoubleQuote } else { Term::SingleQuote };
+        let term = if quote == b'"' {
+            Term::DoubleQuote
+        } else {
+            Term::SingleQuote
+        };
         lx.take(1, Kind::Punctuation);
         lx.top.flags |= QUOTE_OPEN;
         lx.push(Frame::base(Lang::TypeScript).prev(Prev::Op).term(term));
@@ -256,7 +267,11 @@ fn element_lang(value: &[u8], style: bool) -> Lang {
     let value = String::from_utf8_lossy(value).to_ascii_lowercase();
 
     if style {
-        return if matches!(value.as_str(), "scss" | "sass" | "less") { Lang::Scss } else { Lang::Css };
+        return if matches!(value.as_str(), "scss" | "sass" | "less") {
+            Lang::Scss
+        } else {
+            Lang::Css
+        };
     }
 
     if value.contains("json") || matches!(value.as_str(), "importmap" | "speculationrules") {
@@ -316,7 +331,11 @@ pub fn value(lx: &mut Lexer) {
         }
         b'&' => {
             let end = lx.word_end(lx.pos + 1);
-            let kind = if lx.at(end) == b';' { Kind::Escape } else { Kind::String };
+            let kind = if lx.at(end) == b';' {
+                Kind::Escape
+            } else {
+                Kind::String
+            };
             lx.to(end + usize::from(kind == Kind::Escape), kind);
         }
         _ if lx.pos == lx.src.len() => {}
@@ -326,7 +345,11 @@ pub fn value(lx: &mut Lexer) {
 }
 
 pub fn comment(lx: &mut Lexer) {
-    let close: &[u8] = if lx.top.tag == BLADE_COMMENT { b"--}}" } else { b"-->" };
+    let close: &[u8] = if lx.top.tag == BLADE_COMMENT {
+        b"--}}"
+    } else {
+        b"-->"
+    };
     close_at(lx, close, Kind::Comment, Kind::Comment);
 }
 

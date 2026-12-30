@@ -99,7 +99,9 @@ fn step(app: &mut App, line: &str, folder: &Path) -> Result<()> {
             std::fs::write(folder.join(name), text.replace("\\r", "\r").replace("\\n", "\n"))?;
         }
         "expect-file" => {
-            let (name, wanted) = rest.split_once(' ').context("expect-file needs a name and a text")?;
+            let (name, wanted) = rest
+                .split_once(' ')
+                .context("expect-file needs a name and a text")?;
             let text = String::from_utf8_lossy(&std::fs::read(folder.join(name))?)
                 .replace('\r', "\\r")
                 .replace('\n', "\\n");
@@ -122,7 +124,11 @@ fn step(app: &mut App, line: &str, folder: &Path) -> Result<()> {
                 std::thread::sleep(Duration::from_millis(1));
             }
 
-            println!("search {rest}: {} ms, {}", started.elapsed().as_millis(), app.sidebar.summary());
+            println!(
+                "search {rest}: {} ms, {}",
+                started.elapsed().as_millis(),
+                app.sidebar.summary()
+            );
         }
         "check-disk" => app.check_disk(),
         "expect-title" => {

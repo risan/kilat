@@ -1,7 +1,9 @@
 //! Project-wide search, the file list and fuzzy matching.
 
+use crate::{files, git, wsl};
 use ignore::{WalkBuilder, WalkState};
 use regex::bytes::{Regex, RegexBuilder};
+use regex_syntax::hir::{Hir, HirKind};
 use std::fs::File;
 use std::io::Read;
 use std::ops::Range;
@@ -35,6 +37,39 @@ impl Query {
         };
 
         format!("(?m){}{text}", if self.case { "" } else { "(?i)" })
+    }
+
+    /// A text that every line with a match contains, in upper or lower case. Empty when there is
+    /// no such text.
+    fn needle(&self) -> String {
+        fn longest(part: &Hir) -> String {
+            match part.kind() {
+                HirKind::Literal(literal) => String::from_utf8_lossy(&literal.0)
+                    // Upper and lower case of other letters is up to the settings of the system.
+                    .split(|c: char| !c.is_ascii_graphic() && c != ' ')
+                    .max_by_key(|t| t.len())
+                    .unwrap_or("")
+                    .to_owned(),
+                HirKind::Capture(capture) => longest(&capture.sub),
+                HirKind::Repetition(r) if r.min > 0 => longest(&r.sub),
+                HirKind::Concat(parts) => parts
+                    .iter()
+                    .map(longest)
+                    .max_by_key(String::len)
+                    .unwrap_or_default(),
+                _ => String::new(),
+            }
+        }
+
+        let text = if self.regex {
+            self.text.clone()
+        } else {
+            regex::escape(&self.text)
+        };
+
+        regex_syntax::parse(&text)
+            .map(|hir| longest(&hir))
+            .unwrap_or_default()
     }
 
     fn compile(&self) -> Result<Regex, regex::Error> {
@@ -72,6 +107,19 @@ fn walker(root: &Path) -> WalkBuilder {
 
 /// All files below `root` that git does not ignore, relative to it and sorted.
 pub fn list_files(root: &Path, cancel: &AtomicBool) -> Vec<String> {
+    if let Some((0, output)) = wsl::git(root, &["ls-files", "-z", "-co", "--exclude-standard"]) {
+        // A path that ends with a slash is a repository inside this one.
+        let mut files: Vec<String> = wsl_paths(&output)
+            .filter(|p| !p.ends_with('/'))
+            .take(MAX_FILES)
+            .map(str::to_owned)
+            .collect();
+        files.sort_unstable();
+        files.dedup();
+
+        return files;
+    }
+
     let files = Mutex::new(Vec::new());
 
     walker(root).build_parallel().run(|| {
@@ -144,30 +192,58 @@ pub fn search(
 ) -> Result<(), String> {
     let pattern = query.compile().map_err(|e| e.to_string())?;
     let total = AtomicUsize::new(0);
+    let done = || cancel.load(Ordering::Relaxed) || total.load(Ordering::Relaxed) >= MAX_MATCHES;
+    let check = |path: &Path, bytes: &mut Vec<u8>, pattern: &Regex| {
+        if !read(path, bytes) {
+            return;
+        }
+
+        let matches = search_bytes(pattern, bytes);
+
+        if !matches.is_empty() {
+            total.fetch_add(matches.len(), Ordering::Relaxed);
+            found(FileMatches {
+                path: path.to_owned(),
+                matches,
+            });
+        }
+    };
+
+    if let Some(files) = wsl_files_with(root, &query.needle(), cancel) {
+        let next = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..files.len().min(16) {
+                scope.spawn(|| {
+                    let pattern = pattern.clone();
+                    let mut bytes = Vec::new();
+
+                    while let Some(path) = files
+                        .get(next.fetch_add(1, Ordering::Relaxed))
+                        .filter(|_| !done())
+                    {
+                        check(path, &mut bytes, &pattern);
+                    }
+                });
+            }
+        });
+
+        return Ok(());
+    }
 
     walker(root).build_parallel().run(|| {
         let pattern = pattern.clone();
-        let total = &total;
+        let (done, check) = (&done, &check);
         let mut bytes = Vec::new();
 
         Box::new(move |entry| {
-            if cancel.load(Ordering::Relaxed) || total.load(Ordering::Relaxed) >= MAX_MATCHES {
+            if done() {
                 return WalkState::Quit;
             }
 
             if let Ok(entry) = entry
                 && entry.file_type().is_some_and(|t| t.is_file())
-                && read(entry.path(), &mut bytes)
             {
-                let matches = search_bytes(&pattern, &bytes);
-
-                if !matches.is_empty() {
-                    total.fetch_add(matches.len(), Ordering::Relaxed);
-                    found(FileMatches {
-                        path: entry.into_path(),
-                        matches,
-                    });
-                }
+                check(entry.path(), &mut bytes, &pattern);
             }
 
             WalkState::Continue
@@ -175,6 +251,44 @@ pub fn search(
     });
 
     Ok(())
+}
+
+/// The files in a WSL folder that contain a text, in upper or lower case. None when the folder is
+/// not in WSL or git there gives no answer; then the caller has to read all files itself.
+pub(crate) fn wsl_files_with(root: &Path, text: &str, cancel: &AtomicBool) -> Option<Vec<PathBuf>> {
+    // One at a time: while the user types, all but the last search are cancelled.
+    static TURN: Mutex<()> = Mutex::new(());
+
+    files::wsl_path(root).filter(|_| cfg!(windows))?;
+    let _turn = TURN.lock().unwrap();
+
+    if cancel.load(Ordering::Relaxed) {
+        return Some(Vec::new());
+    }
+
+    let options = [
+        "grep",
+        "--no-index",
+        "--exclude-standard",
+        "-a",
+        "-l",
+        "-z",
+        "-i",
+        "-F",
+        "-e",
+    ];
+    let (code, output) = wsl::git(root, &[&options[..], &[text]].concat())?;
+
+    // 1 means that nothing was found.
+    (code <= 1).then(|| wsl_paths(&output).map(|p| git::join(root, p)).collect())
+}
+
+fn wsl_paths(output: &[u8]) -> impl Iterator<Item = &str> {
+    output
+        .split(|b| *b == 0)
+        .filter_map(|p| str::from_utf8(p).ok())
+        // A name with a backslash means something else to Windows.
+        .filter(|p| !p.is_empty() && !p.contains('\\'))
 }
 
 /// Reads a text file into `bytes`. False for binary files and files that are too large.
@@ -358,6 +472,26 @@ pub fn rank<'a>(query: &str, items: impl Iterator<Item = &'a str>, limit: usize)
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_needle_is_in_every_match() {
+        let needle = |text: &str, regex| {
+            Query {
+                text: text.into(),
+                regex,
+                ..Default::default()
+            }
+            .needle()
+        };
+        assert_eq!(needle("a.b (c)", false), "a.b (c)");
+        assert_eq!(needle(r"fn\s+(find_\w+)", true), "find_");
+        assert_eq!(needle("(?:abc)+x?", true), "abc");
+        assert_eq!(needle("abc|d", true), "");
+        assert_eq!(needle("(abcd)*ef", true), "ef");
+        assert_eq!(needle("one\\ntwo2", true), "two2");
+        assert_eq!(needle("caf\u{e9}s", false), "caf");
+        assert_eq!(needle("(", true), "");
+    }
+
     use super::*;
 
     fn project(name: &str) -> PathBuf {
