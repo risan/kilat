@@ -99,8 +99,9 @@ pub fn detect_delimiter(sample: &[u8]) -> u8 {
         .take(20)
         .collect();
 
-    [b',', b';', b'\t', b'|']
-        .into_iter()
+    b",;\t|"
+        .iter()
+        .copied()
         .max_by_key(|&d| {
             let counts: Vec<usize> = lines.iter().map(|l| split_row(l, d).len() - 1).collect();
             let first = counts.first().copied().unwrap_or(0);

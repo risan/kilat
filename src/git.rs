@@ -268,7 +268,8 @@ mod tests {
     #[test]
     fn word_differences_are_found() {
         let (old, new) = diff_words("let total = a + b;", "let sum = a + b;");
-        assert_eq!((old, new), (vec![4..9], vec![4..7]));
+        assert_eq!(old, [4..9]);
+        assert_eq!(new, [4..7]);
         assert_eq!(diff_words("abc", "xyz"), (vec![], vec![]));
     }
 
