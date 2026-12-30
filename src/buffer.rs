@@ -80,6 +80,8 @@ struct Group {
     typing: bool,
     /// The format on the other side of this step, when the step changes it.
     format: Option<Format>,
+    scope_before: Option<Range<usize>>,
+    scope_after: Option<Range<usize>>,
 }
 
 /// What a file has besides its text.
@@ -281,6 +283,11 @@ impl Buffer {
         self.rope.to_string()
     }
 
+    /// The text as it is now, for another thread. It shares the memory.
+    pub fn snapshot(&self) -> Rope {
+        self.rope.clone()
+    }
+
     pub fn len(&self) -> usize {
         self.rope.byte_len()
     }
@@ -452,8 +459,10 @@ impl Buffer {
         }
 
         let (bytes, _, unmappable) = self.encoding.encode(&text);
+        // Shift JIS writes a yen sign as the byte of a backslash, without an error.
+        let comes_back = !unmappable && self.encoding.decode_without_bom_handling(&bytes).0 == text;
 
-        (!unmappable).then(|| bytes.into_owned())
+        comes_back.then(|| bytes.into_owned())
     }
 
     /// Writes the file. An error when a character does not fit the encoding; see `fits_encoding`.
@@ -518,6 +527,7 @@ impl Buffer {
         let format = format.map(|format| self.swap_format(format));
 
         let before = self.sels.clone();
+        let scope_before = self.scope.clone();
         let mut changes = Vec::with_capacity(edits.len());
 
         for edit in edits.into_iter().rev() {
@@ -540,6 +550,7 @@ impl Buffer {
             && last.typing
             && last.id != self.saved_id
             && last.after == before
+            && last.scope_after == scope_before
         {
             match (last.changes.as_mut_slice(), changes.as_slice()) {
                 // A typed word is one change, not one for each letter.
@@ -550,6 +561,7 @@ impl Buffer {
             }
 
             last.after = after;
+            last.scope_after = self.scope.clone();
             return;
         }
 
@@ -562,6 +574,8 @@ impl Buffer {
             after,
             typing,
             format,
+            scope_before,
+            scope_after: self.scope.clone(),
         });
     }
 
@@ -590,6 +604,9 @@ impl Buffer {
             return false;
         };
 
+        // Moving the ends back is not enough: text that comes back at an end was inside or outside.
+        let scope = (self.scope == group.scope_after).then(|| group.scope_before.clone());
+
         for change in group.changes.iter().rev() {
             self.splice(
                 change.start..change.start + change.inserted.len(),
@@ -601,6 +618,7 @@ impl Buffer {
         group.format = group.format.map(|format| self.swap_format(format));
         self.version += 1;
         self.set_sels(group.before.clone());
+        self.scope = scope.unwrap_or(self.scope.take());
         self.redo.push(group);
 
         true
@@ -612,6 +630,7 @@ impl Buffer {
         };
 
         group.format = group.format.map(|format| self.swap_format(format));
+        let scope = (self.scope == group.scope_before).then(|| group.scope_after.clone());
 
         for change in &group.changes {
             self.splice(
@@ -622,6 +641,7 @@ impl Buffer {
 
         self.version += 1;
         self.set_sels(group.after.clone());
+        self.scope = scope.unwrap_or(self.scope.take());
         self.undo.push(group);
 
         true
@@ -1500,20 +1520,32 @@ impl Buffer {
     }
 
     pub fn insert_line_below(&mut self) {
+        let before = self.sels.clone();
         self.move_carets(Motion::LineEnd, false);
         self.newline();
+        self.undo_selects(before);
     }
 
     pub fn insert_line_above(&mut self) {
         let eol = self.eol;
+        let before = self.sels.clone();
+        let start = |sel: &Sel| Sel::caret(self.line_start(self.line_of(sel.head)));
+        // Two carets in one line become one.
+        self.set_sels(self.sels.iter().map(start).collect());
 
         self.replace_sels(false, |buffer, sel| {
-            let line = buffer.line_of(sel.head);
-            let start = buffer.line_start(line);
-            let text = format!("{}{eol}", buffer.indent_of(line));
+            let text = format!("{}{eol}", buffer.indent_of(buffer.line_of(sel.head)));
 
-            (start..start, text, eol.len())
+            (sel.range(), text, eol.len())
         });
+        self.undo_selects(before);
+    }
+
+    /// Undo of the last step goes back to these selections: the carets moved before the change.
+    fn undo_selects(&mut self, sels: Vec<Sel>) {
+        if let Some(last) = self.undo.last_mut() {
+            last.before = sels;
+        }
     }
 
     /// The spaces and tabs at the start of a line.
@@ -1558,9 +1590,9 @@ impl Buffer {
 
     /// Changes the text of each selection, which stays selected. A caret stands for its word.
     pub fn change_text(&mut self, change: impl Fn(&str) -> String) {
-        let ranges = self
-            .sorted_sels()
-            .into_iter()
+        let mut ranges: Vec<Range<usize>> = self
+            .sels
+            .iter()
             .map(|sel| {
                 if sel.is_empty() {
                     self.word_range(sel.head)
@@ -1569,6 +1601,8 @@ impl Buffer {
                 }
             })
             .collect();
+        // The word around a caret can start before a selection in it.
+        ranges.sort_by_key(|range| range.start);
         self.rewrite(ranges, change);
     }
 
@@ -2009,12 +2043,15 @@ mod tests {
         assert_eq!(b.primary().head, 3);
     }
 
-    #[test]
-    fn the_scope_moves_with_the_text() {
-        let edit = |range, text: &str| Edit {
+    fn edit(range: Range<usize>, text: &str) -> Edit {
+        Edit {
             range,
             text: text.into(),
-        };
+        }
+    }
+
+    #[test]
+    fn the_scope_moves_with_the_text() {
         let mut b = with("a\na\na\n", &[(0, 0)]);
         b.scope = Some(0..4);
         b.apply_around(vec![edit(0..1, "aaa"), edit(2..3, "aaa")]);
@@ -2039,6 +2076,62 @@ mod tests {
             b.apply_around(vec![edit(range.clone(), text)]);
             assert_eq!(b.scope, Some(scope), "{range:?}");
         }
+    }
+
+    #[test]
+    fn undo_brings_the_scope_back() {
+        // Text at the end of the scope, the whole scope, and all line endings.
+        let changes: [fn(&mut Buffer); 3] = [
+            |b| b.apply_around(vec![edit(2..3, "")]),
+            |b| b.apply_around(vec![edit(0..5, "")]),
+            |b| b.set_eol("\r\n"),
+        ];
+
+        for change in changes {
+            let mut b = with("a\na\na\n", &[(0, 0)]);
+            b.scope = Some(0..3);
+            change(&mut b);
+            let after = b.scope.clone();
+            b.undo();
+            assert_eq!(b.scope, Some(0..3));
+            b.redo();
+            assert_eq!(b.scope, after);
+            // A new scope stays what the user chose.
+            b.scope = Some(1..2);
+            b.undo();
+            assert_ne!(b.scope, Some(0..3));
+        }
+    }
+
+    #[test]
+    fn a_save_never_changes_a_character_without_a_word() {
+        for text in ["\u{a5}", "\u{203e}", "\u{1f600}"] {
+            let mut b = buffer(text);
+            b.encoding = encoding_rs::SHIFT_JIS;
+            assert!(!b.fits_encoding(), "{text}");
+        }
+
+        let mut b = buffer("\u{65e5}\u{672c} \\ ~");
+        b.encoding = encoding_rs::SHIFT_JIS;
+        assert!(b.fits_encoding());
+    }
+
+    #[test]
+    fn commands_work_once_for_each_line_and_word() {
+        let mut b = with("  ab\nc", &[(3, 3), (4, 4)]);
+        b.insert_line_above();
+        assert_eq!(b.text(), "  \n  ab\nc");
+        b.undo();
+        assert_eq!(b.sels().len(), 2);
+        b.insert_line_below();
+        assert_eq!(b.text(), "  ab\n  \nc");
+        b.undo();
+        assert_eq!(b.sels().len(), 2);
+
+        // The word around the second caret starts before the selection.
+        let mut b = with("abcdef", &[(1, 3), (5, 5)]);
+        b.change_text(str::to_uppercase);
+        assert_eq!(b.text(), "ABCDEF");
     }
 
     #[test]

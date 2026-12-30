@@ -200,7 +200,8 @@ fn step(app: &mut App, line: &str, folder: &Path) -> Result<()> {
                 .window
                 .clipboard()
                 .unwrap_or_default()
-                .replace("\r\n", "\\n")
+                .replace("\r\n", "\n")
+                .replace('\n', "\\n")
                 .replace('\t', "\\t");
 
             if text != rest {
@@ -218,7 +219,7 @@ fn step(app: &mut App, line: &str, folder: &Path) -> Result<()> {
         "expect-toast" => {
             let text = app.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
 
-            if text != rest {
+            if text != rest.replace("{version}", env!("CARGO_PKG_VERSION")) {
                 bail!("the message is {text:?}");
             }
         }

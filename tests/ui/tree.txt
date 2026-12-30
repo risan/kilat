@@ -106,3 +106,47 @@ key ctrl+home
 type 1
 expect 1deep\n
 key ctrl+z
+# The right arrow stays on an empty folder.
+key ctrl+shift+e
+key ctrl+shift+e
+key home
+right-click 100 105
+menu New folder…
+type empty
+key enter
+settle
+key right
+key right
+key f2
+key ctrl+a
+type renamed
+key enter
+settle
+expect-gone app/empty
+# A file whose text is still open keeps its path for itself.
+write app/y.txt y\n
+write app/z.txt z\n
+check-disk
+settle
+open app/y.txt
+settle
+type unsaved
+key ctrl+shift+e
+key ctrl+shift+e
+key del
+key enter
+settle
+expect-gone app/y.txt
+expect unsavedy\n
+open app/z.txt
+settle
+key ctrl+shift+e
+key ctrl+shift+e
+key f2
+key ctrl+a
+type y.txt
+key enter
+settle
+expect-question That did not work
+key enter
+expect-file app/z.txt z\n

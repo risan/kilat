@@ -1102,6 +1102,15 @@ fn an_open_string_ends_with_its_line() {
 }
 
 #[test]
+fn ruby_comment_marks_count_at_the_start_of_a_line() {
+    check(
+        Lang::Ruby,
+        "a=begin\n1\nend\n=begin\nx =end\ny\n=end\n2",
+        &[("begin", Keyword), ("1", Number), ("y", Comment), ("2", Number)],
+    );
+}
+
+#[test]
 fn detects_languages() {
     let cases = [
         ("a/b.TSX", "", Lang::Tsx),

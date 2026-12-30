@@ -1,6 +1,8 @@
 //! Settings and the last session, in a plain text file: one `key=value` per line.
 
-use kilat_core::files::Expect;
+use encoding_rs::{Encoding, UTF_8};
+use kilat_core::files::{self, Expect, Stamp};
+use std::io;
 use std::path::{Path, PathBuf};
 
 pub const FONT_SIZE: f32 = 13.5;
@@ -81,8 +83,29 @@ pub fn folder() -> PathBuf {
 }
 
 impl Settings {
+    /// The settings for a new window.
     pub fn load() -> Self {
-        let text = std::fs::read_to_string(path()).unwrap_or_default();
+        Self::read().ok().flatten().unwrap_or_default().0
+    }
+
+    /// The settings in the file, and its version. None when there is no file. An error when it cannot
+    /// be read: then nothing may take its place.
+    pub fn read() -> io::Result<Option<(Self, Option<Stamp>)>> {
+        // Before the text, so that a write in between is a conflict later.
+        let stamp = Stamp::of(&path());
+
+        match std::fs::read(path()) {
+            Ok(bytes) => Ok(Some((Self::parse(&bytes)?, stamp))),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn parse(bytes: &[u8]) -> io::Result<Self> {
+        let (encoding, mark) = Encoding::for_bom(bytes).unwrap_or((UTF_8, 0));
+        let text = encoding
+            .decode_without_bom_handling_and_without_replacement(&bytes[mark..])
+            .ok_or(io::ErrorKind::InvalidData)?;
         let mut settings = Self::default();
 
         for (key, value) in text.lines().filter_map(|l| l.split_once('=')) {
@@ -117,7 +140,7 @@ impl Settings {
 
         settings.base = Some(Box::new(settings.clone()));
 
-        settings
+        Ok(settings)
     }
 
     /// Takes over everything that is not about one window.
@@ -126,31 +149,51 @@ impl Settings {
         self.base = Some(Box::new(Settings { base: None, ..new }));
     }
 
-    /// The file as it is now, with the preferences that changed here.
-    fn merged(&self) -> Settings {
-        let base = self.base.as_deref().cloned().unwrap_or_default();
-        let mut new = Self::load();
-        copy_preferences!(self => new, base);
-
-        new
-    }
-
     /// Writes the preferences only: the session in the file may be the one of another window. False
     /// when the settings could not be written.
     pub fn save_preferences(&mut self) -> bool {
-        // Without a file there is nothing to merge with.
-        let new = if path().exists() {
-            self.merged()
-        } else {
-            self.clone()
-        };
-        let is_written = new.write();
+        self.store(false)
+    }
 
-        if is_written {
-            self.take_preferences(new);
+    /// Writes everything. False when the settings could not be written.
+    pub fn save(&mut self) -> bool {
+        self.store(true)
+    }
+
+    fn store(&mut self, session: bool) -> bool {
+        // Another window can write between the read and the write. Then this starts again.
+        for _ in 0..20 {
+            let Ok(now) = Self::read() else {
+                return false;
+            };
+
+            let (mut new, stamp) = match now {
+                Some((mut new, stamp)) => {
+                    let base = self.base.as_deref().cloned().unwrap_or_default();
+                    copy_preferences!(self => new, base);
+                    (new, stamp)
+                }
+                // Without a file there is nothing to merge with.
+                None => (self.clone(), None),
+            };
+
+            if session {
+                let mut whole = self.clone();
+                whole.take_preferences(new);
+                new = whole;
+            }
+
+            match new.write(Expect::Version(stamp)) {
+                Ok(()) => {
+                    self.take_preferences(new);
+                    return true;
+                }
+                Err(error) if files::is_conflict(&error) => {}
+                Err(_) => return false,
+            }
         }
 
-        is_written
+        false
     }
 
     /// A folder was opened.
@@ -160,16 +203,7 @@ impl Settings {
         self.recent.truncate(10);
     }
 
-    /// Writes everything. False when the settings could not be written.
-    pub fn save(&mut self) -> bool {
-        if path().exists() {
-            self.take_preferences(self.merged());
-        }
-
-        self.write()
-    }
-
-    fn write(&self) -> bool {
+    fn write(&self, expect: Expect) -> io::Result<()> {
         let mut text = format!(
             "theme={}\nfont={}\nfont_size={}\nwrap={}\ntab_width={}\nupdates={}\nupdate_checked={}\n\
              update_found={}\nsidebar={}\nsidebar_width={}\nactive={}\n",
@@ -204,7 +238,7 @@ impl Settings {
 
         let _ = std::fs::create_dir_all(folder());
 
-        kilat_core::files::write(&path(), Expect::Anything, text.as_bytes()).is_ok()
+        files::write(&path(), expect, text.as_bytes()).map(|_| ())
     }
 
     pub fn is_dark(&self) -> bool {
@@ -219,6 +253,20 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_every_encoding_that_the_editor_writes() {
+        let utf16: Vec<u8> = "\u{feff}updates=0\n"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+
+        for bytes in [&utf16[..], b"\xEF\xBB\xBFupdates=0\n", b"updates=0"] {
+            assert!(!Settings::parse(bytes).unwrap().updates);
+        }
+
+        assert!(Settings::parse(b"updates=0\nfolder=\xE9").is_err());
+    }
 
     #[test]
     fn a_window_changes_only_what_the_user_changed_there() {

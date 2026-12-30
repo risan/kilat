@@ -1,7 +1,8 @@
 //! Looks for a new version once a day, and puts it in the place of the running program.
 
-use crate::{settings, win};
+use crate::win;
 use anyhow::{Context, Result, ensure};
+use kilat_core::files::Stamp;
 use std::ffi::OsStr;
 use std::fs::{File, OpenOptions};
 use std::io::Read;
@@ -9,9 +10,11 @@ use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime};
-use windows::Win32::Storage::FileSystem::{FILE_SHARE_DELETE, FILE_SHARE_READ};
+use windows::Win32::Storage::FileSystem::{
+    DELETE, FILE_FLAG_DELETE_ON_CLOSE, FILE_GENERIC_WRITE, FILE_SHARE_DELETE, FILE_SHARE_READ,
+};
 
 /// One line: the version and the SHA-256 of its `kilat.exe`.
 const LATEST: &str = "https://github.com/risan/kilat/releases/latest/download/latest.txt";
@@ -95,23 +98,29 @@ pub fn stop() {
     *ENDING.lock().unwrap() = true;
 }
 
-/// Only one window at a time works on the files of an update. The system lifts the lock when the
-/// program ends in any way.
-fn lock() -> Result<File> {
-    let folder = settings::folder();
-    std::fs::create_dir_all(&folder)?;
-    let file = File::create(folder.join("update.lock"))?;
-    file.try_lock()
-        .context("Another window of Kilat is installing an update")?;
+/// The program file as it was when this window started.
+static STARTED: OnceLock<Option<Stamp>> = OnceLock::new();
 
-    Ok(file)
+/// Only one window at a time works on the files of an update. The lock is a file next to them that
+/// nobody else can open. The system removes it when the program ends in any way.
+fn lock(exe: &Path) -> std::io::Result<File> {
+    OpenOptions::new()
+        .create(true)
+        .access_mode(FILE_GENERIC_WRITE.0 | DELETE.0)
+        .share_mode(0)
+        .custom_flags(FILE_FLAG_DELETE_ON_CLOSE.0)
+        .open(exe.with_file_name(format!("{PREFIX}lock")))
 }
 
 /// Downloads a release and gives it the name of the running program, which Windows allows. The old
 /// program gets another name, and a later start removes it. Returns the program to start.
 pub fn install(release: &Release) -> Result<PathBuf> {
-    let _lock = lock()?;
     let exe = std::env::current_exe()?;
+    let _lock = lock(&exe).context("Kilat may not write next to its program file, or another window does")?;
+    ensure!(
+        STARTED.get().is_some_and(|started| *started == Stamp::of(&exe)),
+        "The program file is another one since this window started. Start Kilat again"
+    );
     let time = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
@@ -145,40 +154,31 @@ pub fn install(release: &Release) -> Result<PathBuf> {
     result.map(|_| exe)
 }
 
+/// Windows replaces a running program in one step when its file has a second name. So there is a whole
+/// program file at any time, also when the power fails.
 fn replace_program(exe: &Path, new: &Path, old: &Path) -> Result<()> {
-    // Windows replaces a running program in one step when its file has a second name.
-    if std::fs::hard_link(exe, old).is_ok() {
-        if std::fs::rename(new, exe).is_ok() {
-            return Ok(());
-        }
-
-        std::fs::remove_file(old)?;
-    }
-
-    std::fs::rename(exe, old)?;
+    std::fs::hard_link(exe, old).context("This drive cannot replace a running program")?;
 
     if let Err(error) = std::fs::rename(new, exe) {
-        std::fs::rename(old, exe).with_context(|| format!("The program is now {}", old.display()))?;
+        std::fs::remove_file(old)?;
         return Err(error.into());
     }
 
     Ok(())
 }
 
-/// Removes what updates left behind.
+/// Remembers the program file, and removes what updates left behind.
 pub fn clean_up() {
-    let Some(folder) = std::env::current_exe()
-        .ok()
-        .and_then(|exe| exe.parent().map(Path::to_owned))
-    else {
+    let Ok(exe) = std::env::current_exe() else {
         return;
     };
 
-    let left = left_behind(&folder);
+    let _ = STARTED.set(Stamp::of(&exe));
+    let left = exe.parent().map_or_else(Vec::new, left_behind);
 
     // Without the lock, a download of another window may be among them.
     if !left.is_empty()
-        && let Ok(_lock) = lock()
+        && let Ok(_lock) = lock(&exe)
     {
         for path in left {
             let _ = std::fs::remove_file(path);
@@ -187,7 +187,15 @@ pub fn clean_up() {
 }
 
 fn left_behind(folder: &Path) -> Vec<PathBuf> {
-    let is_ours = |name: &str| name.starts_with(PREFIX) && (name.ends_with(".new") || name.ends_with(".old"));
+    // The names that `install` gives: two numbers and an ending.
+    let is_ours = |name: &str| {
+        let name = name.strip_prefix(PREFIX);
+        let name = name.and_then(|n| n.strip_suffix(".new").or(n.strip_suffix(".old")));
+        let is_number = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_hexdigit());
+
+        name.and_then(|n| n.split_once('-'))
+            .is_some_and(|(id, time)| is_number(id) && time.len() >= 12 && is_number(time))
+    };
 
     std::fs::read_dir(folder)
         .into_iter()
@@ -238,8 +246,11 @@ mod tests {
     fn the_new_program_replaces_the_running_one() {
         let dir = std::env::temp_dir().join(format!("kilat-update-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let (exe, new) = (dir.join("kilat.exe"), dir.join("kilat-update-1.new"));
-        let old = dir.join("kilat-update-1.old");
+        let (exe, new) = (
+            dir.join("kilat.exe"),
+            dir.join("kilat-update-1f-18a5b3c2d4e5f6a7.new"),
+        );
+        let old = dir.join("kilat-update-1f-18a5b3c2d4e5f6a7.old");
         // Windows locks the file of a program while it runs.
         std::fs::copy(std::env::current_exe().unwrap(), &exe).unwrap();
         let mut running = Command::new(&exe)
@@ -257,11 +268,31 @@ mod tests {
         running.wait().unwrap();
 
         // Files of the user stay.
-        for name in ["kilat.old", "kilat.new", "kilat-update-notes.txt"] {
+        for name in [
+            "kilat.old",
+            "kilat.new",
+            "kilat-update-notes.txt",
+            "kilat-update-notes.old",
+            "kilat-update-1-2.new",
+            "kilat-update-lock",
+        ] {
             std::fs::write(dir.join(name), "").unwrap();
         }
 
         assert_eq!(left_behind(&dir), [old]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn one_window_at_a_time_installs() {
+        let dir = std::env::temp_dir().join(format!("kilat-lock-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("kilat.exe");
+        let first = lock(&exe).unwrap();
+        assert!(lock(&exe).is_err());
+        drop(first);
+        assert!(lock(&exe).is_ok());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

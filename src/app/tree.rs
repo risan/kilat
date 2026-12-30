@@ -300,6 +300,8 @@ impl App {
     }
 
     fn create(&mut self, path: &Path, folder: bool) -> io::Result<()> {
+        self.check_place(path, None)?;
+
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -323,6 +325,7 @@ impl App {
         }
 
         self.check_free(from)?;
+        self.check_place(to, None)?;
 
         files::rename(from, to)?;
 
@@ -353,8 +356,21 @@ impl App {
             }
         }
 
+        let places = self
+            .back
+            .iter_mut()
+            .chain(&mut self.forward)
+            .map(|place| &mut place.0);
+
+        for path in places.chain(&mut self.closed) {
+            if let Some(new) = moved_path(path, from, to) {
+                *path = new;
+            }
+        }
+
         self.sidebar.moved(from, to);
         self.sidebar.select(to);
+        self.search_again();
         let title = self.tab().map(|t| t.title.clone());
         self.window.set_title(title.as_deref());
         self.disk_changed();
@@ -362,17 +378,46 @@ impl App {
         Ok(())
     }
 
+    /// An error when a file must not get this path. `own` is the tab that is being saved.
+    pub(super) fn check_place(&self, path: &Path, own: Option<u64>) -> io::Result<()> {
+        if self.removing.as_ref().is_some_and(|gone| path.starts_with(gone)) {
+            return Err(io::Error::other("This place is being deleted."));
+        }
+
+        // Its file may be gone, but its text would have the same path.
+        let is_taken = |t: &Tab| {
+            !t.is_diff && Some(t.id) != own && t.path.as_deref().is_some_and(|p| p.starts_with(path))
+        };
+
+        match self.tabs.iter().find(|t| is_taken(t)) {
+            Some(tab) => Err(io::Error::other(format!(
+                "{} is open in a tab. Close that tab first.",
+                tab.title
+            ))),
+            None => Ok(()),
+        }
+    }
+
+    /// The results name files that may have another path now.
+    fn search_again(&mut self) {
+        if self.sidebar.match_count() > 0 {
+            self.start_search();
+        }
+    }
+
     /// An error while other work needs the files in a folder.
     fn check_free(&self, path: &Path) -> io::Result<()> {
         let inside = |t: &Tab| t.path.as_deref().is_some_and(|p| p.starts_with(path));
-        let is_busy = |t: &Tab| matches!(&t.view, View::Grid(g) if g.is_dirty() || g.is_saving());
+        let is_changed = |t: &Tab| matches!(&t.view, View::Grid(g) if g.is_dirty());
+        // It may be saved to another place than the path of the tab.
+        let is_saving = |t: &Tab| matches!(&t.view, View::Grid(g) if g.is_saving());
 
-        if self.is_changing() {
+        if self.is_changing() || self.tabs.iter().any(is_saving) {
             return Err(io::Error::other("Wait until the other files are changed."));
         }
 
         // A table with changes reads the rest of its rows from the file.
-        if self.tabs.iter().any(|t| inside(t) && is_busy(t)) {
+        if self.tabs.iter().any(|t| inside(t) && is_changed(t)) {
             return Err(io::Error::other("Save the open table first."));
         }
 
@@ -415,6 +460,12 @@ impl App {
                 };
                 let gone: Vec<u64> = self.tabs.iter().filter(|t| is_gone(t)).map(|t| t.id).collect();
                 self.close_tabs(|tab| gone.contains(&tab.id));
+
+                let is_there = |p: &Path| !p.starts_with(path) || !files::is_gone(p);
+                self.closed.retain(|p| is_there(p));
+                self.back.retain(|place| is_there(&place.0));
+                self.forward.retain(|place| is_there(&place.0));
+                self.search_again();
             }
             Err(error) => self.show_error("That was not deleted", &format!("{error:#}")),
         }
@@ -521,6 +572,15 @@ impl App {
             return;
         }
 
+        // Files of the last session that were not shown yet: their text has to change in the tab.
+        for index in 0..self.tabs.len() {
+            let tab = &self.tabs[index];
+
+            if matches!(tab.view, View::Waiting) && files.iter().any(|f| tab.path.as_ref() == Some(&f.path)) {
+                self.load_tab(index);
+            }
+        }
+
         let matches = count(self.sidebar.match_count(), "match", "matches");
         let title = format!("Replace {matches} in {}?", count(files.len(), "file", "files"));
         self.plan = Plan::new(&self.sidebar.options, self.sidebar.replace.text.clone(), files);
@@ -564,9 +624,9 @@ impl App {
                         done.failed.push(file.path.clone());
                     }
                 }
-                // A table has no undo for a change of its file.
-                Some(View::Grid(_)) => done.failed.push(file.path.clone()),
-                _ => closed.push(index),
+                // A table has no undo for a change of its file, and other tabs still read theirs.
+                Some(_) => done.failed.push(file.path.clone()),
+                None => closed.push(index),
             }
         }
 

@@ -3,12 +3,14 @@
 use crate::buffer::{self, Buffer, Edit};
 use crate::files::{self, Expect, Stamp, wsl_path};
 use crate::git;
+use crop::Rope;
 use ignore::overrides::{Override, OverrideBuilder};
 use ignore::{WalkBuilder, WalkState};
 use regex::bytes::{Regex, RegexBuilder};
 use regex_syntax::hir::{Hir, HirKind};
 use std::collections::HashMap;
 use std::fs::File;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{self, Read};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -171,6 +173,15 @@ pub struct FileMatches {
     pub matches: Vec<Match>,
     /// There are more matches than `matches` holds.
     pub cut: bool,
+    /// Tells whether the text is still the one that was searched.
+    print: u64,
+}
+
+fn fingerprint(bytes: &[u8]) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    bytes.hash(&mut hasher);
+
+    hasher.finish()
 }
 
 fn walker(root: &Path) -> WalkBuilder {
@@ -265,11 +276,12 @@ impl Drop for Batch<'_> {
 }
 
 /// Searches all files below `root`. `found` gets each file with its matches, from several threads.
+/// `open` has the texts that the editor shows, which count instead of the files.
 /// Returns an error text for a wrong regular expression.
 pub fn search(
     root: &Path,
     query: &Query,
-    unsaved: &HashMap<PathBuf, String>,
+    open: &HashMap<PathBuf, Rope>,
     cancel: &AtomicBool,
     found: &(dyn Fn(FileMatches) + Sync),
 ) -> Result<(), String> {
@@ -286,11 +298,18 @@ pub fn search(
             return;
         }
 
-        let (matches, cut) = match unsaved.get(path) {
-            Some(text) => search_bytes(pattern, text.as_bytes()),
-            None if read(path, bytes) => search_bytes(pattern, bytes),
+        match open.get(path) {
+            Some(text) if text.byte_len() as u64 > MAX_FILE => return,
+            Some(text) => {
+                bytes.clear();
+                text.chunks()
+                    .for_each(|part| bytes.extend_from_slice(part.as_bytes()));
+            }
+            None if read(path, bytes) => {}
             None => return,
-        };
+        }
+
+        let (matches, cut) = search_bytes(pattern, bytes);
 
         if !matches.is_empty() {
             total.fetch_add(matches.len(), Ordering::Relaxed);
@@ -298,6 +317,7 @@ pub fn search(
                 path: path.to_owned(),
                 matches,
                 cut,
+                print: fingerprint(bytes),
             });
         }
     };
@@ -330,12 +350,23 @@ pub fn search(
             }
 
             let answer = stream_wsl_files(root, &query.needle(), true, &done, |path| {
-                let _ = sender.send(path);
+                if !open.contains_key(&path) {
+                    let _ = sender.send(path);
+                }
             });
             drop(sender);
 
             answer
         });
+
+        if !matches!(answer, Files::None) {
+            // Git looked into the files, which may not have the text that is open.
+            let mut bytes = Vec::new();
+
+            for path in open_files(root, open).take_while(|_| !done()) {
+                check(&path, &mut bytes, &pattern);
+            }
+        }
 
         match answer {
             Files::All => return Ok(()),
@@ -370,6 +401,21 @@ pub fn search(
     });
 
     Ok(())
+}
+
+/// The open files below `root` that git does not ignore. It reads only the folders around them.
+fn open_files(root: &Path, open: &HashMap<PathBuf, Rope>) -> impl Iterator<Item = PathBuf> {
+    let paths: Vec<PathBuf> = open.keys().filter(|p| p.starts_with(root)).cloned().collect();
+
+    walker(root)
+        .max_depth(if paths.is_empty() { Some(0) } else { None })
+        .filter_entry(move |entry| {
+            entry.file_name() != ".git" && paths.iter().any(|p| p.starts_with(entry.path()))
+        })
+        .build()
+        .flatten()
+        .filter(|entry| entry.file_type().is_some_and(|t| t.is_file()))
+        .map(|entry| entry.into_path())
 }
 
 /// One search in WSL at a time.
@@ -588,7 +634,6 @@ fn join_edits(edits: &[Edit], text: &str) -> Edit {
 
 /// A replacement in many files. It changes exactly the matches that a search has shown.
 pub struct Plan {
-    pattern: Regex,
     replacer: Replacer,
     pub files: Vec<FileMatches>,
 }
@@ -597,7 +642,6 @@ impl Plan {
     /// None when the pattern does not work for a replacement.
     pub fn new(query: &Query, with: String, files: Vec<FileMatches>) -> Option<Self> {
         Some(Self {
-            pattern: query.compile().ok()?,
             replacer: Replacer {
                 pattern: query.compile_for_text().ok()?,
                 with,
@@ -608,14 +652,12 @@ impl Plan {
     }
 
     pub fn edits(&self, text: &str, eol: &str, shown: &FileMatches) -> io::Result<Vec<Edit>> {
-        let (matches, cut) = search_bytes(&self.pattern, text.as_bytes());
-
-        if cut || matches != shown.matches {
+        if shown.cut || fingerprint(text.as_bytes()) != shown.print {
             return Err(io::Error::other("The file changed after the search."));
         }
 
         match self.replacer.edits(text, eol, 0..text.len()) {
-            Some((edits, count)) if count == matches.len() => Ok(edits),
+            Some((edits, count)) if count == shown.matches.len() => Ok(edits),
             _ => Err(io::Error::other("The file is too large.")),
         }
     }
@@ -1077,6 +1119,18 @@ mod tests {
         assert!(plan.replace_in_file(&plan.files[0]).is_err());
         assert_eq!(std::fs::read(&path).unwrap(), b"a=b a=b");
 
+        // The list looks the same, but a line that it does not show is another one.
+        let lines = Query {
+            text: r"a\n.*".into(),
+            regex: true,
+            ..Default::default()
+        };
+        std::fs::write(&path, "a\nold").unwrap();
+        let plan = Plan::new(&lines, "x".into(), found(&lines)).unwrap();
+        std::fs::write(&path, "a\nnew").unwrap();
+        assert!(plan.replace_in_file(&plan.files[0]).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"a\nnew");
+
         // The list shows only the first 1000.
         std::fs::write(&path, "a=b\n".repeat(MAX_IN_FILE + 1)).unwrap();
         assert!(replace(&plain, "x").is_err());
@@ -1095,7 +1149,7 @@ mod tests {
         let dir = project("unsaved");
         let path = dir.join("a.txt");
         std::fs::write(&path, "old old").unwrap();
-        let unsaved = HashMap::from([(path, "new".to_owned())]);
+        let unsaved = HashMap::from([(path, Rope::from("new"))]);
 
         for (text, matches) in [("old", 0), ("new", 1)] {
             let query = Query {
@@ -1110,6 +1164,24 @@ mod tests {
             assert_eq!(count.into_inner(), matches, "{text}");
         }
 
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn lists_the_open_files_of_a_project() {
+        let dir = project("open");
+        std::fs::create_dir_all(dir.join("a/b")).unwrap();
+        std::fs::write(dir.join(".gitignore"), "ignored.txt").unwrap();
+
+        for name in ["a/b/c.txt", "a/b/other.txt", "a/ignored.txt"] {
+            std::fs::write(dir.join(name), "").unwrap();
+        }
+
+        let names = ["a/b/c.txt", "a/ignored.txt", "a/gone.txt", "../elsewhere.txt"];
+        let open = names.map(|name| (dir.join(name), Rope::new())).into();
+        let found: Vec<PathBuf> = open_files(&dir, &open).collect();
+        assert_eq!(found, [dir.join("a/b/c.txt")]);
+        assert_eq!(open_files(&dir, &HashMap::new()).count(), 0);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

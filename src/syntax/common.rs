@@ -63,6 +63,13 @@ const HASHES: u16 = 2048;
 /// The keywords are commands at the start of a line.
 const COMMANDS: u16 = 4096;
 
+impl Block {
+    /// `=begin` and `=end` of Ruby count only at the start of a line.
+    fn counts_at(&self, pos: usize) -> bool {
+        pos == 0 || !self.open.starts_with('=')
+    }
+}
+
 const fn string(open: &'static str, close: &'static str) -> Block {
     Block {
         open,
@@ -529,7 +536,7 @@ pub fn code(lx: &mut Lexer) {
         if let Some(index) = rules
             .blocks
             .iter()
-            .position(|b| rest.starts_with(b.open.as_bytes()))
+            .position(|b| rest.starts_with(b.open.as_bytes()) && b.counts_at(lx.pos))
         {
             let block = &rules.blocks[index];
             lx.top.prev = Prev::Value;
@@ -865,7 +872,7 @@ pub fn block(lx: &mut Lexer) {
     while end < lx.src.len() {
         let byte = lx.at(end);
 
-        if byte == close[0] && lx.starts_with(end, close) {
+        if byte == close[0] && lx.starts_with(end, close) && block.counts_at(end) {
             if block.flags & DOUBLED != 0 && lx.starts_with(end + 1, close) {
                 lx.to(end, block.kind);
                 lx.take(2, Kind::Escape);

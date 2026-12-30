@@ -1,2 +1,4 @@
-# The tests compare bytes, so a checkout on Windows must not change line endings.
-* -text
+# The scripts run in WSL, also from a checkout on Windows.
+* text=auto eol=lf
+# The tests compare bytes.
+/tests/fixtures/** -text
