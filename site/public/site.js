@@ -268,13 +268,9 @@ async function play(name) {
   bug.getAnimations().forEach((a) => a.cancel());
   bug.classList.remove("run");
   $("#link").classList.remove("linked");
-  buttons.forEach((b) => {
-    if (b.dataset.step === name) {
-      b.setAttribute("aria-current", "true");
-    } else {
-      b.removeAttribute("aria-current");
-    }
-  });
+  buttons.forEach((b) => b.removeAttribute("aria-current"));
+  void win.offsetWidth; // The line of the same step also starts again.
+  $(`[data-step="${name}"]`).setAttribute("aria-current", "true");
   buttons.forEach((b) => b.style.setProperty("--time", { code: "5.6s", search: "6.2s", csv: "8.4s", excel: "5.6s", diff: "5.4s" }[name]));
 
   try {
@@ -400,14 +396,17 @@ const SCARE = 130; // How near the pointer may come.
 /** Moves a light away from the pointer, and slowly back when the pointer has gone. */
 function flee(fly, x, y, pointer) {
   const { away, speed } = fly;
-  const dx = x + away[0] - (pointer?.[0] ?? Infinity);
-  const dy = y + away[1] - (pointer?.[1] ?? Infinity);
-  const far = Math.hypot(dx, dy) || 1;
-  const push = far < SCARE ? (1 - far / SCARE) * 5 : 0;
-  speed[0] = (speed[0] + (push && dx / far * push) - away[0] * 0.008) * 0.88;
-  speed[1] = (speed[1] + (push && dy / far * push) - away[1] * 0.008) * 0.88;
-  away[0] += speed[0];
-  away[1] += speed[1];
+
+  if (!paused && !still) {
+    const dx = x + away[0] - (pointer?.[0] ?? Infinity);
+    const dy = y + away[1] - (pointer?.[1] ?? Infinity);
+    const far = Math.hypot(dx, dy) || 1;
+    const push = far < SCARE ? (1 - far / SCARE) * 5 : 0;
+    speed[0] = (speed[0] + (push && dx / far * push) - away[0] * 0.008) * 0.88;
+    speed[1] = (speed[1] + (push && dy / far * push) - away[1] * 0.008) * 0.88;
+    away[0] += speed[0];
+    away[1] += speed[1];
+  }
 
   // The glass stops it.
   return [Math.max(44, Math.min(436, x + away[0])), Math.max(222, Math.min(716, y + away[1]))];
@@ -425,7 +424,7 @@ function drawJars() {
       jar.label.innerHTML = `${Math.floor(passed)} <small>ms</small>`;
       jar.counts = true;
     } else {
-      jar.light = Math.min(1, jar.light + 0.12);
+      jar.light = Math.min(1, jar.light + (paused ? 0 : 0.12));
 
       if (jar.counts) {
         jar.label.innerHTML = jar.text;
@@ -528,11 +527,17 @@ function setPlace(km) {
   const width = scene.clientWidth;
   // At the end, it stops next to the flag.
   guide.style.translate = `${(km - 3.6 * Math.max(0, (km - 60) / (END - 60)) ** 2) * k}px`;
-  world.classList.toggle("torn", km >= FINISH);
 
-  // On a small screen, the map moves, and shows the printer first and the flag last.
+  if (world.classList.contains("torn") !== km >= FINISH) {
+    world.classList.toggle("torn", km >= FINISH);
+    world.classList.toggle("tears", km >= FINISH && !paused);
+  }
+
+  // On a small screen, the map moves, and shows the printer first and the flag last. A sign with the focus stays visible.
+  const focused = $(".sign:focus-visible");
+  const shown = focused ? +focused.dataset.km : km;
   const fits = width >= 91 * k;
-  world.style.transform = fits ? "" : `translateX(${Math.min(8.4 * k, Math.max(width - 83.5 * k, width * 0.42 - km * k))}px)`;
+  world.style.transform = fits ? "" : `translateX(${Math.min(8.4 * k, Math.max(width - 83.5 * k, width * 0.42 - shown * k))}px)`;
 
   $(".count b").textContent = `${km.toFixed(1)} km`;
   $(".nth").textContent = `Row ${row.toLocaleString("en")}`;
@@ -611,6 +616,8 @@ all(".sign").forEach((sign) => {
     setPaused(false);
     flyTo(+sign.dataset.km);
   });
+  sign.addEventListener("focus", () => setPlace(at));
+  sign.addEventListener("blur", () => setPlace(at));
 });
 addEventListener("resize", () => setPlace(at));
 setPlace(0);
@@ -637,6 +644,10 @@ if (!still) {
   const bugs = all(".case img");
 
   $(".case").addEventListener("pointermove", (event) => {
+    if (paused) {
+      return;
+    }
+
     for (const img of bugs) {
       const box = img.getBoundingClientRect();
       const x = event.clientX - box.left - box.width / 2;

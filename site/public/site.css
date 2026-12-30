@@ -200,13 +200,14 @@ td:nth-child(2) { text-align: left; }
 @keyframes rock { from { rotate: -1.6deg; } to { rotate: 1.8deg; } }
 .cloth { left: calc(74 * var(--k)); bottom: calc(13.5 * var(--k)); width: calc(9 * var(--k)); height: calc(7.5 * var(--k)); background: url(/img/cloth.webp) 0 0 / 1600% 100%; animation: wave 1.5s steps(16) infinite; }
 @keyframes wave { to { background-position-x: 106.6667%; } }
-.tape { left: calc(32 * var(--k)); bottom: calc(7.5 * var(--k)); width: calc(20 * var(--k)); height: calc(13 * var(--k)); background: url(/img/tape.webp) 0 0 / 1400% 100%; z-index: 2; }
-.torn .tape { animation: tear .9s steps(13) forwards; }
-@keyframes tear { to { background-position-x: 100%; } }
-.post { left: calc(34 * var(--k)); bottom: calc(8 * var(--k)); width: calc(4.5 * var(--k)); z-index: 2; }
+.tape { left: calc(27 * var(--k)); bottom: calc(4.5 * var(--k)); width: calc(28 * var(--k)); height: calc(17 * var(--k)); background: url(/img/tape.webp) 0 0 / 1400% 100%; z-index: 2; }
+.torn .tape { background-position-x: 100%; }
+.tears .tape { animation: tear .9s steps(13); }
+@keyframes tear { from { background-position-x: 0; } }
+.post { left: calc(34 * var(--k)); bottom: calc(8 * var(--k)); width: calc(4.5 * var(--k)); max-width: none; z-index: 2; }
 .bits { left: calc(42.2 * var(--k)); bottom: calc(17 * var(--k)); z-index: 4; }
 .bits i { position: absolute; width: calc(.55 * var(--k)); height: calc(.8 * var(--k)); border-radius: 1px; opacity: 0; }
-.torn .bits i { animation: burst 1.5s cubic-bezier(.15, .7, .5, 1) forwards; }
+.tears .bits i { animation: burst 1.5s cubic-bezier(.15, .7, .5, 1) forwards; }
 @keyframes burst { from { opacity: 1; } 70% { opacity: 1; } to { opacity: 0; transform: translate(calc(var(--dx) * var(--k)), calc(var(--dy) * var(--k))) rotate(var(--r)); } }
 .sign { bottom: calc(10.4 * var(--k)); z-index: 5; translate: -50% 100%; padding: .4rem .75rem .45rem; border: 0; border-radius: 8px; background: var(--ink); color: #e6dcec; font-size: .8125rem; line-height: 1.25; text-align: center; white-space: nowrap; cursor: pointer; }
 .sign::before { content: ""; position: absolute; left: 50%; bottom: 100%; margin-left: -.45rem; border: .45rem solid transparent; border-top: 0; border-bottom-color: var(--ink); }
@@ -228,7 +229,8 @@ td:nth-child(2) { text-align: left; }
 .count span { display: block; margin-top: .25rem; font-variant-numeric: tabular-nums; }
 .count .nth { font-weight: 650; }
 .scene .sheet { position: absolute; top: 0; right: 0; width: 41%; overflow: hidden; border-radius: 10px; color: #cdd3df; font-size: .8125rem; line-height: 1.4; box-shadow: 0 1rem 2rem -.8rem #1f1429b0; }
-.giga .cells > div { grid-template-columns: 6.6em 11.5em 7em 5.2em 1fr; }
+.giga .sheet { container-type: inline-size; }
+.giga .cells > div { grid-template-columns: 7.2em 11.5em 7em 5.2em 1fr; }
 .giga .cells span:first-child { display: none; }
 .giga .cells span:nth-child(2) { background: #16181e; color: #a5adbd; }
 .road { width: calc(74.1 * var(--k) + 2rem); margin: .7rem 0 0 calc(var(--start) - 1rem); }
@@ -283,10 +285,8 @@ footer p { margin: .8rem 0 1.4rem; font-size: 1.0625rem; }
   .count { padding: .6rem .9rem .7rem; font-size: .875rem; }
   .count b { min-width: 0; font-size: 1.7rem; }
   .count span { margin-top: .1rem; }
-  .giga .cells > div { grid-template-columns: 7em 12em 1fr; }
   #csv .cells > div { grid-template-columns: 6.6em 10.8em 6em 1fr; }
   #csv .cells span:is(:nth-child(2), :nth-child(5)) { display: none; }
-  .giga .cells span:nth-child(n + 5) { display: none; }
   #excel { flex-direction: column; }
   #excel table { width: 100%; }
   #excel tr:nth-child(n + 8) { display: none; }
@@ -311,6 +311,26 @@ footer p { margin: .8rem 0 1.4rem; font-size: 1.0625rem; }
   *, ::before, ::after { animation: none !important; transition: none !important; }
 }
 [hidden], html:not(.js) :is(.pause, .bug, .act, .glass, #speed .intro > p, .count, .scene .sheet, #km, .guide, .sign, [data-x]) { display: none; }
+
+/* Without the script, the whole map is visible, and nothing moves. */
+html:not(.js) .scene { --k: calc(min(100cqw - 1rem, max(90rem, 62cqw)) / 91.5); }
+html:not(.js) :is(.ferry, .ferry i, .cloth) { animation: none; }
+
+/* The table shows only the columns that have room. */
+@container (max-width: 38em) {
+  .giga .cells > div { grid-template-columns: 7.2em 11.5em 1fr 5.2em; }
+  .giga .cells span:nth-child(6) { display: none; }
+}
+
+@container (max-width: 30em) {
+  .giga .cells > div { grid-template-columns: 7.2em 11.3em 1fr; }
+  .giga .cells span:nth-child(5) { display: none; }
+}
+
+@container (max-width: 24em) {
+  .giga .cells > div { grid-template-columns: 7.2em 1fr; }
+  .giga .cells span:nth-child(4) { display: none; }
+}
 
 /* The map does not fit on the screen: it moves with the firefly. */
 @container (max-width: 72.5rem) {

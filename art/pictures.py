@@ -133,7 +133,7 @@ def save_strip(name, count, width, quality=84):
 
 save_strip("fly", 6, 240)
 save_strip("cloth", 16, 324)
-save_strip("tape", 14, 600)
+save_strip("tape", 14, 784)
 save_strip("ferry", 2, 480)
 save(resized(read("post"), 162, 342), "post", 86)
 save(resized(read("map").convert("RGB"), 4368, 952), "map", 80)

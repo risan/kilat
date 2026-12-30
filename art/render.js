@@ -53,7 +53,7 @@ const pictures = {
   "ferry-1": piece("ferry", [-6, 6, 7, -3], 80, { back: true }),
   "step-code": { ...icon, object: "jumpIcon" },
   "step-search": { ...icon, object: "searchIcon" },
-  "step-csv": { ...icon, object: "rollIcon" },
+  "step-csv": { ...icon, object: "rollIcon", distance: 10.2 },
   "step-excel": { ...icon, object: "sheetIcon" },
   "step-diff": { ...icon, object: "diffIcon" },
 };
@@ -63,7 +63,7 @@ for (let i = 0; i < 16; i++) {
 }
 
 for (let i = 0; i < 14; i++) {
-  pictures[`tape-${i}`] = piece("tape", [32, 52, 9, -4], 80, { time: Math.round(i * 5 + i * i * 0.35) });
+  pictures[`tape-${i}`] = piece("tape", [27, 55, 10, -7], 80, { time: Math.round(i * 5 + i * i * 0.35) });
 }
 
 // One beat of the wings.
