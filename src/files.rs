@@ -93,6 +93,15 @@ pub fn is_gone(path: &Path) -> bool {
     fs::symlink_metadata(path).is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
 }
 
+/// A path from `canonicalize` as people write it.
+#[cfg(windows)]
+fn usual_form(path: &str) -> String {
+    match path.strip_prefix(r"\\?\UNC\") {
+        Some(share) => format!(r"\\{share}"),
+        None => path.strip_prefix(r"\\?\").unwrap_or(path).to_owned(),
+    }
+}
+
 /// The path with the upper and lower case of the names on the disk. Links stay as they are.
 #[cfg(windows)]
 pub fn real_case(path: &Path) -> PathBuf {
@@ -103,10 +112,7 @@ pub fn real_case(path: &Path) -> PathBuf {
         && let Ok(real) = fs::canonicalize(path)
         && let (Some(old), Some(real)) = (path.to_str(), real.to_str())
     {
-        let real = match real.strip_prefix(r"\\?\UNC\") {
-            Some(share) => format!(r"\\{share}"),
-            None => real.strip_prefix(r"\\?\").unwrap_or(real).to_owned(),
-        };
+        let real = usual_form(real);
 
         if plain(old) == plain(&real) {
             return real.into();
@@ -473,7 +479,7 @@ mod tests {
     fn a_path_gets_the_case_of_the_disk() {
         // The folder for temporary files can have a short name, such as `RUNNER~1`.
         let dir = fs::canonicalize(folder("case")).unwrap();
-        let dir = PathBuf::from(dir.to_str().unwrap().trim_start_matches(r"\\?\"));
+        let dir = PathBuf::from(usual_form(dir.to_str().unwrap()));
         let path = dir.join("One.TXT");
         fs::write(&path, "").unwrap();
         let wrong = path.to_str().unwrap().to_lowercase().replace('\\', "/");

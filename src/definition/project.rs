@@ -1,6 +1,7 @@
 //! What one lookup may ask the disk. The paths come from the text of a project, so they must not
 //! lead out of it, also not through a link, and they must not make work without end.
 
+use crate::files::real_case;
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::HashMap;
 use std::fs::Metadata;
@@ -122,6 +123,15 @@ impl<'a> Project<'a> {
     pub fn file(&self, path: &Path) -> Option<PathBuf> {
         let (path, info) = self.find(path)?;
         info.is_file().then_some(path)
+    }
+
+    /// The same for a module of Rust or Python. `Store` is never the module `store`, also on a disk
+    /// of Windows, where both names lead to one file.
+    pub fn module(&self, path: &Path) -> Option<PathBuf> {
+        let path = self.file(path)?;
+        let own = path.strip_prefix(&self.root).ok()?;
+
+        real_case(&path).ends_with(own).then_some(path)
     }
 
     pub fn is_file(&self, path: &Path) -> bool {

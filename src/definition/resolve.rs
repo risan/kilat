@@ -415,7 +415,7 @@ pub fn python_module(project: &Project, file: &Path, module: &str) -> Option<Pat
         candidates
             .into_iter()
             .flatten()
-            .find_map(|path| project.file(&path))
+            .find_map(|path| project.module(&path))
     };
 
     if dots > 0 {
@@ -603,7 +603,7 @@ fn rust_child(project: &Project, file: &Path, name: &str) -> Option<PathBuf> {
         folder.join(name).join("mod.rs"),
     ]
     .iter()
-    .find_map(|path| project.file(path))
+    .find_map(|path| project.module(path))
 }
 
 /// The file that says `mod` for this one.
