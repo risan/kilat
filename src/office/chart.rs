@@ -16,8 +16,12 @@ const MAX_CHARTS: usize = 500;
 const MAX_POINTS: usize = 2_000_000;
 /// Cell ranges to look up, over all charts of a sheet.
 const MAX_LOOKUPS: usize = 10_000;
-/// Rows to visit for them, so that a hostile file cannot keep a thread busy for ever.
+/// Rows and cells to visit for them, over all charts of a sheet, so that a hostile file cannot keep
+/// a thread busy for ever.
 const MAX_VISITS: usize = 50_000_000;
+/// Bytes of one label, and of all labels of a sheet. The same cell can be the label of many points.
+const MAX_LABEL: usize = 1000;
+const MAX_LABELS: usize = 16 << 20;
 
 /// Where a value from a cell belongs.
 #[derive(Clone, Copy)]
@@ -48,6 +52,8 @@ struct ChartReader<'a> {
     lookups: BTreeMap<usize, Vec<Lookup>>,
     lookup_count: usize,
     points_left: usize,
+    visits_left: usize,
+    label_bytes_left: usize,
 }
 
 pub fn read(book: &Book, workbook: &Workbook, drawing: &str) -> Vec<Chart> {
@@ -58,6 +64,8 @@ pub fn read(book: &Book, workbook: &Workbook, drawing: &str) -> Vec<Chart> {
         lookups: BTreeMap::new(),
         lookup_count: 0,
         points_left: MAX_POINTS,
+        visits_left: MAX_VISITS,
+        label_bytes_left: MAX_LABELS,
     };
 
     if let Ok(tree) = book.package.tree(drawing)
@@ -150,6 +158,7 @@ impl ChartReader<'_> {
                     _ => LegendPos::Right,
                 }),
             value_format: String::new(),
+            second_format: String::new(),
             plots: Vec::new(),
         });
 
@@ -183,15 +192,19 @@ impl ChartReader<'_> {
             .and_then(|axis| axis.child_val("axId"));
 
         let mut main_axis = None;
+        let mut second_axis = None;
         for (plot, kind) in &plots {
             let axis = value_axis(*plot);
             let secondary_axis = axis.is_some_and(|axis| match any_at_end {
                 true => crosses_at_end(axis),
                 false => axis.child_val("axId") != first_id,
             });
-            if !secondary_axis && main_axis.is_none() {
-                main_axis = axis;
-            }
+            let place = if secondary_axis {
+                &mut second_axis
+            } else {
+                &mut main_axis
+            };
+            *place = place.or(axis);
 
             self.read_plot(*plot, *kind, secondary_axis);
         }
@@ -204,16 +217,9 @@ impl ChartReader<'_> {
             return;
         }
 
-        if let Some(axis) = main_axis {
-            let format = axis.child("numFmt");
-            let linked =
-                format.is_none_or(|format| matches!(format.attr("sourceLinked"), Some("1" | "true")));
-            if let Some(code) = format.and_then(|format| format.attr("formatCode"))
-                && (!linked || self.charts[index].value_format.is_empty())
-            {
-                self.charts[index].value_format = code.to_string();
-            }
-        }
+        let chart = &mut self.charts[index];
+        read_axis_format(main_axis, &mut chart.value_format);
+        read_axis_format(second_axis, &mut chart.second_format);
 
         let is_scatter = plots.first().is_some_and(|(_, kind)| *kind == ChartKind::Scatter);
         let is_bar = plots.first().is_some_and(|(_, kind)| *kind == ChartKind::Bar);
@@ -427,8 +433,8 @@ impl ChartReader<'_> {
 
     fn read_cache(&mut self, cache: Node, slot: Slot) {
         let code = cache.child("formatCode").map(Node::text);
-        if let (Slot::Values(..), Some(code)) = (slot, code) {
-            self.set_value_format(self.charts.len() - 1, code);
+        if let (Slot::Values(plot, _), Some(code)) = (slot, code) {
+            self.set_value_format(self.charts.len() - 1, plot, code);
         }
 
         for point in cache.children().filter(|node| node.name() == "pt") {
@@ -520,7 +526,6 @@ impl ChartReader<'_> {
                 .max()
                 .unwrap_or(0);
             let (book, workbook) = (self.book, self.workbook);
-            let mut visits = 0;
             let mut sink = |event| {
                 let SheetEvent::Rows(block) = event else {
                     return true;
@@ -530,24 +535,29 @@ impl ChartReader<'_> {
                 for lookup in &lookups {
                     let range = lookup.range;
                     for row in first.max(range.first_row)..=last.min(range.last_row) {
-                        visits += 1;
-                        workbook.for_each_cell(&block, row, &mut |col, cell| {
-                            if (range.first_col..=range.last_col).contains(&col) {
-                                let width = usize::from(range.last_col - range.first_col) + 1;
-                                let index = (row - range.first_row) as usize * width
-                                    + usize::from(col - range.first_col)
-                                    + lookup.offset;
-                                self.set_cell(lookup, index, &cell);
-                            }
+                        let width = usize::from(range.last_col - range.first_col) + 1;
+                        let start = (row - range.first_row) as usize * width + lookup.offset;
+                        let mut visits = 1;
+                        let cols = (range.first_col, range.last_col);
+                        workbook.for_each_cell_between(&block, row, cols, &mut |col, cell| {
+                            visits += 1;
+                            self.set_cell(lookup, start + usize::from(col - range.first_col), &cell);
                         });
+                        self.visits_left = self.visits_left.saturating_sub(visits);
+                        if self.visits_left == 0 {
+                            return false;
+                        }
                     }
                 }
 
-                last < last_row && visits < MAX_VISITS
+                last < last_row
             };
 
             // A sheet that cannot be read leaves gaps in the chart.
-            let _ = book.stream_rows(workbook, sheet, &mut sink);
+            if book.stream_rows(workbook, sheet, &mut sink).is_err() || self.visits_left == 0 {
+                book.package.mark_incomplete();
+            }
+
             for lookup in &lookups {
                 if lookup.range.last_row < MAX_ROWS - 1 && lookup.range.last_col < MAX_COLS as u16 - 1 {
                     self.pad(lookup.chart, lookup.slot, lookup.offset + size_of(lookup.range));
@@ -560,14 +570,15 @@ impl ChartReader<'_> {
         match (lookup.slot, cell.value) {
             (_, Value::Empty) => {}
             (Slot::X(..) | Slot::Values(..), Value::Number(number)) => {
-                if matches!(lookup.slot, Slot::Values(..)) {
+                if let Slot::Values(plot, _) = lookup.slot {
                     let workbook = self.workbook;
-                    self.set_value_format(lookup.chart, &workbook.styles.format(cell.style).code);
+                    self.set_value_format(lookup.chart, plot, &workbook.styles.format(cell.style).code);
                 }
 
                 self.set_number(lookup.chart, lookup.slot, index, number);
             }
             (Slot::X(..) | Slot::Values(..), _) => {}
+            _ if self.label_bytes_left == 0 => {}
             _ => {
                 let text = self.workbook.format(cell).trim().to_string();
                 self.set_text_of(lookup.chart, lookup.slot, index, text);
@@ -576,8 +587,13 @@ impl ChartReader<'_> {
     }
 
     /// The axis takes the number format of the first value, unless it has its own.
-    fn set_value_format(&mut self, chart: usize, code: &str) {
-        let format = &mut self.charts[chart].value_format;
+    fn set_value_format(&mut self, chart: usize, plot: usize, code: &str) {
+        let chart = &mut self.charts[chart];
+        let format = if chart.plots[plot].secondary_axis {
+            &mut chart.second_format
+        } else {
+            &mut chart.value_format
+        };
         if format.is_empty() {
             *format = code.to_string();
         }
@@ -588,6 +604,14 @@ impl ChartReader<'_> {
     }
 
     fn set_text_of(&mut self, chart: usize, slot: Slot, index: usize, text: String) {
+        let mut text = text;
+        text.truncate(text.floor_char_boundary(MAX_LABEL.min(self.label_bytes_left)));
+        text.shrink_to_fit();
+        self.label_bytes_left -= text.len();
+        if self.label_bytes_left == 0 {
+            self.book.package.mark_incomplete();
+        }
+
         let place = match slot {
             Slot::Title => &mut self.charts[chart].title,
             Slot::XTitle => &mut self.charts[chart].x_title,
@@ -655,14 +679,27 @@ impl ChartReader<'_> {
 
         if used <= left {
             self.points_left -= used;
+        } else {
+            self.book.package.mark_incomplete();
         }
     }
 }
 
 /// Settings that need the values.
 fn finish(chart: &mut Chart, theme: &Theme) {
-    if chart.value_format.is_empty() {
-        chart.value_format = "General".to_string();
+    // A second axis alone is the main one.
+    if chart.plots.iter().all(|plot| plot.secondary_axis) {
+        chart
+            .plots
+            .iter_mut()
+            .for_each(|plot| plot.secondary_axis = false);
+        chart.value_format = std::mem::take(&mut chart.second_format);
+    }
+
+    for format in [&mut chart.value_format, &mut chart.second_format] {
+        if format.is_empty() {
+            *format = "General".to_string();
+        }
     }
 
     let series = chart.plots.iter_mut().flat_map(|plot| &mut plot.series);
@@ -685,6 +722,20 @@ fn finish(chart: &mut Chart, theme: &Theme) {
             colors.extend(series.point_colors.drain(..));
             series.point_colors = colors.into_iter().collect();
         }
+    }
+}
+
+/// The format of an axis, which can be linked to the one of its values.
+fn read_axis_format(axis: Option<Node>, format: &mut String) {
+    let Some(own) = axis.and_then(|axis| axis.child("numFmt")) else {
+        return;
+    };
+
+    let linked = matches!(own.attr("sourceLinked"), Some("1" | "true"));
+    if let Some(code) = own.attr("formatCode")
+        && (!linked || format.is_empty())
+    {
+        *format = code.to_string();
     }
 }
 

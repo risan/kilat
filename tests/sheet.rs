@@ -256,6 +256,10 @@ fn charts_without_cached_values() {
         .collect();
     assert_eq!(plots, [(Column, false), (Line, true)]);
     assert_eq!(combined.plots[1].series[0].values[0], Some(0.1));
+    assert_eq!(
+        (combined.value_format.as_str(), combined.second_format.as_str()),
+        ("#,##0", "0%")
+    );
 }
 
 #[test]
@@ -350,6 +354,135 @@ fn same_values_as_calamine() {
 
             assert!(compared > 0);
         }
+    }
+}
+
+#[test]
+fn a_width_counts_only_for_its_own_columns() {
+    let book = Workbook::open(&fixture("view.xlsx")).unwrap();
+    let layout = load(&book, 0).layout;
+    let widths = layout.widths();
+    assert_eq!(widths.len(), 16_384);
+    // E is hidden, and so is everything from H on.
+    assert_eq!((widths[4], widths[7], widths[16_383]), (0.0, 0.0, 0.0));
+    assert_eq!([widths[0], widths[5], widths[6]], [layout.default_width; 3]);
+    assert!(layout.default_width > 8.0);
+}
+
+#[test]
+fn a_whole_workbook_has_no_warning() {
+    for name in [
+        "styles.xlsx",
+        "charts.xlsx",
+        "by_hand.xlsx",
+        "view.xlsx",
+        "book.xls",
+    ] {
+        let book = Workbook::open(&fixture(name)).unwrap();
+        (0..book.sheets().len()).for_each(|index| drop(load(&book, index)));
+        assert_eq!(book.warning(), None, "{name}");
+    }
+}
+
+#[test]
+fn a_workbook_with_missing_parts_has_a_warning() {
+    let strings = damage::with_part(&fixture("by_hand.xlsx"), "xl/sharedStrings.xml", |out| {
+        out.push_str("<sst><si><t>only this</t></si><si><t>second</");
+    });
+    let checksum = damage::with_wrong_checksum(&fixture("by_hand.xlsx"), "break_x005F_", "braek_x005F_");
+    for copy in [strings, checksum] {
+        let book = Workbook::open(&copy).unwrap();
+        let _ = std::fs::remove_file(copy);
+        assert_eq!(book.warning(), Some("Part of this workbook could not be read."));
+    }
+}
+
+#[test]
+fn a_damaged_sheet_gives_its_rows_and_an_error() {
+    let cut = damage::with_part(&fixture("by_hand.xlsx"), "xl/worksheets/sheet1.xml", |out| {
+        out.push_str("<worksheet><sheetData><row><c><v>1234</v></c></row><row>");
+    });
+    let checksum = damage::with_wrong_checksum(&fixture("by_hand.xlsx"), "<x:v>5</x:v>", "<x:v>6</x:v>");
+    for copy in [cut, checksum] {
+        let book = Workbook::open(&copy).unwrap();
+        let mut cells = 0;
+        let result = book.load_sheet(0, &mut |event| {
+            if let SheetEvent::Rows(block) = event {
+                book.for_each_cell(&block, 0, &mut |_, _| cells += 1);
+            }
+
+            true
+        });
+        let _ = std::fs::remove_file(copy);
+        assert!(result.is_err() && cells > 0);
+    }
+}
+
+/// The chart part of a sheet that has one, with these series.
+fn with_series(sheet: &str, series: &str) -> Vec<Chart> {
+    let cells = damage::with_part(&fixture("by_hand.xlsx"), "xl/worksheets/sheet1.xml", |out| {
+        out.push_str(&format!(
+            "<worksheet><sheetData>{sheet}</sheetData><drawing id='rId1'/></worksheet>"
+        ));
+    });
+    let chart = damage::with_part(&cells, "xl/charts/c.xml", |out| {
+        out.push_str(&format!(
+            "<chartSpace><chart><plotArea><lineChart>{series}</lineChart></plotArea></chart></chartSpace>"
+        ));
+    });
+    let book = Workbook::open(&chart).unwrap();
+    let charts = load(&book, 0).charts;
+    for copy in [cells, chart] {
+        let _ = std::fs::remove_file(copy);
+    }
+
+    charts
+}
+
+/// Looking at every cell of the rows for each series would take minutes here.
+#[test]
+fn chart_values_in_wide_rows_are_found_fast() {
+    let row = format!("<row>{}</row>", "<c><v>7</v></c>".repeat(16_384));
+    let series = "<ser><val><numRef><f>'A &amp; B'!$C$1:$C$40</f></numRef></val></ser>";
+    let started = std::time::Instant::now();
+    let charts = with_series(&row.repeat(40), &series.repeat(9000));
+    assert_eq!(charts[0].plots[0].series[8999].values, [Some(7.0); 40]);
+    assert!(started.elapsed().as_secs() < 15, "{:?}", started.elapsed());
+}
+
+#[test]
+fn labels_of_a_chart_have_a_limit() {
+    let sheet = format!("<row><c t='str'><v>{}</v></c></row>", "long ".repeat(6000));
+    let series = "<ser><cat><strRef><f>'A &amp; B'!$A$1:$A$10</f></strRef></cat>\
+                  <val><numLit><pt idx='0'><v>1</v></pt></numLit></val></ser>";
+    let charts = with_series(&sheet.repeat(10), &series.repeat(5000));
+    let labels = charts[0].plots[0]
+        .series
+        .iter()
+        .flat_map(|series| &series.categories);
+    assert!(charts[0].plots[0].series[0].categories[0].starts_with("long long"));
+    assert!(labels.map(String::len).sum::<usize>() <= 16 << 20);
+}
+
+#[test]
+fn a_number_format_does_not_repeat_text_for_ever() {
+    let copy = damage::with_part(&fixture("by_hand.xlsx"), "xl/styles.xml", |out| {
+        out.push_str(&format!(
+            "<styleSheet><numFmts><numFmt numFmtId='164' formatCode='{}'/></numFmts>\
+             <cellXfs><xf numFmtId='164'/></cellXfs></styleSheet>",
+            "@".repeat(1000)
+        ));
+    });
+    let sheet = damage::with_part(&copy, "xl/worksheets/sheet1.xml", |out| {
+        let text = "x".repeat(100_000);
+        out.push_str(&format!(
+            "<worksheet><sheetData><row><c s='0' t='str'><v>{text}</v></c></row></sheetData></worksheet>"
+        ));
+    });
+    let book = Workbook::open(&sheet).unwrap();
+    assert_eq!(text(&book, &load(&book, 0), 0, 0).len(), 200_000);
+    for copy in [copy, sheet] {
+        let _ = std::fs::remove_file(copy);
     }
 }
 

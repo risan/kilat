@@ -81,14 +81,6 @@ pub fn local(name: &str) -> &str {
 }
 
 impl Tree {
-    /// Reads a whole part.
-    pub fn read(input: impl BufRead) -> Result<Tree> {
-        let mut tree = Tree::default();
-        tree.fill(&mut reader(input), None)?;
-
-        Ok(tree)
-    }
-
     /// Reads `root`, whose start tag was just read, up to its end tag. Without a `root` it reads
     /// everything. After an error the tree holds what came before it.
     pub fn fill<R: BufRead>(&mut self, reader: &mut Reader<R>, root: Option<&BytesStart>) -> Result<()> {

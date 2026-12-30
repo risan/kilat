@@ -5,7 +5,10 @@ use super::docx_styles::{ParaProps, RunProps, StyleSheet, TableProps, symbol};
 use super::file::SharedFile;
 use super::numbering::Numbering;
 use super::package::{Package, Relations, first_of_kind};
-use super::word::{Align, Block, Document, Inline, Paragraph, Table, TableCell, TextStyle};
+use super::word::{
+    Align, Block, Document, Inline, MAX_ITEMS, MAX_TEXT, Paragraph, TOO_LARGE, Table, TableCell, TextStyle,
+    UNREADABLE,
+};
 use super::xml::{self, Node, Tree};
 use anyhow::{Result, bail};
 use quick_xml::events::Event;
@@ -14,9 +17,8 @@ use std::io::BufRead;
 use std::sync::Arc;
 
 const EMU_PER_POINT: f32 = 12_700.0;
-/// Paragraphs, cells and pieces of text. No real document comes near it.
-const MAX_ITEMS: usize = 1_000_000;
 const MAX_IMAGE_BYTES: usize = 256 << 20;
+/// Word allows 63.
 const MAX_COLUMNS: usize = 1024;
 
 struct Converter<'a> {
@@ -24,7 +26,9 @@ struct Converter<'a> {
     relations: Relations,
     styles: StyleSheet,
     numbering: Numbering,
+    /// Reading stops when nothing is left.
     items_left: usize,
+    text_left: usize,
     images: Vec<Arc<[u8]>>,
     /// The number of each image part; None for one that cannot be read.
     image_numbers: HashMap<String, Option<usize>>,
@@ -83,6 +87,7 @@ pub fn open(file: SharedFile) -> Result<Document> {
         styles,
         numbering,
         items_left: MAX_ITEMS,
+        text_left: MAX_TEXT,
         images: Vec::new(),
         image_numbers: HashMap::new(),
         image_bytes_left: MAX_IMAGE_BYTES,
@@ -96,14 +101,24 @@ pub fn open(file: SharedFile) -> Result<Document> {
     let mut blocks = Vec::new();
     let result = package.read(&main, |input| converter.read_body(input, &mut blocks));
     // The readable part of a damaged document is better than nothing.
+    let damaged = result.is_err() || package.is_incomplete();
     if blocks.is_empty() {
         result?;
     }
+
+    let warning = if converter.items_left == 0 {
+        Some(TOO_LARGE)
+    } else if damaged {
+        Some(UNREADABLE)
+    } else {
+        None
+    };
 
     Ok(Document {
         blocks,
         images: converter.images,
         text_width: converter.text_width,
+        warning: warning.map(str::to_owned),
     })
 }
 
@@ -127,12 +142,25 @@ impl Converter<'_> {
                     result?;
                 }
                 Event::Start(element) => in_body = element.local_name().as_ref() == "body",
+                Event::End(element) if element.local_name().as_ref() == "body" => in_body = false,
+                Event::Eof if in_body => bail!("the document is incomplete"),
                 Event::Eof => break,
                 _ => {}
             }
         }
 
         Ok(())
+    }
+
+    /// Counts text that the document keeps. Files can ask for the same text many times over, which
+    /// takes far more memory than the file itself.
+    fn take_text(&mut self, text: &str) -> bool {
+        match self.text_left.checked_sub(text.len()) {
+            Some(left) => self.text_left = left,
+            None => self.items_left = 0,
+        }
+
+        self.items_left > 0
     }
 
     fn read_blocks(&mut self, parent: Node, around: Surroundings, out: &mut Vec<Block>) {
@@ -224,7 +252,7 @@ impl Converter<'_> {
             let mark = mark.map(|mark| self.styles.read_run(mark)).unwrap_or_default();
             let text = marker.text;
             paragraph.marker_style = base.with(mark).with(marker.run).text_style();
-            paragraph.marker = Some(text).filter(|text| !text.is_empty());
+            paragraph.marker = Some(text).filter(|text| !text.is_empty() && self.take_text(text));
         }
 
         let props = props.with(direct);
@@ -299,19 +327,19 @@ impl Converter<'_> {
         }
     }
 
-    fn link_target(&self, node: Node) -> Option<Arc<str>> {
+    fn link_target(&mut self, node: Node) -> Option<Arc<str>> {
         let address = node
             .attr("id")
             .and_then(|id| self.relations.get(id))
             .map(|relation| &*relation.target);
-        match (address, node.attr("anchor")) {
-            (Some(address), Some(anchor)) if !address.contains('#') => {
-                Some(format!("{address}#{anchor}").into())
-            }
-            (Some(address), _) => Some(address.into()),
-            (None, Some(anchor)) => Some(format!("#{anchor}").into()),
-            (None, None) => None,
-        }
+        let target: Arc<str> = match (address, node.attr("anchor")) {
+            (Some(address), Some(anchor)) if !address.contains('#') => format!("{address}#{anchor}").into(),
+            (Some(address), _) => address.into(),
+            (None, Some(anchor)) => format!("#{anchor}").into(),
+            (None, None) => return None,
+        };
+
+        self.take_text(&target).then_some(target)
     }
 
     fn read_run<'t>(&mut self, run: Node<'t>, link: Option<&Arc<str>>, line: &mut Line<'t>) {
@@ -417,6 +445,10 @@ impl Converter<'_> {
         } else {
             text.to_string()
         };
+        if !self.take_text(&text) {
+            return;
+        }
+
         let style = props.text_style();
         let link = link.or_else(|| {
             self.fields
@@ -489,8 +521,8 @@ impl Converter<'_> {
         let image = match self.image_numbers.get(&relation.target) {
             Some(number) => *number,
             None => {
-                let bytes = self.package.bytes(&relation.target).ok();
-                let bytes = bytes.filter(|bytes| !bytes.is_empty() && bytes.len() <= self.image_bytes_left);
+                let bytes = self.package.bytes(&relation.target, self.image_bytes_left);
+                let bytes = bytes.ok().flatten().filter(|bytes| !bytes.is_empty());
                 let number = bytes.map(|bytes| {
                     self.image_bytes_left -= bytes.len();
                     self.images.push(bytes.into());
@@ -536,10 +568,13 @@ impl Converter<'_> {
             }
 
             let mut cells = Vec::new();
+            let mut columns_left = MAX_COLUMNS as u16;
             let skipped = settings.and_then(|settings| settings.child("gridBefore")?.number::<u16>("val"));
             if let Some(span) = skipped.filter(|span| *span > 0) {
+                let span = span.min(columns_left);
+                columns_left -= span;
                 cells.push(TableCell {
-                    col_span: span.min(MAX_COLUMNS as u16),
+                    col_span: span,
                     ..TableCell::default()
                 });
             }
@@ -548,6 +583,11 @@ impl Converter<'_> {
             collect(row, "tc", &mut cell_nodes);
             let cell_count = cell_nodes.len();
             for (column, cell) in cell_nodes.into_iter().enumerate() {
+                if columns_left == 0 {
+                    self.package.mark_incomplete();
+                    break;
+                }
+
                 if self.items_left == 0 {
                     break;
                 }
@@ -559,7 +599,10 @@ impl Converter<'_> {
                     .child("tcPr")
                     .and_then(|settings| settings.child("tcBorders"))
                     .is_some_and(has_borders);
-                cells.push(self.read_cell(cell, props, around));
+                let mut cell = self.read_cell(cell, props, around);
+                cell.col_span = cell.col_span.min(columns_left);
+                columns_left -= cell.col_span;
+                cells.push(cell);
             }
 
             table.rows.push(cells);
@@ -570,6 +613,8 @@ impl Converter<'_> {
         }
 
         complete_columns(&mut table, node, self.text_width);
+        // One wide cell can ask for all columns.
+        self.items_left = self.items_left.saturating_sub(table.columns.len());
         Some(table)
     }
 
@@ -591,7 +636,7 @@ impl Converter<'_> {
             col_span: setting("gridSpan")
                 .and_then(|span| span.number::<u16>("val"))
                 .unwrap_or(1)
-                .clamp(1, MAX_COLUMNS as u16),
+                .max(1),
             merged_above: setting("vMerge").is_some_and(|merge| merge.val() != Some("restart")),
             shade,
         }

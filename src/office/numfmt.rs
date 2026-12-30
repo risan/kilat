@@ -1,5 +1,6 @@
 //! Excel number format codes: parsed once, then applied to many values.
 
+use super::sheet::MAX_CELL_TEXT;
 use std::fmt::Write;
 
 /// What Excel shows for a date that does not exist. It fills the cell; eight are enough here.
@@ -189,7 +190,8 @@ impl NumberFormat {
         let mut out = String::with_capacity(text.len());
         for token in &section.tokens {
             match token {
-                Token::Text => out.push_str(text),
+                // A code can ask for the text many times over.
+                Token::Text if out.len() <= MAX_CELL_TEXT => out.push_str(text),
                 Token::Literal(literal) => out.push_str(literal),
                 _ => {}
             }

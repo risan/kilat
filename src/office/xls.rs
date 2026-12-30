@@ -51,6 +51,8 @@ pub struct Book {
     stream: Stream,
     /// Where each sheet starts in the stream.
     offsets: Vec<u32>,
+    /// Some of the strings, styles or sheet names could not be read.
+    pub incomplete: bool,
 }
 
 struct Font {
@@ -96,11 +98,16 @@ pub fn open(file: SharedFile) -> Result<Workbook> {
     let mut codes = HashMap::new();
     let mut palette = color_palette();
     let mut date1904 = false;
+    let mut incomplete = true;
+    let mut strings_cut = false;
     // An error here still leaves the sheets that were found before it.
     while let Ok(Some(record)) = records.next() {
         let data = &records.data;
         match record {
-            kind::EOF => break,
+            kind::EOF => {
+                incomplete = false;
+                break;
+            }
             kind::FILEPASS => bail!(PASSWORD),
             kind::DATEMODE => date1904 = u16_at(data, 0) == Some(1),
             kind::FONT => fonts.extend(read_font(data)),
@@ -128,7 +135,12 @@ pub fn open(file: SharedFile) -> Result<Workbook> {
             }
             kind::SST => {
                 let mut text = Text::new(data, &records.breaks, 8);
-                while let Some(string) = text.read(2) {
+                while text.pos < data.len() {
+                    let Some(string) = text.read(2) else {
+                        strings_cut = true;
+                        break;
+                    };
+
                     strings.push(&string)?;
                 }
             }
@@ -146,7 +158,11 @@ pub fn open(file: SharedFile) -> Result<Workbook> {
         styles: finish_styles(&fonts, &formats, &codes, &palette),
         strings,
         date1904,
-        source: Source::Xls(Book { stream, offsets }),
+        source: Source::Xls(Book {
+            stream,
+            offsets,
+            incomplete: incomplete || strings_cut,
+        }),
     })
 }
 

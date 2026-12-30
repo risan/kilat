@@ -12,7 +12,7 @@ use std::path::Path;
 pub(super) const MAX_ROWS: u32 = 1_048_576;
 pub(super) const MAX_COLS: u32 = 16_384;
 /// Excel allows 32,767 characters in a cell.
-const MAX_CELL_TEXT: usize = 4 * 32_767;
+pub(super) const MAX_CELL_TEXT: usize = 4 * 32_767;
 
 pub struct Workbook {
     pub(super) sheets: Vec<SheetInfo>,
@@ -435,6 +435,25 @@ pub struct Layout {
     pub hide_gridlines: bool,
 }
 
+impl Layout {
+    /// The width of each column up to the last one with its own width.
+    pub fn widths(&self) -> Vec<f32> {
+        let mut widths = Vec::new();
+        for column in &self.columns {
+            let last = usize::from(column.last).min(MAX_COLS as usize - 1);
+            if widths.len() <= last {
+                widths.resize(last + 1, self.default_width);
+            }
+
+            if let Some(range) = widths.get_mut(usize::from(column.first)..=last) {
+                range.fill(column.width);
+            }
+        }
+
+        widths
+    }
+}
+
 /// What a sheet sends while it loads, in file order.
 pub enum SheetEvent {
     Layout(Layout),
@@ -521,6 +540,8 @@ pub struct Chart {
     pub legend: Option<LegendPos>,
     /// Number format code of the value axis, such as `0%`.
     pub value_format: String,
+    /// The same for the second value axis, when there is one.
+    pub second_format: String,
     pub plots: Vec<Plot>,
 }
 
@@ -550,6 +571,17 @@ impl Workbook {
 
     pub fn sheets(&self) -> &[SheetInfo] {
         &self.sheets
+    }
+
+    /// A sentence for the reader when something is missing. Ask again after a sheet was loaded, since
+    /// its charts are only read then.
+    pub fn warning(&self) -> Option<&'static str> {
+        let missing = match &self.source {
+            Source::Xlsx(book) => book.package.is_incomplete(),
+            Source::Xls(book) => book.incomplete,
+        };
+
+        missing.then_some("Part of this workbook could not be read.")
     }
 
     /// Streams one sheet. Return false from `sink` to stop early.
@@ -597,6 +629,25 @@ impl Workbook {
     /// Calls `f` for each stored cell of `row`, left to right.
     pub fn for_each_cell<'a>(&'a self, block: &'a RowBlock, row: u32, f: &mut dyn FnMut(u16, Cell<'a>)) {
         for index in block.cells_of(row) {
+            f(block.cols[index], self.unpack(block, index));
+        }
+    }
+
+    /// Like `for_each_cell`, but only for the columns from `first` to `last`.
+    pub(super) fn for_each_cell_between<'a>(
+        &'a self,
+        block: &'a RowBlock,
+        row: u32,
+        (first, last): (u16, u16),
+        f: &mut dyn FnMut(u16, Cell<'a>),
+    ) {
+        let cells = block.cells_of(row);
+        let skipped = block.cols[cells.clone()].partition_point(|col| *col < first);
+        for index in cells.start + skipped..cells.end {
+            if block.cols[index] > last {
+                return;
+            }
+
             f(block.cols[index], self.unpack(block, index));
         }
     }

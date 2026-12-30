@@ -1,5 +1,7 @@
 //! Readers for Excel and Word files. They keep what is needed to show a file, nothing more.
 
+pub mod breaks;
+pub mod plot;
 pub mod sheet;
 pub mod word;
 
