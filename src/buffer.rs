@@ -1159,8 +1159,9 @@ impl Buffer {
         text
     }
 
-    /// Duplicates the selected lines below, or the selection inside a line.
-    pub fn duplicate(&mut self) {
+    /// Duplicates the lines of the carets, and selected text. The carets go to the lower copy, or stay in
+    /// the upper one.
+    pub fn duplicate(&mut self, up: bool) {
         // What is inserted, and which selection moves to it. A line with several carets counts once.
         let mut copies: Vec<(usize, String)> = Vec::new();
         let mut owners = Vec::new();
@@ -1187,6 +1188,13 @@ impl Buffer {
             .iter()
             .zip(&owners)
             .map(|(sel, &owner)| {
+                if up {
+                    let own = copies[owner].0;
+                    let above = copies.iter().filter(|c| c.0 < own);
+                    let moved = above.map(|c| c.1.len()).sum::<usize>();
+                    return Sel::new(sel.anchor + moved, sel.head + moved);
+                }
+
                 if sel.is_empty() {
                     let above = copies.iter().filter(|c| c.0 <= sel.head);
                     return Sel::caret(sel.head + above.map(|c| c.1.len()).sum::<usize>());
@@ -1931,7 +1939,7 @@ mod tests {
         assert_eq!((b.text().as_str(), b.primary().head), ("a\nccc\nbb", 6));
         b.move_lines(false);
         assert_eq!((b.text().as_str(), b.primary().head), ("a\nbb\nccc", 2));
-        b.duplicate();
+        b.duplicate(false);
         assert_eq!(b.text(), "a\nbb\nbb\nccc");
         b.set_caret(b.len());
         b.delete_lines();
@@ -2066,7 +2074,7 @@ mod tests {
 
     #[test]
     fn duplicate_works_with_every_mix_of_carets() {
-        let duplicate = |text: &str, sels: &[(usize, usize)]| after(text, sels, Buffer::duplicate);
+        let duplicate = |text: &str, sels: &[(usize, usize)]| after(text, sels, |b| b.duplicate(false));
         // A selection and a caret behind it on the same line.
         let (text, sels) = duplicate("abcd\n", &[(0, 1), (3, 3)]);
         assert_eq!(text, "abcd\naabcd\n");
@@ -2074,6 +2082,9 @@ mod tests {
         // Two carets on one line.
         let (text, sels) = duplicate("abc", &[(0, 0), (2, 2)]);
         assert_eq!((text.as_str(), sels), ("abc\nabc", vec![(4, 4), (6, 6)]));
+        let up = |text: &str, sels: &[(usize, usize)]| after(text, sels, |b| b.duplicate(true));
+        assert_eq!(up("a\nbc", &[(3, 3)]), ("a\nbc\nbc".into(), vec![(3, 3)]));
+        assert_eq!(up("abc", &[(0, 1)]), ("aabc".into(), vec![(0, 1)]));
     }
 
     #[test]

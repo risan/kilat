@@ -281,9 +281,12 @@ impl DiffView {
         ui.text_button(open, "Open file", false, Action::OpenDiffFile);
         inner.cut_right(ui.px(8.0));
 
-        for (icon, cmd) in [('\u{E70D}', Cmd::NextChange), ('\u{E70E}', Cmd::PreviousChange)] {
+        for (icon, cmd, tip) in [
+            ('\u{E70D}', Cmd::NextChange, "Next change (F7)"),
+            ('\u{E70E}', Cmd::PreviousChange, "Previous change (Shift+F7)"),
+        ] {
             let button = middle(inner.cut_right(size));
-            ui.icon_button(button, icon, false, Action::Cmd(cmd));
+            ui.icon_button(button, icon, false, Action::Cmd(cmd), tip);
         }
 
         let x = ui.label(bold, inner, &self.name, theme.text);

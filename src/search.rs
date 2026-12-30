@@ -659,6 +659,24 @@ fn preview(line: &[u8], range: Range<usize>) -> (String, Range<usize>) {
     (text, at)
 }
 
+/// Splits `name:line:column`, with a line and a column that count from 1. Both are optional.
+pub fn split_place(text: &str) -> (&str, Option<(usize, usize)>) {
+    let number = |text: &str| text.parse::<usize>().ok().filter(|n| *n > 0);
+    let Some((rest, last)) = text.trim().rsplit_once(':') else {
+        return (text, None);
+    };
+
+    let Some(last) = number(last) else {
+        // Still being typed: `name:`.
+        return (if last.is_empty() { rest } else { text }, None);
+    };
+
+    match rest.rsplit_once(':').map(|(name, line)| (name, number(line))) {
+        Some((name, Some(line))) => (name, Some((line, last))),
+        _ => (rest, Some((last, 1))),
+    }
+}
+
 /// Scores how well `query` fits `text`, where the letters must appear in order. Higher is better.
 /// `query` must be lowercase. `positions` receives the matched bytes.
 pub fn fuzzy(query: &str, text: &str, positions: &mut Vec<u32>) -> Option<i32> {
@@ -1002,6 +1020,17 @@ mod tests {
         let (text, at) = preview(line.as_bytes(), 1000..1006);
         assert_eq!(&text[at], "needle");
         assert!(text.len() < 500 && text.starts_with('é'));
+    }
+
+    #[test]
+    fn a_name_may_end_with_a_place() {
+        assert_eq!(split_place("a.ts"), ("a.ts", None));
+        assert_eq!(split_place("a.ts:"), ("a.ts", None));
+        assert_eq!(split_place("a.ts:12"), ("a.ts", Some((12, 1))));
+        assert_eq!(split_place(r"C:\a.ts:12:3"), (r"C:\a.ts", Some((12, 3))));
+        assert_eq!(split_place(r"C:\a.ts"), (r"C:\a.ts", None));
+        assert_eq!(split_place(":7"), ("", Some((7, 1))));
+        assert_eq!(split_place("a:0"), ("a:0", None));
     }
 
     #[test]

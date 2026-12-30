@@ -1,0 +1,84 @@
+write app/b.txt text\n
+write app/sub/c.txt deep\n
+folder app
+settle
+# The first row is the folder "sub".
+right-click 100 105
+menu New file…
+type new.txt
+key enter
+settle
+expect-title new.txt
+expect-file app/sub/new.txt 
+type hello
+key ctrl+s
+settle
+expect-file app/sub/new.txt hello
+# A rename keeps the tab, and unsaved text stays in it.
+type X
+key ctrl+shift+e
+key ctrl+shift+e
+key f2
+key ctrl+a
+type other.md
+key enter
+settle
+expect-title other.md
+expect helloX
+expect-gone app/sub/new.txt
+key ctrl+s
+settle
+expect-file app/sub/other.md helloX
+# A folder with an open file.
+key ctrl+shift+e
+key ctrl+shift+e
+key left
+key f2
+key ctrl+a
+type moved
+key enter
+settle
+expect-title other.md
+key ctrl+n
+key ctrl+w
+type !
+key ctrl+s
+settle
+expect-file app/moved/other.md helloX!
+# Nothing is replaced by a rename.
+key ctrl+shift+e
+key ctrl+shift+e
+key f2
+key ctrl+a
+type c.txt
+key enter
+settle
+expect-question That did not work
+key enter
+expect-file app/moved/c.txt deep\n
+# Names that Windows gives another meaning.
+key f2
+key ctrl+a
+type c.txt:x
+key enter
+expect-question This name is not possible
+key enter
+key f2
+key ctrl+a
+type ..
+key enter
+expect-question This name is not possible
+key enter
+# Text typed here goes nowhere.
+type zzz
+expect helloX!
+key del
+expect-question Delete other.md?
+key esc
+expect-file app/moved/other.md helloX!
+key del
+key enter
+settle
+expect-gone app/moved/other.md
+expect-tabs 0
+expect-file app/moved/c.txt deep\n

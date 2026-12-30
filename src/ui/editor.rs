@@ -2,9 +2,10 @@
 
 use super::{Cursor, Mods, Scroll, Ui};
 use crate::app::Action;
-use kilat_core::buffer::{Buffer, Edit, LineChange, Motion, Sel};
+use kilat_core::buffer::{Buffer, LineChange, Motion, Sel};
 use kilat_core::canvas::{Rect, mix, with_alpha};
 use kilat_core::git::Hunk;
+use kilat_core::search::Replacer;
 use kilat_core::syntax::{Highlighter, Kind, Lang, Span, StateId};
 use regex::Regex;
 use std::cell::RefCell;
@@ -16,8 +17,6 @@ use std::time::{Duration, Instant};
 /// Longer lines are drawn without colours.
 const MAX_COLORED_LINE: usize = 20_000;
 pub const MAX_FOUND: usize = 100_000;
-/// The most text after a replacement.
-const MAX_REPLACED: usize = 256 << 20;
 /// The bytes in a part of a line that is not wrapped.
 const PART: usize = 1 << 10;
 const MAX_LONG_LINES: usize = 4;
@@ -47,13 +46,18 @@ pub struct Editor {
     pub hunks: Vec<Hunk>,
     pub hunks_version: Option<u64>,
     pub found: Vec<Range<usize>>,
-    found_for: Option<(u64, String)>,
-    /// Finds the matches after the first `MAX_FOUND`.
-    found_with: Option<Regex>,
+    /// The version of the text and the pattern that `found` belongs to.
+    found_for: Option<(u64, Regex)>,
+    /// Only matches in this part of the text count.
+    pub scope: Option<Range<usize>>,
+    /// The brackets next to the caret, for a version of the text and a place of the caret.
+    bracket: Option<((u64, usize), Option<(usize, usize)>)>,
     /// The name under the mouse while Ctrl is down.
     pub link: Option<Range<usize>>,
     /// The part that was selected first, while the mouse extends by words or lines.
     drag_unit: Option<(Range<usize>, u32)>,
+    /// Where the mouse started to select a block of columns: the screen row and x.
+    drag_block: Option<(usize, f32)>,
     reveal: Option<Reveal>,
     /// The layouts of very long lines on the screen: the version of the text, the line and its layout.
     long_lines: RefCell<Vec<(u64, usize, Rc<Layout>)>>,
@@ -121,9 +125,11 @@ impl Editor {
             hunks_version: None,
             found: Vec::new(),
             found_for: None,
-            found_with: None,
+            scope: None,
+            bracket: None,
             link: None,
             drag_unit: None,
+            drag_block: None,
             reveal: None,
             long_lines: RefCell::default(),
         }
@@ -312,9 +318,9 @@ impl Editor {
         }
     }
 
-    fn tab_width(ui: &mut Ui) -> f32 {
+    fn tab_width(&self, ui: &mut Ui) -> f32 {
         let font = ui.code_font();
-        ui.text.advance(font) * 4.0
+        ui.text.advance(font) * self.buffer.tab_width as f32
     }
 
     fn layout(&self, ui: &mut Ui, line: usize) -> Rc<Layout> {
@@ -349,7 +355,7 @@ impl Editor {
         let font = ui.code_font();
         let advance = ui.text.advance(font);
         let width = self.wrap_width;
-        let tab = advance * 4.0;
+        let tab = self.tab_width(ui);
 
         if !self.wrap {
             let mut start = 0;
@@ -377,7 +383,7 @@ impl Editor {
 
         let tabs = line.bytes().filter(|b| *b == b'\t').count();
 
-        if (line.len() + tabs * 3) as f32 * advance <= width {
+        if (line.len() + tabs * (self.buffer.tab_width - 1)) as f32 * advance <= width {
             return parts;
         }
 
@@ -454,7 +460,7 @@ impl Editor {
         let index = layout.part_at(column);
         let part = layout.parts[index];
         let font = ui.code_font();
-        let tab = Self::tab_width(ui);
+        let tab = self.tab_width(ui);
         let row = self.first_row(line) + if self.wrap { index } else { 0 };
         let width = ui
             .text
@@ -475,7 +481,7 @@ impl Editor {
         let part = layout.range(index);
         let text = &layout.text[part.clone()];
         let font = ui.code_font();
-        let tab = Self::tab_width(ui);
+        let tab = self.tab_width(ui);
         let mut column = ui.text.offset_at(font, text, x - layout.parts[index].x, tab);
 
         // The end of a wrapped row belongs to the next row.
@@ -487,11 +493,9 @@ impl Editor {
     }
 
     pub fn offset_at(&self, ui: &mut Ui, x: i32, y: i32) -> usize {
-        let row =
-            ((y - self.text_area.y) as f64 + self.scroll.y).max(0.0) as usize / self.row_height as usize;
-        let x = (x - self.text_area.x) as f32 + self.scroll.x as f32;
+        let (row, x) = self.point(x, y);
 
-        self.offset_at_row(ui, row.min(self.row_count().saturating_sub(1)), x)
+        self.offset_at_row(ui, row, x)
     }
 
     pub fn move_vertical(&mut self, ui: &mut Ui, motion: Vertical, extend: bool) {
@@ -558,7 +562,10 @@ impl Editor {
         };
         let unit = self.unit(at, clicks);
 
-        if mods.alt {
+        if mods.alt && mods.shift {
+            self.drag_block = Some(self.point(x, y));
+            self.buffer.set_caret(at);
+        } else if mods.alt {
             let mut sels = self.buffer.sels().to_vec();
             sels.push(Sel::new(unit.start, unit.end));
             self.buffer.set_sels(sels);
@@ -585,7 +592,37 @@ impl Editor {
         }
     }
 
+    /// The screen row and the x in the text of a mouse position.
+    fn point(&self, x: i32, y: i32) -> (usize, f32) {
+        let row =
+            ((y - self.text_area.y) as f64 + self.scroll.y).max(0.0) as usize / self.row_height as usize;
+        let x = (x - self.text_area.x) as f32 + self.scroll.x as f32;
+
+        (row.min(self.row_count().saturating_sub(1)), x)
+    }
+
+    /// Selects the same columns in all rows between the start and the mouse.
+    fn select_block(&mut self, ui: &mut Ui, from: (usize, f32), to: (usize, f32)) {
+        const MAX_ROWS: usize = 10_000;
+        let rows = from.0.abs_diff(to.0).min(MAX_ROWS);
+        let sels = (0..=rows)
+            .map(|i| if to.0 < from.0 { from.0 - i } else { from.0 + i })
+            .map(|row| {
+                let anchor = self.offset_at_row(ui, row, from.1);
+                Sel::new(anchor, self.offset_at_row(ui, row, to.1))
+            })
+            .collect();
+        self.buffer.set_sels(sels);
+    }
+
     pub fn mouse_drag(&mut self, ui: &mut Ui, x: i32, y: i32) {
+        if let Some(from) = self.drag_block {
+            let to = self.point(x, y);
+            self.select_block(ui, from, to);
+            self.reveal = Some(Reveal::Near);
+            return;
+        }
+
         let Some((first, clicks)) = self.drag_unit.clone() else {
             return;
         };
@@ -605,6 +642,7 @@ impl Editor {
 
     pub fn mouse_up(&mut self) {
         self.drag_unit = None;
+        self.drag_block = None;
     }
 
     /// Finds all matches again when the text or the pattern changed.
@@ -615,23 +653,34 @@ impl Editor {
             return;
         };
 
-        let key = (self.buffer.version(), pattern.as_str().to_owned());
+        let version = self.buffer.version();
 
-        if self.found_for.as_ref() == Some(&key) {
+        if let Some((old, with)) = &self.found_for
+            && *old == version
+            && with.as_str() == pattern.as_str()
+        {
             return;
         }
 
-        self.found.clear();
         let text = self.buffer.text();
+        let scope = self.scope.clone().unwrap_or(0..text.len());
+        self.found.clear();
         self.found.extend(
             pattern
                 .find_iter(&text)
+                .map(|m| m.range())
+                .skip_while(|m| m.start < scope.start)
+                .take_while(|m| m.end <= scope.end)
                 .filter(|m| !m.is_empty())
-                .take(MAX_FOUND)
-                .map(|m| m.range()),
+                .take(MAX_FOUND),
         );
-        self.found_for = Some(key);
-        self.found_with = Some(pattern.clone());
+        self.found_for = Some((version, pattern.clone()));
+    }
+
+    /// Limits the search to a part of the text, or lifts the limit.
+    pub fn set_scope(&mut self, scope: Option<Range<usize>>) {
+        self.scope = scope;
+        self.found_for = None;
     }
 
     /// Selects the next match after the caret, or the one before it.
@@ -673,7 +722,7 @@ impl Editor {
 
     /// The next match when it is not in the list of the first `MAX_FOUND`.
     fn find_beyond(&self, sel: &Range<usize>, forward: bool) -> Option<Range<usize>> {
-        let pattern = self.found_with.as_ref()?;
+        let pattern = &self.found_for.as_ref().filter(|_| self.scope.is_none())?.1;
         let last = self.found.last()?;
         let is_past = if forward {
             sel.end > last.start
@@ -726,48 +775,23 @@ impl Editor {
             .map(|i| i + 1)
     }
 
-    /// Replaces the selected match, or all of them. With `expand`, for a regular expression, `$1`
-    /// and `\n` have their meaning; otherwise the new text is taken as it is. None when the text would
-    /// become too large; then nothing changes.
-    pub fn replace(&mut self, pattern: &Regex, with: &str, expand: bool, all: bool) -> Option<usize> {
-        let selected = self.buffer.primary().range();
-        let text = self.buffer.text();
-        let with = if expand {
-            unescape(with).replace('\n', self.buffer.eol)
-        } else {
-            with.to_owned()
-        };
-        let mut edits: Vec<Edit> = Vec::new();
-        let mut size = text.len();
+    /// Replaces the selected match, or all of them. None when the text would become too large; then
+    /// nothing changes.
+    pub fn replace(&mut self, replacer: &Replacer, all: bool) -> Option<usize> {
+        let only = (!all).then(|| self.buffer.primary().range());
+        let mut edits = replacer.edits(&self.buffer.text(), self.buffer.eol, only)?;
 
-        for found in pattern.captures_iter(&text) {
-            let range = found.get_match().range();
-
-            if range.is_empty() || (!all && range != selected) {
-                continue;
-            }
-
-            let mut new = String::new();
-
-            if expand {
-                found.expand(&with, &mut new);
-            } else {
-                new.push_str(&with);
-            }
-
-            size += new.len();
-
-            if size > MAX_REPLACED {
-                return None;
-            }
-
-            edits.push(Edit { range, text: new });
+        if let Some(scope) = &mut self.scope {
+            edits.retain(|e| scope.start <= e.range.start && e.range.end <= scope.end);
+            let grown: usize = edits.iter().map(|e| e.text.len()).sum();
+            let removed: usize = edits.iter().map(|e| e.range.len()).sum();
+            scope.end = scope.end + grown - removed;
         }
 
         let count = edits.len();
 
         if count > 0 {
-            self.buffer.replace_all(edits);
+            self.buffer.apply_around(edits);
 
             if !all {
                 let end = self.buffer.primary().range().end;
@@ -883,15 +907,38 @@ impl Editor {
         let theme = ui.theme;
         let row_height = self.row_height;
         let text_area = self.text_area;
-        let tab = Self::tab_width(ui);
+        let tab = self.tab_width(ui);
         let advance = ui.text.advance(font);
         let caret_line = self.buffer.line_of(self.buffer.primary().head);
-        let bracket = self.buffer.matching_bracket(self.buffer.primary().head);
+        let bracket = self.bracket();
+        let same = self.same_words();
         let current = self.buffer.primary().range();
         let mut spans = Vec::new();
         let origin = text_area.x as f32 - self.scroll.x as f32;
 
+        let scrolled = self.scroll.y;
+        let row_y = |row: usize| area.y + (row as f64 * row_height as f64 - scrolled).round() as i32;
+        // Headings and strong text in Markdown.
+        let bold = ui.bold_code_font();
+        let bold = if ui.text.advance(bold) == advance {
+            bold
+        } else {
+            font
+        };
+
         for line in lines.0..=lines.1 {
+            let first = self.first_row(line);
+            let end = if self.wrap {
+                self.first_row(line + 1)
+            } else {
+                first + 1
+            };
+
+            // The window is drawn in bands, and most lines are not in this one.
+            if row_y(end) <= ui.canvas.clip().y || row_y(first) >= ui.canvas.clip().bottom() {
+                continue;
+            }
+
             let layout = self.layout(ui, line);
             let text = &layout.text;
 
@@ -906,12 +953,13 @@ impl Editor {
             }
 
             let start = self.buffer.line_start(line);
-            let first = self.first_row(line);
+            let words = same
+                .as_ref()
+                .map_or_else(Vec::new, |same| same.places(text, start));
 
             for (index, part) in layout.parts.iter().enumerate() {
                 let Range { start: from, end: to } = layout.range(index);
-                let y = first + if self.wrap { index } else { 0 };
-                let y = area.y + (y as f64 * row_height as f64 - self.scroll.y).round() as i32;
+                let y = row_y(first + if self.wrap { index } else { 0 });
                 let row = Rect::new(area.x, y, area.w, row_height);
 
                 if row.intersect(ui.canvas.clip()).is_empty() {
@@ -950,19 +998,24 @@ impl Editor {
                 let last_part = index + 1 == layout.parts.len();
                 let whole = start + from..start + to;
 
+                let place = Marks {
+                    font,
+                    tab,
+                    origin: origin + part.x,
+                    start: part.x,
+                    row,
+                    text: &text[from..to],
+                    whole: whole.clone(),
+                };
+
+                for word in &words {
+                    place.fill(ui, word, 0.0, theme.hover);
+                }
+
                 for sel in self.buffer.sels().iter().filter(|s| !s.is_empty()) {
+                    // The line ending is part of the selection.
                     let extra = if last_part { advance * 0.6 } else { 0.0 };
-                    mark(
-                        ui,
-                        font,
-                        tab,
-                        (origin, row),
-                        text,
-                        (start, &whole, part.x),
-                        &sel.range(),
-                        extra,
-                        theme.selection,
-                    );
+                    place.fill(ui, &sel.range(), extra, theme.selection);
                 }
 
                 let at = self.found.partition_point(|m| m.end <= whole.start);
@@ -973,31 +1026,11 @@ impl Editor {
                     } else {
                         theme.found
                     };
-                    mark(
-                        ui,
-                        font,
-                        tab,
-                        (origin, row),
-                        text,
-                        (start, &whole, part.x),
-                        found,
-                        0.0,
-                        color,
-                    );
+                    place.fill(ui, found, 0.0, color);
                 }
 
                 for at in bracket.into_iter().flat_map(|b| [b.0, b.1]) {
-                    mark(
-                        ui,
-                        font,
-                        tab,
-                        (origin, row),
-                        text,
-                        (start, &whole, part.x),
-                        &(at..at + 1),
-                        0.0,
-                        theme.active,
-                    );
+                    place.fill(ui, &(at..at + 1), 0.0, theme.active);
                 }
 
                 if index == 0 {
@@ -1017,6 +1050,11 @@ impl Editor {
 
                     let piece = &text[done..end];
                     let color = theme.syntax(span.kind);
+                    let font = if matches!(span.kind, Kind::Heading | Kind::Strong) {
+                        bold
+                    } else {
+                        font
+                    };
                     x = ui
                         .text
                         .draw_tabs(&mut ui.canvas, font, (x, origin, tab), baseline, piece, color);
@@ -1048,6 +1086,40 @@ impl Editor {
                 ui.canvas.set_clip(old);
             }
         }
+    }
+
+    fn bracket(&mut self) -> Option<(usize, usize)> {
+        let key = (self.buffer.version(), self.buffer.primary().head);
+
+        if self.bracket.is_none_or(|b| b.0 != key) {
+            self.bracket = Some((key, self.buffer.matching_bracket(key.1)));
+        }
+
+        self.bracket?.1
+    }
+
+    fn same_words(&self) -> Option<SameWord> {
+        let primary = self.buffer.primary();
+        let whole = primary.is_empty();
+        let own = if whole {
+            self.buffer.word_range(primary.head)
+        } else {
+            primary.range()
+        };
+
+        // The matches of a search are marked already, and several carets have their own marks.
+        if !(2..=200).contains(&own.len()) || self.found_for.is_some() || self.buffer.sels().len() > 1 {
+            return None;
+        }
+
+        let text = self.buffer.slice(own.clone());
+        let fits = if whole {
+            text.chars().all(|c| c.is_alphanumeric() || c == '_')
+        } else {
+            !text.contains('\n') && !text.trim().is_empty()
+        };
+
+        fits.then_some(SameWord { text, own, whole })
     }
 
     fn draw_gutter(&self, ui: &mut Ui, row: Rect, line: usize, current: bool) {
@@ -1094,8 +1166,9 @@ impl Editor {
     }
 
     fn draw_indent_guides(&self, ui: &mut Ui, row: Rect, origin: f32, text: &str, advance: f32) {
+        let tab = self.buffer.tab_width;
         let unit = if self.buffer.indent == "\t" {
-            4
+            tab
         } else {
             self.buffer.indent.len().max(2)
         };
@@ -1104,7 +1177,7 @@ impl Editor {
         for b in text.bytes() {
             match b {
                 b' ' => columns += 1,
-                b'\t' => columns = (columns / 4 + 1) * 4,
+                b'\t' => columns = (columns / tab + 1) * tab,
                 _ => break,
             }
         }
@@ -1215,64 +1288,67 @@ impl Scroll {
     }
 }
 
-fn unescape(text: &str) -> String {
-    let mut out = String::new();
-    let mut chars = text.chars();
-
-    while let Some(c) = chars.next() {
-        match (c, chars.as_str().chars().next()) {
-            ('\\', Some(next @ ('n' | 't' | '\\'))) => {
-                chars.next();
-                out.push(match next {
-                    'n' => '\n',
-                    't' => '\t',
-                    _ => '\\',
-                });
-            }
-            _ => out.push(c),
-        }
-    }
-
-    out
-}
-
-/// Fills the background of the part of `range` that lies in a screen row.
-#[allow(clippy::too_many_arguments)]
-fn mark(
-    ui: &mut Ui,
+/// A part of a line on the screen, to fill the background of some of its text.
+struct Marks<'a> {
     font: crate::text::Font,
     tab: f32,
-    place: (f32, Rect),
-    text: &str,
-    row: (usize, &Range<usize>, f32),
-    range: &Range<usize>,
-    extra: f32,
-    color: u32,
-) {
-    let (origin, rect) = place;
-    let (line_start, whole, start) = row;
-    let from = range.start.max(whole.start);
-    let to = range.end.min(whole.end);
+    /// Where the part starts on the screen, and in its line.
+    origin: f32,
+    start: f32,
+    row: Rect,
+    text: &'a str,
+    /// The bytes of the part in the file.
+    whole: Range<usize>,
+}
 
-    if from > to || range.start > whole.end || (from == to && range.end <= whole.end) {
-        return;
+impl Marks<'_> {
+    /// Fills the part of `range` that lies in here. `extra` is added when the range goes on after it.
+    fn fill(&self, ui: &mut Ui, range: &Range<usize>, extra: f32, color: u32) {
+        let whole = &self.whole;
+        let from = range.start.max(whole.start);
+        let to = range.end.min(whole.end);
+
+        if from > to || range.start > whole.end || (from == to && range.end <= whole.end) {
+            return;
+        }
+
+        let mut x = |at: usize| {
+            let before = &self.text[..at - whole.start];
+            self.origin + ui.text.width_from(self.font, before, self.start, self.tab)
+        };
+        let left = x(from).round() as i32;
+        let right = x(to) + if range.end > whole.end { extra } else { 0.0 };
+        let rect = Rect::new(left, self.row.y, right.round() as i32 - left, self.row.h);
+        ui.canvas.fill(rect, color);
     }
+}
 
-    let base = whole.start - line_start;
-    let left = ui
-        .text
-        .width_from(font, &text[base..from - line_start], start, tab);
-    let mut right = ui.text.width_from(font, &text[base..to - line_start], start, tab);
+/// The word at the caret or the selected text, to show where else it is.
+struct SameWord {
+    text: String,
+    /// Where it is now, which needs no mark.
+    own: Range<usize>,
+    /// Only whole words count.
+    whole: bool,
+}
 
-    // The line ending is part of the selection.
-    if range.end > whole.end {
-        right += extra;
+impl SameWord {
+    fn places(&self, line: &str, start: usize) -> Vec<Range<usize>> {
+        if line.len() > MAX_COLORED_LINE {
+            return Vec::new();
+        }
+
+        let is_word = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_');
+
+        line.match_indices(&self.text)
+            .map(|(at, _)| at..at + self.text.len())
+            .filter(|at| {
+                !self.whole
+                    || !is_word(line[..at.start].chars().next_back())
+                        && !is_word(line[at.end..].chars().next())
+            })
+            .map(|at| start + at.start..start + at.end)
+            .filter(|at| *at != self.own)
+            .collect()
     }
-
-    let origin = origin + start;
-    let x = (origin + left).round() as i32;
-    ui.canvas.fill(
-        Rect::new(x, rect.y, (origin + right).round() as i32 - x, rect.h),
-        color,
-    );
 }

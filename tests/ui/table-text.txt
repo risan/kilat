@@ -36,7 +36,7 @@ write app/t.csv n,m\n"one\ntwo",x\n3,needle\n
 folder app
 search needle
 settle
-click 100 170
+click 100 227
 settle
 type found
 key enter

@@ -66,6 +66,21 @@ pub fn is_conflict(error: &io::Error) -> bool {
     error.get_ref().is_some_and(|e| e.is::<Conflict>())
 }
 
+/// Gives a file or folder another name. An error when something with that name exists.
+pub fn rename(from: &Path, to: &Path) -> io::Result<()> {
+    // Another case of the same name is fine on Windows, where both paths lead to one file.
+    let same = || matches!((fs::canonicalize(from), fs::canonicalize(to)), (Ok(a), Ok(b)) if a == b);
+
+    if fs::symlink_metadata(to).is_ok() && !same() {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "Something with this name exists already.",
+        ));
+    }
+
+    fs::rename(from, to)
+}
+
 /// Writes a file so that a crash or a full disk leaves either the old or the new content.
 pub fn write(path: &Path, expect: Expect, bytes: &[u8]) -> io::Result<Option<Stamp>> {
     write_with(path, expect, |file| file.write_all(bytes))

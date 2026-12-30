@@ -1,5 +1,10 @@
 //! The state of the window: tabs, side bar, palette, and what every command does.
 
+mod choices;
+mod tree;
+
+pub use tree::{FileOp, moved_path};
+
 use crate::settings::Settings;
 use crate::text::TextEngine;
 use crate::theme::{DARK, LIGHT};
@@ -8,12 +13,15 @@ use crate::ui::diff::DiffView;
 use crate::ui::doc::DocView;
 use crate::ui::editor::{Editor, Vertical};
 use crate::ui::grid::{Grid, GridMove};
+use crate::ui::menu::Menu;
 use crate::ui::palette::{Palette, PaletteKind};
-use crate::ui::sidebar::{Sidebar, SidebarMode};
+use crate::ui::sidebar::{Sidebar, SidebarMode, TreeRow, count, read_tree};
 use crate::ui::{Cursor, EditKey, Input, Mods, Scroll, Ui};
+use crate::update::Release;
 use crate::win::Window;
 use anyhow::{Context, Result, bail};
 use crop::Rope;
+use encoding_rs::Encoding;
 use kilat_core::buffer::{Buffer, Motion, Sel};
 use kilat_core::canvas::{Canvas, Rect};
 use kilat_core::definition::{self, Location};
@@ -22,8 +30,9 @@ use kilat_core::git::{self, HeadFile, Hunk, MAX_COMPARED, RepoStatus, Status};
 use kilat_core::office::sheet::{SheetEvent, Workbook};
 use kilat_core::office::word::{self, Document};
 use kilat_core::rows::{CellPos, Format, RowFile};
-use kilat_core::search::{self, FileMatches};
+use kilat_core::search::{self, FileMatches, Replacer, SearchOption};
 use kilat_core::syntax::Lang;
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, Read};
 use std::ops::Range;
@@ -38,15 +47,20 @@ use windows::Win32::UI::Input::KeyboardAndMouse::*;
 const MAX_EDITABLE: u64 = 128 << 20;
 /// Smaller files load at once, larger ones in the background.
 const LOAD_NOW: u64 = 2 << 20;
+/// The shortest thumb of a scroll bar.
+pub const MIN_THUMB: f32 = 28.0;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Cmd {
     NewFile,
     OpenFile,
     OpenFolder,
+    OpenRecent,
     Save,
     SaveAs,
     CloseTab,
+    CloseOthers,
+    CloseAll,
     ReopenTab,
     NextTab,
     PreviousTab,
@@ -59,6 +73,9 @@ pub enum Cmd {
     FindNext,
     FindPrevious,
     ProjectSearch,
+    ProjectReplace,
+    NextResult,
+    PreviousResult,
     ShowFiles,
     ShowChanges,
     ToggleSidebar,
@@ -70,12 +87,25 @@ pub enum Cmd {
     ShowDiff,
     ToggleComment,
     SelectNext,
+    SelectAllOccurrences,
+    SelectLine,
     CaretAbove,
     CaretBelow,
     MoveLineUp,
     MoveLineDown,
     Duplicate,
+    DuplicateAbove,
     DeleteLine,
+    JoinLines,
+    SortLines,
+    TrimSpaces,
+    UpperCase,
+    LowerCase,
+    GoToBracket,
+    ChangeLanguage,
+    ChangeEol,
+    ChangeEncoding,
+    ChangeIndent,
     Undo,
     Redo,
     Cut,
@@ -89,6 +119,12 @@ pub enum Cmd {
     ZoomReset,
     OpenAsText,
     ShowInExplorer,
+    CopyPath,
+    CopyRelativePath,
+    OpenSettings,
+    CheckForUpdate,
+    /// Offers the new version that is known already.
+    Update,
     Quit,
 }
 
@@ -97,15 +133,21 @@ pub const COMMANDS: &[(Cmd, &str, &str)] = &[
     (Cmd::QuickOpen, "Go to file", "Ctrl+P"),
     (Cmd::Commands, "Show all commands", "Ctrl+Shift+P"),
     (Cmd::OpenFolder, "Open folder", "Ctrl+K"),
+    (Cmd::OpenRecent, "Open recent folder", "Ctrl+R"),
     (Cmd::OpenFile, "Open file", "Ctrl+O"),
     (Cmd::NewFile, "New file", "Ctrl+N"),
     (Cmd::Save, "Save", "Ctrl+S"),
     (Cmd::SaveAs, "Save as", "Ctrl+Shift+S"),
     (Cmd::CloseTab, "Close tab", "Ctrl+W"),
+    (Cmd::CloseOthers, "Close other tabs", ""),
+    (Cmd::CloseAll, "Close all tabs", ""),
     (Cmd::ReopenTab, "Reopen closed tab", "Ctrl+Shift+T"),
     (Cmd::NextTab, "Next tab", "Ctrl+Tab"),
     (Cmd::PreviousTab, "Previous tab", "Ctrl+Shift+Tab"),
     (Cmd::ProjectSearch, "Search in project", "Ctrl+Shift+F"),
+    (Cmd::ProjectReplace, "Replace in project", "Ctrl+Shift+H"),
+    (Cmd::NextResult, "Next search result", "F4"),
+    (Cmd::PreviousResult, "Previous search result", "Shift+F4"),
     (Cmd::Find, "Find", "Ctrl+F"),
     (Cmd::Replace, "Replace", "Ctrl+H"),
     (Cmd::FindNext, "Find next", "F3"),
@@ -113,6 +155,7 @@ pub const COMMANDS: &[(Cmd, &str, &str)] = &[
     (Cmd::GoToDefinition, "Go to definition", "F12"),
     (Cmd::GoToSymbol, "Go to symbol in file", "Ctrl+Shift+O"),
     (Cmd::GoToLine, "Go to line", "Ctrl+G"),
+    (Cmd::GoToBracket, "Go to matching bracket", "Ctrl+Shift+\\"),
     (Cmd::Back, "Go back", "Alt+Left"),
     (Cmd::Forward, "Go forward", "Alt+Right"),
     (Cmd::ShowDiff, "Show changes of this file", "Alt+D"),
@@ -123,12 +166,24 @@ pub const COMMANDS: &[(Cmd, &str, &str)] = &[
     (Cmd::ToggleSidebar, "Show or hide the side bar", "Ctrl+B"),
     (Cmd::ToggleComment, "Toggle comment", "Ctrl+/"),
     (Cmd::SelectNext, "Select next occurrence", "Ctrl+D"),
+    (
+        Cmd::SelectAllOccurrences,
+        "Select all occurrences",
+        "Ctrl+Shift+L",
+    ),
+    (Cmd::SelectLine, "Select line", "Ctrl+L"),
     (Cmd::CaretAbove, "Add caret above", "Ctrl+Alt+Up"),
     (Cmd::CaretBelow, "Add caret below", "Ctrl+Alt+Down"),
     (Cmd::MoveLineUp, "Move line up", "Alt+Up"),
     (Cmd::MoveLineDown, "Move line down", "Alt+Down"),
     (Cmd::Duplicate, "Duplicate line", "Ctrl+Shift+D"),
+    (Cmd::DuplicateAbove, "Duplicate line above", "Shift+Alt+Up"),
     (Cmd::DeleteLine, "Delete line", "Ctrl+Shift+K"),
+    (Cmd::JoinLines, "Join lines", "Ctrl+J"),
+    (Cmd::SortLines, "Sort lines", ""),
+    (Cmd::TrimSpaces, "Remove spaces at line ends", ""),
+    (Cmd::UpperCase, "Change to upper case", ""),
+    (Cmd::LowerCase, "Change to lower case", ""),
     (Cmd::Undo, "Undo", "Ctrl+Z"),
     (Cmd::Redo, "Redo", "Ctrl+Y"),
     (Cmd::Cut, "Cut", "Ctrl+X"),
@@ -136,12 +191,20 @@ pub const COMMANDS: &[(Cmd, &str, &str)] = &[
     (Cmd::Paste, "Paste", "Ctrl+V"),
     (Cmd::SelectAll, "Select all", "Ctrl+A"),
     (Cmd::ToggleWrap, "Wrap long lines", "Alt+Z"),
+    (Cmd::ChangeLanguage, "Change language", ""),
+    (Cmd::ChangeEol, "Change line endings", ""),
+    (Cmd::ChangeEncoding, "Change encoding", ""),
+    (Cmd::ChangeIndent, "Change indentation", ""),
     (Cmd::ToggleTheme, "Switch between light and dark", ""),
     (Cmd::ZoomIn, "Larger text", "Ctrl+="),
     (Cmd::ZoomOut, "Smaller text", "Ctrl+-"),
     (Cmd::ZoomReset, "Normal text size", "Ctrl+0"),
     (Cmd::OpenAsText, "Open this table as text", ""),
     (Cmd::ShowInExplorer, "Show in Explorer", ""),
+    (Cmd::CopyPath, "Copy path", ""),
+    (Cmd::CopyRelativePath, "Copy relative path", ""),
+    (Cmd::OpenSettings, "Open settings", ""),
+    (Cmd::CheckForUpdate, "Check for a new version", ""),
     (Cmd::Quit, "Quit", "Alt+F4"),
 ];
 
@@ -152,6 +215,7 @@ fn shortcut(key: VIRTUAL_KEY, mods: Mods) -> Option<Cmd> {
         (true, false, false, VK_P) => Cmd::QuickOpen,
         (true, true, false, VK_P) | (false, false, false, VK_F1) => Cmd::Commands,
         (true, false, false, VK_K) => Cmd::OpenFolder,
+        (true, false, false, VK_R) => Cmd::OpenRecent,
         (true, false, false, VK_O) => Cmd::OpenFile,
         (true, false, false, VK_N) => Cmd::NewFile,
         (true, false, false, VK_S) => Cmd::Save,
@@ -161,6 +225,9 @@ fn shortcut(key: VIRTUAL_KEY, mods: Mods) -> Option<Cmd> {
         (true, false, false, VK_TAB | VK_NEXT) => Cmd::NextTab,
         (true, true, false, VK_TAB) | (true, false, false, VK_PRIOR) => Cmd::PreviousTab,
         (true, true, false, VK_F) => Cmd::ProjectSearch,
+        (true, true, false, VK_H) => Cmd::ProjectReplace,
+        (false, false, false, VK_F4) => Cmd::NextResult,
+        (false, true, false, VK_F4) => Cmd::PreviousResult,
         (true, false, false, VK_F) => Cmd::Find,
         (true, false, false, VK_H) => Cmd::Replace,
         (false, false, false, VK_F3) => Cmd::FindNext,
@@ -168,6 +235,7 @@ fn shortcut(key: VIRTUAL_KEY, mods: Mods) -> Option<Cmd> {
         (false, false, false, VK_F12) => Cmd::GoToDefinition,
         (true, true, false, VK_O) => Cmd::GoToSymbol,
         (true, false, false, VK_G) => Cmd::GoToLine,
+        (true, true, false, VK_OEM_5) => Cmd::GoToBracket,
         (false, false, true, VK_LEFT) => Cmd::Back,
         (false, false, true, VK_RIGHT) => Cmd::Forward,
         (false, false, true, VK_D) => Cmd::ShowDiff,
@@ -178,11 +246,15 @@ fn shortcut(key: VIRTUAL_KEY, mods: Mods) -> Option<Cmd> {
         (true, false, false, VK_B) => Cmd::ToggleSidebar,
         (true, false, false, VK_OEM_2) => Cmd::ToggleComment,
         (true, false, false, VK_D) => Cmd::SelectNext,
+        (true, true, false, VK_L) => Cmd::SelectAllOccurrences,
+        (true, false, false, VK_L) => Cmd::SelectLine,
         (true, false, true, VK_UP) => Cmd::CaretAbove,
         (true, false, true, VK_DOWN) => Cmd::CaretBelow,
         (false, false, true, VK_UP) => Cmd::MoveLineUp,
         (false, false, true, VK_DOWN) => Cmd::MoveLineDown,
-        (true, true, false, VK_D) => Cmd::Duplicate,
+        (true, true, false, VK_D) | (false, true, true, VK_DOWN) => Cmd::Duplicate,
+        (false, true, true, VK_UP) => Cmd::DuplicateAbove,
+        (true, false, false, VK_J) => Cmd::JoinLines,
         (true, true, false, VK_K) => Cmd::DeleteLine,
         (true, false, false, VK_Z) => Cmd::Undo,
         (true, false, false, VK_Y) | (true, true, false, VK_Z) => Cmd::Redo,
@@ -203,13 +275,6 @@ pub enum ScrollId {
     View,
     Sidebar,
     Palette,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum SearchOption {
-    Case,
-    Word,
-    Regex,
 }
 
 /// What a click does. Views register these while they draw.
@@ -237,6 +302,25 @@ pub enum Action {
     ReplaceOne,
     ReplaceAll,
     CloseFind,
+    ToggleReplace,
+    FindInSelection,
+    ToggleSearchReplace,
+    ReplaceInProject,
+    MenuRow(usize),
+    CloseMenu,
+    OpenFolder(PathBuf),
+    Open(PathBuf),
+    Show(PathBuf),
+    /// The flag is for the path from the open folder.
+    CopyPath(PathBuf, bool),
+    /// The path is the file to change, or the folder for something new.
+    File(FileOp, PathBuf),
+    SetLang(Lang),
+    SetEol(&'static str),
+    SetEncoding(&'static Encoding, bool),
+    ReadAs(&'static Encoding),
+    SetIndent(&'static str),
+    SetTabWidth(usize),
     Scrollbar(ScrollId, bool),
     Sheet(usize),
     /// Shows the names of other sheets: 1 to the right, -1 to the left.
@@ -248,7 +332,11 @@ pub enum Action {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Focus {
     View,
+    /// The rows of the side bar.
+    Sidebar,
     Search,
+    SearchReplace,
+    SearchFiles,
     Find,
     Replace,
 }
@@ -261,6 +349,11 @@ pub enum ModalAction {
     DiscardAndClose(u64),
     Save(u64, SaveRequest),
     Reload(u64),
+    Delete,
+    ReplaceInProject,
+    Update,
+    ShowRelease,
+    Restart,
 }
 
 /// How to save, with what the user already said yes to.
@@ -325,6 +418,13 @@ impl Tab {
         }
     }
 
+    /// Shows the newest version of its file, because nothing here would be lost.
+    fn follows_disk(&self) -> bool {
+        let is_busy = matches!(&self.view, View::Grid(g) if g.is_saving());
+
+        !self.is_diff && !is_busy && !matches!(self.view, View::Waiting | View::Loading) && !self.is_dirty()
+    }
+
     /// Goes to the place that was asked for before the file was loaded.
     fn arrive(&mut self) {
         match &mut self.view {
@@ -383,6 +483,13 @@ pub enum Msg {
     Rows,
     GridFound(u64, Arc<AtomicBool>, io::Result<Option<CellPos>>),
     Diff(u64, Result<Box<DiffView>, String>),
+    Tree(PathBuf, u64, Vec<TreeRow>),
+    Stamps(HashMap<PathBuf, Stamp>),
+    Replaced(tree::Replaced),
+    Deleted(PathBuf, Result<()>),
+    /// The flag tells that the user asked for it.
+    Latest(bool, Result<Release>),
+    Installed(Release, Result<PathBuf>),
     Open(Vec<PathBuf>),
 }
 
@@ -417,6 +524,9 @@ pub struct App {
     pub sidebar: Sidebar,
     pub palette: Option<Palette>,
     pub modal: Option<Modal>,
+    pub menu: Option<Menu>,
+    /// What the open question wants to delete.
+    deleting: Option<PathBuf>,
     pub find: Option<FindBar>,
     pub focus: Focus,
     files: Arc<Vec<String>>,
@@ -431,7 +541,15 @@ pub struct App {
     drag: Option<Drag>,
     /// The rect of the hovered thing, to redraw only when it changes.
     hovered: Option<Rect>,
+    /// The mouse rests on something, so its tip shows.
+    tip_on: bool,
     pub toast: Option<(String, Instant)>,
+    /// The new version that waits for a yes.
+    release: Option<Release>,
+    /// The new program, when an update is in place.
+    pub restart: Option<PathBuf>,
+    /// The window closes only to start the new version.
+    pub restarts: bool,
     quitting: bool,
     /// Tabs that close as soon as they are saved.
     closing: Vec<u64>,
@@ -611,6 +729,7 @@ impl App {
             caret_on: true,
             focused: true,
             caret_rect: Rect::default(),
+            tip: None,
             animating: false,
             now: Instant::now(),
         };
@@ -630,6 +749,8 @@ impl App {
             root: None,
             palette: None,
             modal: None,
+            menu: None,
+            deleting: None,
             find: None,
             focus: Focus::View,
             files: Arc::default(),
@@ -643,7 +764,11 @@ impl App {
             forward: Vec::new(),
             drag: None,
             hovered: None,
+            tip_on: false,
             toast: None,
+            release: None,
+            restart: None,
+            restarts: false,
             quitting: false,
             closing: Vec::new(),
             find_later: None,
@@ -730,6 +855,19 @@ impl App {
         self.redraw();
     }
 
+    /// Opens a path from the command line, which may end with a line and a column.
+    pub fn open_argument(&mut self, path: &Path) {
+        if !path.exists()
+            && let Some((name, Some((line, column)))) = path.to_str().map(search::split_place)
+            && Path::new(name).is_file()
+        {
+            self.open(Path::new(name), Some((line - 1, column - 1..column - 1)));
+            return;
+        }
+
+        self.open(path, None);
+    }
+
     /// Opens a file, or shows its tab when it is already open. `go_to` is a line and the bytes in it.
     pub fn open(&mut self, path: &Path, go_to: Option<(usize, Range<usize>)>) {
         if path.is_dir() {
@@ -807,7 +945,7 @@ impl App {
     }
 
     fn loaded(&mut self, id: u64, result: Result<(Loaded, Option<Stamp>)>) {
-        let wrap_all = self.settings.wrap;
+        let (wrap_all, tab_width) = (self.settings.wrap, self.settings.tab_width);
         let proxy = self.proxy.clone();
         let Some(tab) = self.tab_by_id(id) else {
             return;
@@ -828,7 +966,9 @@ impl App {
         match result {
             Ok(Loaded::Text(buffer, lang)) => {
                 let wrap = wrap_all || matches!(lang, Lang::Markdown | Lang::Plain);
-                tab.view = View::Editor(Box::new(Editor::new(*buffer, lang, wrap)));
+                let mut editor = Editor::new(*buffer, lang, wrap);
+                editor.buffer.tab_width = tab_width;
+                tab.view = View::Editor(Box::new(editor));
                 tab.base_wanted = true;
             }
             Ok(Loaded::Rows(rows)) => {
@@ -1019,6 +1159,43 @@ impl App {
     }
 
     fn remove_tab(&mut self, index: usize) {
+        self.take_out(index);
+        let next = if index < self.active {
+            self.active - 1
+        } else {
+            self.active
+        };
+        self.select_tab(next);
+    }
+
+    /// Closes many tabs, but not those with something to save.
+    fn close_tabs(&mut self, which: impl Fn(&Tab) -> bool) {
+        let active = self.tab().map(|t| t.id);
+        let mut stay = false;
+
+        for index in (0..self.tabs.len()).rev() {
+            let tab = &self.tabs[index];
+
+            if !which(tab) {
+                continue;
+            }
+
+            if tab.is_dirty() || matches!(&tab.view, View::Grid(g) if g.is_saving()) {
+                stay = true;
+            } else {
+                self.take_out(index);
+            }
+        }
+
+        let index = self.tabs.iter().position(|t| Some(t.id) == active);
+        self.select_tab(index.unwrap_or(self.active));
+
+        if stay {
+            self.say("Files with unsaved changes stay open.");
+        }
+    }
+
+    fn take_out(&mut self, index: usize) {
         let tab = self.tabs.remove(index);
         tab.load.store(true, Ordering::Relaxed);
 
@@ -1035,13 +1212,6 @@ impl App {
         if self.tabs.is_empty() {
             self.find = None;
         }
-
-        let next = if index < self.active {
-            self.active - 1
-        } else {
-            self.active
-        };
-        self.select_tab(next.min(self.tabs.len().saturating_sub(1)));
     }
 
     fn ask(&mut self, title: &str, text: &str, buttons: Vec<(&'static str, ModalAction)>) {
@@ -1067,6 +1237,7 @@ impl App {
     fn stay_open(&mut self) {
         self.closing.clear();
         self.quitting = false;
+        self.restarts = false;
     }
 
     /// Saves a tab, or asks first when something would be lost. Ends in `saved`.
@@ -1235,6 +1406,7 @@ impl App {
         match result {
             Ok(stamp) => {
                 let lang = Lang::detect(&path, &self.first_line(index));
+                let is_settings = path == crate::settings::path();
                 let tab = &mut self.tabs[index];
                 tab.disk = stamp;
                 tab.title = file_title(&path);
@@ -1253,8 +1425,11 @@ impl App {
                     self.window.set_title(Some(&self.tabs[index].title));
                 }
 
-                self.sidebar.refresh(self.root.as_deref());
-                self.refresh_status();
+                if is_settings {
+                    self.reload_settings();
+                }
+
+                self.disk_changed();
 
                 if self.closing.contains(&id) {
                     self.remove_tab(index);
@@ -1318,34 +1493,16 @@ impl App {
         }
     }
 
-    /// After a switch back to Kilat: files, folders and git may have changed.
-    pub fn check_disk(&mut self) {
-        for index in 0..self.tabs.len() {
-            let tab = &mut self.tabs[index];
-            tab.base_wanted = true;
-
-            let is_saving = matches!(&tab.view, View::Grid(g) if g.is_saving());
-
-            if tab.is_diff || is_saving || matches!(tab.view, View::Waiting | View::Loading) {
-                continue;
-            }
-
-            let Some(now) = tab.path.as_deref().and_then(Stamp::of) else {
-                continue;
-            };
-
-            if tab.disk != Some(now) && !tab.is_dirty() {
-                self.reload(index);
-            }
+    pub fn open_folder(&mut self, path: &Path) {
+        if !path.is_dir() {
+            self.settings.recent.retain(|f| f != path);
+            self.say("This folder does not exist any more.");
+            return;
         }
 
-        self.sidebar.refresh(self.root.as_deref());
-        self.refresh_status();
-        self.redraw();
-    }
-
-    pub fn open_folder(&mut self, path: &Path) {
         self.root = Some(path.to_owned());
+        self.settings.remember_folder(path);
+        self.sidebar.set_status(None);
         self.files = Arc::default();
         self.status = None;
         self.definition_cancel.store(true, Ordering::Relaxed);
@@ -1376,7 +1533,6 @@ impl App {
 
     // ---- Messages
 
-    /// Handles finished background work.
     /// Handles what the background work sent. False when there was nothing.
     pub fn receive(&mut self) -> bool {
         let mut any = false;
@@ -1406,7 +1562,10 @@ impl App {
                     }
                 }
             }
-            Msg::Found(job, matches) => self.sidebar.add_found(job, matches),
+            Msg::Found(job, matches) => {
+                self.sidebar.add_found(job, matches);
+                self.ui.hits.clear();
+            }
             Msg::SearchDone(job, error) => {
                 self.sidebar.search_done(job, error);
                 // The rows moved, so a click means nothing before they are drawn again.
@@ -1416,6 +1575,7 @@ impl App {
                 self.status_running = false;
 
                 if self.root.as_ref() == Some(&folder) {
+                    self.sidebar.set_status(status.as_ref());
                     self.status = status;
                     self.look_for_renames();
                 }
@@ -1498,9 +1658,15 @@ impl App {
                     };
                 }
             }
+            Msg::Tree(root, job, rows) => self.tree_read(&root, job, rows),
+            Msg::Stamps(stamps) => self.compare_stamps(&stamps),
+            Msg::Replaced(done) => self.replaced(done),
+            Msg::Deleted(path, result) => self.deleted(&path, result),
+            Msg::Latest(by_user, result) => self.latest_known(by_user, result),
+            Msg::Installed(release, result) => self.installed(release, result),
             Msg::Open(paths) => {
                 for path in paths {
-                    self.open(&path, None);
+                    self.open_argument(&path);
                 }
 
                 self.window.bring_to_front();
@@ -1668,7 +1834,7 @@ impl App {
                 Palette::symbols(editor.lang(), &editor.buffer.text())
             }
             PaletteKind::Line => Palette::line(),
-            PaletteKind::Definitions => return,
+            PaletteKind::Definitions | PaletteKind::Choice | PaletteKind::Name => return,
         };
         self.palette = Some(palette);
         self.redraw();
@@ -1703,7 +1869,12 @@ impl App {
                 if let (Some(root), Some(file)) = (self.root.clone(), palette.file(index)) {
                     let mut path = root;
                     path.extend(file.split('/'));
-                    self.jump_if_file(&path);
+                    let place = search::split_place(&palette.input.text).1;
+                    self.remember_place();
+                    self.open(
+                        &path,
+                        place.map(|(line, column)| (line - 1, column - 1..column - 1)),
+                    );
                 }
             }
             PaletteKind::Commands => {
@@ -1724,24 +1895,28 @@ impl App {
                 }
             }
             PaletteKind::Line => {
-                let line = palette.input.text.trim().parse::<usize>().unwrap_or(0);
-
-                if line == 0 {
+                let text = format!(":{}", palette.input.text.trim());
+                let Some((line, column)) = search::split_place(&text).1 else {
                     return;
-                }
+                };
 
                 match self.tabs.get_mut(self.active).map(|t| &mut t.view) {
-                    Some(View::Editor(editor)) => editor.go_to(line - 1, 0),
+                    Some(View::Editor(editor)) => editor.go_to(line - 1, column - 1),
                     Some(View::Grid(grid)) => grid.select(line as u64 - 1, 0),
                     _ => {}
                 }
             }
+            PaletteKind::Choice => {
+                if let Some(action) = palette.choice(index) {
+                    self.act(action);
+                }
+            }
+            PaletteKind::Name => {
+                if let Some((op, path)) = palette.name_for {
+                    self.finish_file_op(op, &path, &palette.input.text);
+                }
+            }
         }
-    }
-
-    fn jump_if_file(&mut self, path: &Path) {
-        self.remember_place();
-        self.open(path, None);
     }
 
     pub fn start_search(&mut self) {
@@ -1762,6 +1937,16 @@ impl App {
             });
             proxy.send(Msg::SearchDone(job, result.err()));
         });
+    }
+
+    fn next_result(&mut self, forward: bool) {
+        match self.sidebar.next_match(forward) {
+            Some(row) => {
+                self.settings.sidebar = true;
+                self.sidebar_row(row);
+            }
+            None => self.say("Search in the project first (Ctrl+Shift+F)."),
+        }
     }
 
     /// `old` is the name of the file in the last commit when it is another one.
@@ -1807,7 +1992,9 @@ impl App {
 
         match cmd {
             Cmd::NewFile => {
-                let editor = Editor::new(Buffer::new("", Lang::Plain), Lang::Plain, true);
+                let mut buffer = Buffer::new("", Lang::Plain);
+                buffer.tab_width = self.settings.tab_width;
+                let editor = Editor::new(buffer, Lang::Plain, true);
                 let tab = self.new_tab(None, "Untitled".into(), View::Editor(Box::new(editor)));
                 self.add_tab(tab);
             }
@@ -1821,6 +2008,7 @@ impl App {
                     self.open_folder(&path);
                 }
             }
+            Cmd::OpenRecent => self.choose_recent(),
             Cmd::Save => {
                 self.save_tab(self.active, SaveRequest::default());
             }
@@ -1832,6 +2020,11 @@ impl App {
                 self.save_tab(self.active, request);
             }
             Cmd::CloseTab => self.close_tab(self.active),
+            Cmd::CloseOthers => {
+                let keep = self.tab().map(|t| t.id);
+                self.close_tabs(|t| Some(t.id) != keep);
+            }
+            Cmd::CloseAll => self.close_tabs(|_| true),
             Cmd::ReopenTab => {
                 if let Some(path) = self.closed.pop() {
                     self.open(&path, None);
@@ -1852,9 +2045,10 @@ impl App {
             Cmd::GoToSymbol => self.show_palette(PaletteKind::Symbols),
             Cmd::Find | Cmd::Replace => self.show_find(cmd == Cmd::Replace),
             Cmd::FindNext | Cmd::FindPrevious => self.find_next(cmd == Cmd::FindNext, false),
-            Cmd::ProjectSearch => {
+            Cmd::ProjectSearch | Cmd::ProjectReplace => {
                 let selected = self.selected_text();
                 self.settings.sidebar = true;
+                self.sidebar.show_replace |= cmd == Cmd::ProjectReplace;
                 self.sidebar.show_search(selected.as_deref());
                 self.focus = Focus::Search;
 
@@ -1862,6 +2056,7 @@ impl App {
                     self.start_search();
                 }
             }
+            Cmd::NextResult | Cmd::PreviousResult => self.next_result(cmd == Cmd::NextResult),
             Cmd::ShowFiles => self.show_sidebar(SidebarMode::Files),
             Cmd::ShowChanges => {
                 self.refresh_status();
@@ -1914,6 +2109,17 @@ impl App {
                     self.window.show_in_explorer(&path);
                 }
             }
+            Cmd::CopyPath | Cmd::CopyRelativePath => {
+                if let Some(path) = self.tab().and_then(|t| t.path.clone()) {
+                    self.copy_path(&path, cmd == Cmd::CopyRelativePath);
+                }
+            }
+            Cmd::ChangeLanguage | Cmd::ChangeEol | Cmd::ChangeEncoding | Cmd::ChangeIndent => {
+                self.choose_for_file(cmd);
+            }
+            Cmd::OpenSettings => self.open_settings(),
+            Cmd::CheckForUpdate => self.check_for_update(true),
+            Cmd::Update => self.offer_update(),
             Cmd::Quit => self.try_quit(),
             _ => self.run_in_view(cmd),
         }
@@ -1924,9 +2130,15 @@ impl App {
 
     /// Typed text must never go into a search field that is not on the screen.
     fn leave_hidden_search(&mut self) {
-        let shown = self.settings.sidebar && self.sidebar.mode == SidebarMode::Search;
+        let shown = match self.focus {
+            Focus::Search | Focus::SearchReplace | Focus::SearchFiles => {
+                self.settings.sidebar && self.sidebar.mode == SidebarMode::Search
+            }
+            Focus::Sidebar => self.settings.sidebar,
+            _ => true,
+        };
 
-        if self.focus == Focus::Search && !shown {
+        if !shown {
             self.focus = Focus::View;
         }
     }
@@ -1936,6 +2148,7 @@ impl App {
         let shown = self.settings.sidebar && self.sidebar.mode == mode;
         self.settings.sidebar = !shown;
         self.sidebar.mode = mode;
+        self.focus = if shown { Focus::View } else { Focus::Sidebar };
     }
 
     pub fn apply_theme(&mut self) {
@@ -2044,7 +2257,16 @@ impl App {
             Cmd::CaretBelow => editor.add_caret(ui, true),
             Cmd::MoveLineUp => buffer.move_lines(false),
             Cmd::MoveLineDown => buffer.move_lines(true),
-            Cmd::Duplicate => buffer.duplicate(),
+            Cmd::Duplicate => buffer.duplicate(false),
+            Cmd::DuplicateAbove => buffer.duplicate(true),
+            Cmd::SelectAllOccurrences => buffer.select_all_occurrences(),
+            Cmd::SelectLine => buffer.select_lines(),
+            Cmd::JoinLines => buffer.join_lines(),
+            Cmd::SortLines => buffer.sort_lines(),
+            Cmd::TrimSpaces => buffer.trim_trailing_spaces(),
+            Cmd::UpperCase => buffer.change_text(str::to_uppercase),
+            Cmd::LowerCase => buffer.change_text(str::to_lowercase),
+            Cmd::GoToBracket => buffer.go_to_bracket(),
             Cmd::DeleteLine => buffer.delete_lines(),
             Cmd::Undo => {
                 buffer.undo();
@@ -2120,7 +2342,18 @@ impl App {
         }
 
         let selected = self.selected_text();
-        let is_editor = self.editor().is_some();
+        let mut is_editor = false;
+
+        if let Some(editor) = self.editor() {
+            is_editor = true;
+            let range = editor.buffer.primary().range();
+
+            // Several selected lines are a place to search, not a text to find.
+            if editor.buffer.line_of(range.start) != editor.buffer.line_of(range.end) {
+                editor.set_scope(Some(range));
+            }
+        }
+
         let bar = self.find.get_or_insert_default();
         bar.show_replace = replace && is_editor;
 
@@ -2147,6 +2380,7 @@ impl App {
         for tab in &mut self.tabs {
             if let View::Editor(editor) = &mut tab.view {
                 editor.update_found(None);
+                editor.scope = None;
             }
         }
     }
@@ -2226,19 +2460,21 @@ impl App {
         };
 
         editor.update_found(Some(&pattern));
-        let Some(count) = editor.replace(&pattern, &with, expand, all) else {
+        let replacer = Replacer {
+            pattern: pattern.clone(),
+            with,
+            expand,
+        };
+        let Some(done) = editor.replace(&replacer, all) else {
             self.say("Nothing was replaced. The text would become too large.");
             return;
         };
         editor.update_found(Some(&pattern));
 
         if all {
-            self.say(&format!(
-                "Replaced {count} {}.",
-                if count == 1 { "match" } else { "matches" }
-            ));
+            self.say(&format!("Replaced {}.", count(done, "match", "matches")));
         } else if let Some(editor) = self.editor() {
-            editor.find_next(true, count > 0);
+            editor.find_next(true, done > 0);
         }
     }
 
@@ -2257,7 +2493,18 @@ impl App {
         let find = |app: &Self, id| app.tabs.iter().position(|t| t.id == id);
 
         match action {
-            ModalAction::Cancel => self.stay_open(),
+            ModalAction::Cancel => {
+                self.deleting = None;
+                self.stay_open();
+            }
+            ModalAction::Delete => self.delete(),
+            ModalAction::ReplaceInProject => self.replace_in_project(),
+            ModalAction::Update => self.install_update(),
+            ModalAction::ShowRelease => self.window.open_link(crate::update::PAGE),
+            ModalAction::Restart => {
+                self.restarts = true;
+                self.try_quit();
+            }
             ModalAction::Dismiss => {}
             ModalAction::SaveAndClose(id) => {
                 self.close_when_saved(id);
@@ -2385,6 +2632,9 @@ impl App {
 
         match self.focus {
             Focus::Search => Some(&mut self.sidebar.query),
+            Focus::SearchReplace => Some(&mut self.sidebar.replace),
+            Focus::SearchFiles => Some(&mut self.sidebar.filter),
+            Focus::Sidebar => None,
             Focus::Find => self.find.as_mut().map(|f| &mut f.query),
             Focus::Replace => self.find.as_mut().map(|f| &mut f.replace),
             Focus::View => match self.tabs.get_mut(self.active).map(|t| &mut t.view) {
@@ -2397,7 +2647,7 @@ impl App {
     fn input_changed(&mut self) {
         if let Some(palette) = &mut self.palette {
             palette.update();
-        } else if self.focus == Focus::Search {
+        } else if matches!(self.focus, Focus::Search | Focus::SearchFiles) {
             self.start_search();
         } else if self.focus == Focus::Find {
             self.update_find();
@@ -2441,6 +2691,11 @@ impl App {
             return true;
         }
 
+        if self.menu.is_some() {
+            self.menu_open_key(key);
+            return true;
+        }
+
         if self.palette.is_some() && self.palette_key(key) {
             return true;
         }
@@ -2455,11 +2710,42 @@ impl App {
             self.definition_cancel.store(true, Ordering::Relaxed);
         }
 
+        if mods.ctrl && !mods.shift && !mods.alt && (VK_1.0..=VK_9.0).contains(&key.0) {
+            self.palette = None;
+            // As in a browser, 9 is the last tab.
+            let index = if key == VK_9 {
+                usize::MAX
+            } else {
+                (key.0 - VK_1.0) as usize
+            };
+
+            if index == usize::MAX || index < self.tabs.len() {
+                self.select_tab(index);
+            }
+
+            return true;
+        }
+
+        if mods.alt && !mods.ctrl && !mods.shift && self.option_key(key) {
+            return true;
+        }
+
+        let is_menu_key = key == VK_APPS || (key == VK_F10 && mods.shift);
+
+        if is_menu_key && self.focused_input().is_none() {
+            self.menu_key();
+            return true;
+        }
+
         if let Some(cmd) = shortcut(key, mods) {
             // Undo and the other editing keys never reach the text behind an open palette.
             let own = matches!(cmd, Cmd::Copy | Cmd::Cut | Cmd::Paste | Cmd::SelectAll);
 
-            if self.focused_input().is_some() && !own && Self::is_view_command(cmd) {
+            let in_rows = self.focus == Focus::Sidebar && self.palette.is_none();
+
+            if Self::is_view_command(cmd) && !own && self.focused_input().is_some()
+                || in_rows && (own || Self::is_view_command(cmd))
+            {
                 return true;
             }
 
@@ -2480,7 +2766,106 @@ impl App {
             return self.input_key(key, mods);
         }
 
+        if self.focus == Focus::Sidebar {
+            return self.sidebar_key(key);
+        }
+
         self.view_key(key, mods)
+    }
+
+    /// The switches of the search that has the focus.
+    fn option_key(&mut self, key: VIRTUAL_KEY) -> bool {
+        let option = match key {
+            VK_C => SearchOption::Case,
+            VK_W => SearchOption::Word,
+            VK_R => SearchOption::Regex,
+            VK_L if self.find.is_some() => {
+                self.act(Action::FindInSelection);
+                return true;
+            }
+            _ => return false,
+        };
+
+        match self.focus {
+            Focus::Find | Focus::Replace => self.act(Action::FindOption(option)),
+            Focus::Search | Focus::SearchReplace | Focus::SearchFiles => {
+                self.act(Action::SearchOption(option));
+            }
+            _ => return false,
+        }
+
+        true
+    }
+
+    fn menu_open_key(&mut self, key: VIRTUAL_KEY) {
+        let Some(menu) = &mut self.menu else {
+            return;
+        };
+
+        match key {
+            VK_UP => menu.step(-1),
+            VK_DOWN => menu.step(1),
+            VK_RETURN => {
+                if let Some(row) = menu.selected {
+                    self.act(Action::MenuRow(row));
+                }
+            }
+            VK_SHIFT | VK_CONTROL | VK_MENU | VK_F10 => {}
+            _ => self.menu = None,
+        }
+
+        self.redraw();
+    }
+
+    /// A key for the rows of the side bar.
+    fn sidebar_key(&mut self, key: VIRTUAL_KEY) -> bool {
+        const PAGE: isize = 20;
+        let row = self.sidebar.current();
+
+        match key {
+            VK_UP => {
+                if !self.sidebar.step(-1) && self.sidebar.mode == SidebarMode::Search {
+                    self.focus = Focus::Search;
+                }
+            }
+            VK_DOWN => {
+                self.sidebar.step(1);
+            }
+            VK_PRIOR => {
+                self.sidebar.step(-PAGE);
+            }
+            VK_NEXT => {
+                self.sidebar.step(PAGE);
+            }
+            VK_HOME => {
+                self.sidebar.step(isize::MIN);
+            }
+            VK_END => {
+                self.sidebar.step(isize::MAX);
+            }
+            VK_LEFT | VK_RIGHT => self.sidebar.arrow(key == VK_RIGHT),
+            VK_RETURN => {
+                if let Some(row) = row {
+                    self.sidebar_row(row);
+                }
+            }
+            VK_F2 | VK_DELETE if self.sidebar.mode == SidebarMode::Files => {
+                let op = if key == VK_F2 {
+                    FileOp::Rename
+                } else {
+                    FileOp::Delete
+                };
+
+                if let Some((path, _)) = row.and_then(|r| self.sidebar.file_at(r)) {
+                    self.start_file_op(op, path);
+                }
+            }
+            _ => return false,
+        }
+
+        self.redraw();
+
+        true
     }
 
     fn is_view_command(cmd: Cmd) -> bool {
@@ -2491,10 +2876,15 @@ impl App {
             Undo | Redo
                 | ToggleComment
                 | SelectNext
+                | SelectAllOccurrences
+                | SelectLine
                 | MoveLineUp
                 | MoveLineDown
                 | Duplicate
+                | DuplicateAbove
                 | DeleteLine
+                | JoinLines
+                | GoToBracket
                 | CaretAbove
                 | CaretBelow
         )
@@ -2561,27 +2951,51 @@ impl App {
                 match self.focus {
                     Focus::Find => self.find_next(!mods.shift, false),
                     Focus::Replace => self.replace(mods.ctrl),
-                    Focus::Search => self.start_search(),
-                    Focus::View => {}
+                    Focus::Search | Focus::SearchFiles => self.start_search(),
+                    Focus::SearchReplace => self.ask_replace(),
+                    Focus::View | Focus::Sidebar => {}
                 }
 
                 self.redraw();
                 return true;
             }
             VK_TAB => {
-                if self.find.as_ref().is_some_and(|f| f.show_replace) {
-                    self.focus = if self.focus == Focus::Find {
-                        Focus::Replace
-                    } else {
-                        Focus::Find
-                    };
+                let fields: &[Focus] = match self.focus {
+                    Focus::Find | Focus::Replace if self.find.as_ref().is_some_and(|f| f.show_replace) => {
+                        &[Focus::Find, Focus::Replace]
+                    }
+                    Focus::Search | Focus::SearchReplace | Focus::SearchFiles => {
+                        if self.sidebar.show_replace {
+                            &[Focus::Search, Focus::SearchReplace, Focus::SearchFiles]
+                        } else {
+                            &[Focus::Search, Focus::SearchFiles]
+                        }
+                    }
+                    _ => &[],
+                };
+
+                if let Some(at) = fields.iter().position(|f| *f == self.focus)
+                    && self.palette.is_none()
+                {
+                    let step = if mods.shift { fields.len() - 1 } else { 1 };
+                    self.focus = fields[(at + step) % fields.len()];
                     self.redraw();
                 }
 
                 return true;
             }
-            VK_DOWN if self.focus == Focus::Search => {
-                self.focus = Focus::View;
+            VK_DOWN
+                if matches!(
+                    self.focus,
+                    Focus::Search | Focus::SearchReplace | Focus::SearchFiles
+                ) && self.palette.is_none() =>
+            {
+                self.focus = Focus::Sidebar;
+
+                if self.sidebar.current().is_none() {
+                    self.sidebar.step(1);
+                }
+
                 self.redraw();
                 return true;
             }
@@ -2664,6 +3078,10 @@ impl App {
             return;
         }
 
+        if self.focus == Focus::Sidebar || self.menu.is_some() {
+            return;
+        }
+
         match self.tabs.get_mut(self.active).map(|t| &mut t.view) {
             Some(View::Editor(editor)) => {
                 editor.buffer.type_text(text);
@@ -2737,7 +3155,7 @@ impl App {
                 let (id, vertical) = (*id, *vertical);
                 let delta = if vertical { y - from.1 } else { x - from.0 };
                 *from = (x, y);
-                let min = self.ui.px(28.0);
+                let min = self.ui.px(MIN_THUMB);
 
                 if let Some(scroll) = self.scroll(id) {
                     scroll.drag(vertical, delta, min);
@@ -2797,13 +3215,26 @@ impl App {
 
         if hovered != self.hovered || (old.0 < 0 && hovered.is_some()) {
             self.hovered = hovered;
+            self.tip_on = false;
+            self.window.set_tip_timer(true);
             self.redraw();
         }
+    }
+
+    pub fn show_tip(&mut self) {
+        self.tip_on = true;
+        self.redraw();
+    }
+
+    fn hide_tip(&mut self) {
+        self.tip_on = false;
+        self.window.set_tip_timer(false);
     }
 
     pub fn mouse_leave(&mut self) {
         self.ui.mouse = (-1, -1);
         self.hovered = None;
+        self.hide_tip();
         self.redraw();
     }
 
@@ -2839,6 +3270,8 @@ impl App {
         let input = match (&mut self.palette, focus) {
             (Some(palette), _) => &mut palette.input,
             (_, Focus::Search) => &mut self.sidebar.query,
+            (_, Focus::SearchReplace) => &mut self.sidebar.replace,
+            (_, Focus::SearchFiles) => &mut self.sidebar.filter,
             (_, Focus::Find | Focus::Replace) => {
                 let Some(bar) = &mut self.find else {
                     return;
@@ -2857,6 +3290,7 @@ impl App {
 
     pub fn mouse_down(&mut self, x: i32, y: i32, clicks: u32, mods: Mods) {
         self.ui.mouse = (x, y);
+        self.hide_tip();
         self.show_caret();
         self.definition_cancel.store(true, Ordering::Relaxed);
         let Some((rect, action)) = self.hit_at(x, y).map(|h| (h.rect, h.action.clone())) else {
@@ -2901,7 +3335,15 @@ impl App {
                 self.click_input(focus, rect, x, mods.shift);
                 self.drag = Some(Drag::Input(focus, rect));
             }
-            Action::Scrollbar(id, vertical) => self.drag = Some(Drag::Scrollbar(id, vertical, (x, y))),
+            Action::Scrollbar(id, vertical) => {
+                let min = self.ui.px(MIN_THUMB);
+
+                if let Some(scroll) = self.scroll(id) {
+                    scroll.press(vertical, (x, y), min);
+                }
+
+                self.drag = Some(Drag::Scrollbar(id, vertical, (x, y)));
+            }
             Action::SidebarResize => self.drag = Some(Drag::Sidebar),
             Action::ColumnResize(column) => self.drag = Some(Drag::Column(column, x)),
             Action::SelectTab(index) => {
@@ -2916,7 +3358,7 @@ impl App {
         self.redraw();
     }
 
-    fn act(&mut self, action: Action) {
+    pub fn act(&mut self, action: Action) {
         match action {
             Action::Cmd(cmd) => self.run(cmd),
             Action::CloseTab(index) => self.close_tab(index),
@@ -2924,17 +3366,21 @@ impl App {
                 self.sidebar.mode = mode;
                 self.leave_hidden_search();
             }
-            Action::SidebarRow(row) => self.sidebar_row(row),
+            Action::SidebarRow(row) => {
+                self.focus = Focus::Sidebar;
+                self.sidebar.set_current(row);
+                self.sidebar_row(row);
+            }
             Action::PaletteRow(row) => self.accept_palette(row),
             Action::ClosePalette => self.palette = None,
             Action::ModalButton(index) => self.modal_button(index),
             Action::SearchOption(option) => {
-                self.sidebar.toggle(option);
+                self.sidebar.options.toggle(option);
                 self.start_search();
             }
             Action::FindOption(option) => {
                 if let Some(bar) = &mut self.find {
-                    bar.toggle(option);
+                    bar.query_options.toggle(option);
                 }
 
                 self.update_find();
@@ -2942,6 +3388,68 @@ impl App {
             Action::ReplaceOne => self.replace(false),
             Action::ReplaceAll => self.replace(true),
             Action::CloseFind => self.close_find(),
+            Action::ToggleReplace => {
+                if let Some(bar) = &mut self.find {
+                    bar.show_replace = !bar.show_replace;
+                    self.focus = if bar.show_replace {
+                        Focus::Replace
+                    } else {
+                        Focus::Find
+                    };
+                }
+            }
+            Action::FindInSelection => {
+                if let Some(editor) = self.editor() {
+                    let range = editor.buffer.primary().range();
+                    let scope = Some(range).filter(|r| editor.scope.is_none() && !r.is_empty());
+                    editor.set_scope(scope);
+                }
+            }
+            Action::ToggleSearchReplace => {
+                self.sidebar.show_replace = !self.sidebar.show_replace;
+                self.focus = if self.sidebar.show_replace {
+                    Focus::SearchReplace
+                } else {
+                    Focus::Search
+                };
+            }
+            Action::ReplaceInProject => self.ask_replace(),
+            Action::MenuRow(row) => {
+                if let Some(action) = self.menu.take().and_then(|m| m.action(row)) {
+                    self.act(action);
+                }
+            }
+            Action::CloseMenu => self.menu = None,
+            Action::OpenFolder(path) => self.open_folder(&path),
+            Action::Open(path) => {
+                self.remember_place();
+                self.open(&path, None);
+            }
+            Action::Show(path) => self.window.show_in_explorer(&path),
+            Action::CopyPath(path, relative) => self.copy_path(&path, relative),
+            Action::File(op, path) => self.start_file_op(op, path),
+            Action::SetLang(lang) => {
+                if let Some(editor) = self.editor() {
+                    editor.set_lang(lang);
+                }
+            }
+            Action::SetEol(eol) => {
+                if let Some(editor) = self.editor() {
+                    editor.buffer.set_eol(eol);
+                }
+            }
+            Action::SetEncoding(encoding, bom) => {
+                if let Some(editor) = self.editor() {
+                    editor.buffer.set_encoding(encoding, bom);
+                }
+            }
+            Action::ReadAs(encoding) => self.read_as(encoding),
+            Action::SetIndent(indent) => {
+                if let Some(editor) = self.editor() {
+                    editor.buffer.set_indent(indent);
+                }
+            }
+            Action::SetTabWidth(width) => self.set_tab_width(width),
             Action::Sheet(sheet) => {
                 if let Some(id) = self.tab().map(|t| t.id) {
                     self.load_sheet(id, sheet);
@@ -2965,7 +3473,8 @@ impl App {
         match self.sidebar.mode {
             SidebarMode::Files => {
                 if let Some(path) = self.sidebar.click_file(row) {
-                    self.jump_if_file(&path);
+                    self.remember_place();
+                    self.open(&path, None);
                 }
             }
             SidebarMode::Search => {
@@ -3031,6 +3540,10 @@ impl App {
         }
     }
 
+    fn is_over_sidebar(&self, x: i32) -> bool {
+        self.settings.sidebar && x < self.ui.px(self.sidebar.width)
+    }
+
     /// `lines` is in wheel lines; `smooth` is false for touch pads, which send small steps themselves.
     pub fn wheel(&mut self, dx: f64, dy: f64, mods: Mods, smooth: bool) {
         if mods.ctrl && self.palette.is_none() {
@@ -3049,7 +3562,8 @@ impl App {
             return;
         }
 
-        let over_sidebar = self.settings.sidebar && x < self.ui.px(self.sidebar.width);
+        self.menu = None;
+        let over_sidebar = self.is_over_sidebar(x);
         let id = if self.palette.is_some() {
             ScrollId::Palette
         } else if over_sidebar {
@@ -3104,7 +3618,8 @@ impl App {
         self.ui.canvas.set_clip(clip);
         self.ui.hits.clear();
         self.ui.animating = false;
-        self.ui.hover = self.palette.is_none() && self.modal.is_none();
+        self.ui.tip = None;
+        self.ui.hover = self.palette.is_none() && self.modal.is_none() && self.menu.is_none();
         let mut area = bounds;
         let title = area.cut_top(self.title_height());
         let status = area.cut_bottom(self.ui.px(26.0));
@@ -3124,6 +3639,20 @@ impl App {
         }
 
         self.draw_toast(area);
+
+        if self.tip_on {
+            self.draw_tip(bounds);
+        }
+
+        if let Some(menu) = &self.menu {
+            self.ui.hover = true;
+            self.ui.hits.push(crate::ui::Hit {
+                rect: bounds,
+                action: Action::CloseMenu,
+                cursor: Cursor::Arrow,
+            });
+            menu.draw(&mut self.ui, bounds);
+        }
 
         if let Some(mut palette) = self.palette.take() {
             self.ui.hover = self.modal.is_none();
@@ -3150,6 +3679,7 @@ impl App {
 
     fn draw_view(&mut self, area: Rect) {
         let focused = self.focus == Focus::View && self.palette.is_none() && self.modal.is_none();
+        let recent = &self.settings.recent;
         let pattern = self.find.as_ref().and_then(|f| f.pattern.clone());
         let ui = &mut self.ui;
         let old = ui.canvas.push_clip(area);
@@ -3175,7 +3705,7 @@ impl App {
                 ui.label_centered(font, row, &text.clone(), color);
             }
             Some(View::Waiting | View::Loading) => {}
-            None => crate::ui::chrome::draw_welcome(ui, area),
+            None => crate::ui::chrome::draw_welcome(ui, area, recent),
         }
 
         self.ui.canvas.set_clip(old);
@@ -3220,8 +3750,13 @@ fn editor_key(ui: &mut Ui, editor: &mut Editor, key: VIRTUAL_KEY, mods: Mods) ->
                 .delete(if ctrl { Motion::WordRight } else { Motion::Right });
             editor.reveal_caret();
         }
-        (VK_RETURN, _) => {
-            editor.buffer.newline();
+        (VK_RETURN, ctrl) => {
+            match (ctrl, shift) {
+                (true, false) => editor.buffer.insert_line_below(),
+                (true, true) => editor.buffer.insert_line_above(),
+                _ => editor.buffer.newline(),
+            }
+
             editor.reveal_caret();
         }
         (VK_TAB, false) => {
