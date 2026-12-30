@@ -1,12 +1,14 @@
 //! Project-wide search, the file list and fuzzy matching.
 
-use crate::files::wsl_path;
-use crate::{buffer, git};
+use crate::buffer::{self, Buffer, Edit};
+use crate::files::{self, Expect, Stamp, wsl_path};
+use crate::git;
+use ignore::overrides::{Override, OverrideBuilder};
 use ignore::{WalkBuilder, WalkState};
 use regex::bytes::{Regex, RegexBuilder};
 use regex_syntax::hir::{Hir, HirKind};
 use std::fs::File;
-use std::io::Read;
+use std::io::{self, Read};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -17,6 +19,15 @@ const MAX_FILE: u64 = 20 << 20;
 pub const MAX_MATCHES: usize = 20_000;
 const MAX_IN_FILE: usize = 1000;
 pub const MAX_FILES: usize = 500_000;
+/// The most text after a replacement.
+const MAX_REPLACED: usize = 256 << 20;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SearchOption {
+    Case,
+    Word,
+    Regex,
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Query {
@@ -24,9 +35,49 @@ pub struct Query {
     pub case: bool,
     pub word: bool,
     pub regex: bool,
+    /// Patterns for the files to search, such as `*.ts, src, !dist`. Empty for all files.
+    pub files: String,
 }
 
 impl Query {
+    pub fn toggle(&mut self, option: SearchOption) {
+        let flag = match option {
+            SearchOption::Case => &mut self.case,
+            SearchOption::Word => &mut self.word,
+            SearchOption::Regex => &mut self.regex,
+        };
+        *flag = !*flag;
+    }
+
+    /// Tells which files fit `files`.
+    fn filter(&self, root: &Path) -> Result<Override, ignore::Error> {
+        let mut patterns: Vec<&str> = self
+            .files
+            .split(',')
+            .map(str::trim)
+            .filter(|p| !p.trim_start_matches('!').is_empty())
+            .collect();
+        // The last one that fits decides, so a file that is left out stays out.
+        patterns.sort_by_key(|p| p.starts_with('!'));
+        let mut builder = OverrideBuilder::new(root);
+        builder.case_insensitive(true)?;
+
+        for pattern in patterns {
+            let pattern = pattern.replace('\\', "/");
+            let (not, name) = match pattern.strip_prefix('!') {
+                Some(name) => ("!", name),
+                None => ("", pattern.as_str()),
+            };
+            let name = name.trim_start_matches("./").trim_end_matches('/');
+            builder.add(&format!("{not}{name}"))?;
+            // A folder stands for everything in it, and without a slash it may be anywhere.
+            let anywhere = if name.contains('/') { "" } else { "**/" };
+            builder.add(&format!("{not}{anywhere}{name}/**"))?;
+        }
+
+        builder.build()
+    }
+
     pub fn pattern(&self) -> String {
         let text = if self.regex {
             self.text.clone()
@@ -202,10 +253,13 @@ pub fn search(
     let pattern = query
         .compile()
         .map_err(|_| "This is not a valid pattern.".to_owned())?;
+    let filter = query
+        .filter(root)
+        .map_err(|_| "The file filter is not valid.".to_owned())?;
     let total = AtomicUsize::new(0);
     let done = || cancel.load(Ordering::Relaxed) || total.load(Ordering::Relaxed) >= MAX_MATCHES;
     let check = |path: &Path, bytes: &mut Vec<u8>, pattern: &Regex| {
-        if !read(path, bytes) {
+        if filter.matched(path, false).is_ignore() || !read(path, bytes) {
             return;
         }
 
@@ -400,6 +454,97 @@ fn wsl_paths(output: &[u8]) -> impl Iterator<Item = &str> {
         .filter_map(|p| str::from_utf8(p).ok())
         // A name with a backslash means something else to Windows.
         .filter(|p| !p.is_empty() && !p.contains('\\'))
+}
+
+/// Makes the new text for each match of a pattern.
+pub struct Replacer {
+    pub pattern: regex::Regex,
+    pub with: String,
+    /// `$1` and `\n` in the new text have their meaning, for a regular expression.
+    pub expand: bool,
+}
+
+impl Replacer {
+    /// The edits for all matches, or only for the one at `only`. None when the text would become
+    /// too large.
+    pub fn edits(&self, text: &str, eol: &str, only: Option<Range<usize>>) -> Option<Vec<Edit>> {
+        let with = if self.expand {
+            unescape(&self.with).replace('\n', eol)
+        } else {
+            self.with.clone()
+        };
+        let mut edits = Vec::new();
+        let mut size = text.len();
+
+        for found in self.pattern.captures_iter(text) {
+            let range = found.get_match().range();
+
+            if range.is_empty() || only.as_ref().is_some_and(|only| *only != range) {
+                continue;
+            }
+
+            let mut new = String::new();
+
+            if self.expand {
+                found.expand(&with, &mut new);
+            } else {
+                new.push_str(&with);
+            }
+
+            size += new.len();
+
+            if size > MAX_REPLACED {
+                return None;
+            }
+
+            edits.push(Edit { range, text: new });
+        }
+
+        Some(edits)
+    }
+
+    /// Replaces all matches in a file. Returns their number.
+    pub fn replace_in_file(&self, path: &Path) -> io::Result<usize> {
+        let file = File::open(path)?;
+        let stamp = Stamp::from_metadata(&file.metadata()?);
+        let bytes = files::read_limited(file, MAX_FILE)?;
+        let too_large = || io::Error::other("The file is too large.");
+        let bytes = bytes.ok_or_else(too_large)?;
+        let (mut buffer, _) =
+            Buffer::from_bytes(&bytes, path).ok_or_else(|| io::Error::other("This is not a text file."))?;
+        let edits = self
+            .edits(&buffer.text(), buffer.eol, None)
+            .ok_or_else(too_large)?;
+        let count = edits.len();
+
+        if count > 0 {
+            buffer.apply_around(edits);
+            buffer.save(path, Expect::Version(stamp), false)?;
+        }
+
+        Ok(count)
+    }
+}
+
+fn unescape(text: &str) -> String {
+    let mut out = String::new();
+    let mut chars = text.chars();
+
+    while let Some(c) = chars.next() {
+        match (c, chars.as_str().chars().next()) {
+            ('\\', Some(next @ ('n' | 't' | '\\'))) => {
+                chars.next();
+                out.push(match next {
+                    'n' => '\n',
+                    't' => '\t',
+                    _ => '\\',
+                });
+            }
+            _ => out.push(c),
+        }
+    }
+
+    out
 }
 
 /// Reads a text file into `bytes`. False for binary files and files that are too large.
@@ -719,6 +864,70 @@ mod tests {
             list_files(&dir, &AtomicBool::new(false)),
             [".gitignore", "src/a.js", "src/deep/b.js", "src/image.bin"]
         );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_filter_picks_the_files() {
+        let dir = project("filter");
+        std::fs::create_dir_all(dir.join("src/dist")).unwrap();
+        std::fs::write(dir.join("src/dist/c.js"), "needle").unwrap();
+        std::fs::write(dir.join("d.TS"), "needle").unwrap();
+        let names = |files: &str| {
+            let query = Query {
+                text: "needle".into(),
+                files: files.into(),
+                ..Default::default()
+            };
+            let mut names: Vec<_> = run(&dir, query).into_iter().map(|f| f.0).collect();
+            names.dedup();
+
+            names.join(" ")
+        };
+        assert_eq!(names(" "), "a.js b.js c.js d.TS");
+        // An ignored folder stays ignored.
+        assert_eq!(names("*.js"), "a.js b.js c.js");
+        assert_eq!(names("*.ts,"), "d.TS");
+        assert_eq!(names("!dist, src"), "a.js b.js");
+        assert_eq!(names("src/deep/, d.ts"), "b.js d.TS");
+        assert_eq!(names("deep"), "b.js");
+        assert_eq!(names("!*.js"), "d.TS");
+        let wrong = Query {
+            files: "{a".into(),
+            ..Default::default()
+        };
+        assert!(search(&dir, &wrong, &AtomicBool::new(false), &|_| ()).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn replaces_in_a_file_and_keeps_its_format() {
+        let dir = project("replace");
+        let path = dir.join("a.txt");
+        let query = Query {
+            text: r"(\w+)=(\w+)".into(),
+            regex: true,
+            ..Default::default()
+        };
+        let mut replacer = Replacer {
+            pattern: regex::Regex::new(&query.pattern()).unwrap(),
+            with: r"$2\n$1".into(),
+            expand: true,
+        };
+        std::fs::write(&path, b"\xE9 a=b\r\nc=d\r\n").unwrap();
+        assert_eq!(replacer.replace_in_file(&path).unwrap(), 2);
+        assert_eq!(std::fs::read(&path).unwrap(), b"\xE9 b\r\na\r\nd\r\nc\r\n");
+
+        std::fs::write(&path, "a=b").unwrap();
+        replacer.expand = false;
+        assert_eq!(replacer.replace_in_file(&path).unwrap(), 1);
+        assert_eq!(std::fs::read(&path).unwrap(), br"$2\n$1");
+
+        // A character that the file cannot hold leaves it as it is.
+        std::fs::write(&path, b"\xE9 a=b").unwrap();
+        replacer.with = "\u{4e00}".into();
+        assert!(replacer.replace_in_file(&path).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"\xE9 a=b");
         std::fs::remove_dir_all(dir).unwrap();
     }
 

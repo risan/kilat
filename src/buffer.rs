@@ -998,7 +998,7 @@ impl Buffer {
     }
 
     /// Applies edits and lets the selections move along with the text around them.
-    fn apply_around(&mut self, edits: Vec<Edit>) {
+    pub fn apply_around(&mut self, edits: Vec<Edit>) {
         let map = |at: usize| {
             let mut to = at as isize;
 
@@ -1708,11 +1708,6 @@ impl Buffer {
         }
 
         None
-    }
-
-    /// Replaces the given matches, which must be sorted, in one undo step.
-    pub fn replace_all(&mut self, edits: Vec<Edit>) {
-        self.apply_around(edits);
     }
 }
 
