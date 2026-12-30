@@ -374,7 +374,7 @@ function drawJars(now) {
       const t = paused ? 0 : now / 1000 * f.pace;
       const x = 58 + f.x * 364 + Math.sin(t + f.turn) * 16;
       const y = 252 + f.y * 440 + Math.cos(t * 0.8 + f.turn * 2) * 18;
-      pen.globalAlpha = jar.light * (0.62 + 0.38 * Math.sin(t * 1.7 + f.turn * 3)) + 0.05;
+      pen.globalAlpha = jar.light * (0.75 + 0.2 * Math.sin(t * 1.7 + f.turn * 3)) + 0.05;
       pen.drawImage(dot, x - 24, y - 24, 48, 48);
     }
   }
