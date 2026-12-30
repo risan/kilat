@@ -1,5 +1,6 @@
 //! Settings and the last session, in a plain text file: one `key=value` per line.
 
+use kilat_core::files::Expect;
 use std::path::{Path, PathBuf};
 
 pub const FONT_SIZE: f32 = 13.5;
@@ -105,7 +106,7 @@ impl Settings {
 
         let folder = folder();
         let _ = std::fs::create_dir_all(&folder);
-        let _ = kilat_core::files::write(&folder.join("settings.txt"), text.as_bytes());
+        let _ = kilat_core::files::write(&folder.join("settings.txt"), Expect::Anything, text.as_bytes());
     }
 
     pub fn is_dark(&self) -> bool {

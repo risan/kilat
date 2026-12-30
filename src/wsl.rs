@@ -103,13 +103,21 @@ impl Shell {
     }
 }
 
-fn quote(text: &str) -> String {
+pub fn quote(text: &str) -> String {
     format!("'{}'", text.replace('\'', r"'\''"))
 }
 
 /// Runs git in a WSL folder. None when the folder is not in WSL or WSL does not answer.
 pub fn git(folder: &Path, args: &[&str]) -> Option<(i32, Vec<u8>)> {
-    let (distro, inside) = wsl_path(folder).filter(|_| cfg!(windows))?;
+    let (_, inside) = wsl_path(folder)?;
+    let args: Vec<String> = args.iter().map(|a| quote(a)).collect();
+
+    run(folder, &inside, &format!("exec git {}", args.join(" ")))
+}
+
+/// Runs a shell command in the folder `inside` of the distribution that has `place`.
+pub fn run(place: &Path, inside: &str, script: &str) -> Option<(i32, Vec<u8>)> {
+    let (distro, _) = wsl_path(place).filter(|_| cfg!(windows))?;
     let idle = {
         let mut shells = IDLE.lock().unwrap();
         let at = shells.iter().position(|s| s.0 == distro);
@@ -125,11 +133,7 @@ pub fn git(folder: &Path, args: &[&str]) -> Option<(i32, Vec<u8>)> {
             shell.run("true", START_PATIENCE).map(|_| shell)
         })?,
     };
-    let args: Vec<String> = args.iter().map(|a| quote(a)).collect();
-    let result = shell.run(
-        &format!("cd {} && exec git {}", quote(&inside), args.join(" ")),
-        PATIENCE,
-    )?;
+    let result = shell.run(&format!("cd {} && {script}", quote(inside)), PATIENCE)?;
     let mut shells = IDLE.lock().unwrap();
 
     if shells.len() < MAX_IDLE {

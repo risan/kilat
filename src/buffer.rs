@@ -1,12 +1,13 @@
 //! The text of one open file: rope, selections, undo history and encoding.
 
-use crate::files;
+use crate::files::{self, Expect, Stamp};
 use crate::syntax::Lang;
 use crop::Rope;
 use encoding_rs::{Encoding, UTF_8, UTF_16BE, UTF_16LE, WINDOWS_1252};
+use std::io;
 use std::ops::Range;
 use std::path::Path;
-use unicode_segmentation::GraphemeCursor;
+use unicode_segmentation::{GraphemeCursor, GraphemeIncomplete};
 
 #[derive(Clone, Copy, Debug, PartialEq, Default)]
 pub struct Sel {
@@ -379,8 +380,8 @@ impl Buffer {
         self.saved_id = self.undo.last().map_or(0, |g| g.id);
     }
 
-    /// The bytes for the disk. The flag is false when a character does not exist in the encoding.
-    pub fn encode(&self) -> (Vec<u8>, bool) {
+    /// The bytes for the disk. None when a character does not exist in the encoding.
+    pub fn encode(&self) -> Option<Vec<u8>> {
         let text = self.text();
 
         if self.encoding == UTF_16LE || self.encoding == UTF_16BE {
@@ -389,11 +390,10 @@ impl Buffer {
                 .filter(|_| self.bom)
                 .chain(text.encode_utf16());
 
-            return (
+            return Some(
                 units
                     .flat_map(|u| if little { u.to_le_bytes() } else { u.to_be_bytes() })
                     .collect(),
-                true,
             );
         }
 
@@ -402,33 +402,31 @@ impl Buffer {
                 let mut bytes = vec![0xEF, 0xBB, 0xBF];
                 bytes.extend_from_slice(text.as_bytes());
 
-                return (bytes, true);
+                return Some(bytes);
             }
 
-            return (text.into_bytes(), true);
+            return Some(text.into_bytes());
         }
 
         let (bytes, _, unmappable) = self.encoding.encode(&text);
 
-        if unmappable {
-            return (text.into_bytes(), false);
-        }
-
-        (bytes.into_owned(), true)
+        (!unmappable).then(|| bytes.into_owned())
     }
 
-    /// Writes the file. Falls back to UTF-8, and returns true, when the text no longer fits the encoding.
-    pub fn save(&mut self, path: &Path) -> std::io::Result<bool> {
-        let (bytes, fits) = self.encode();
-        files::write(path, &bytes)?;
-
-        if !fits {
-            self.encoding = UTF_8;
-        }
-
+    /// Writes the file. An error when a character does not fit the encoding; see `fits_encoding`.
+    pub fn save(&mut self, path: &Path, expect: Expect) -> io::Result<Option<Stamp>> {
+        let bytes = self
+            .encode()
+            .ok_or_else(|| io::Error::other("The encoding has no code for a character."))?;
+        let stamp = files::write(path, expect, &bytes)?;
         self.mark_saved();
 
-        Ok(!fits)
+        Ok(stamp)
+    }
+
+    /// Whether the encoding of the file has codes for all characters.
+    pub fn fits_encoding(&self) -> bool {
+        self.encode().is_some()
     }
 
     fn splice(&mut self, range: Range<usize>, text: &str) -> String {
@@ -533,6 +531,7 @@ impl Buffer {
     /// Replaces the whole text after a change on disk, as an undo step that counts as saved.
     pub fn reload(&mut self, text: &str) {
         let old = self.text();
+        self.eol = detect_eol(text);
 
         if old != text {
             let mut start = old.bytes().zip(text.bytes()).take_while(|(a, b)| a == b).count();
@@ -855,25 +854,38 @@ impl Buffer {
             return if line > 0 { self.line_end(line - 1) } else { 0 };
         }
 
-        // A window is enough for any real grapheme, and keeps this fast in very long lines.
-        let from = self.boundary(at.saturating_sub(64).max(start));
-        let to = self.boundary((at + 64).min(end));
-        let text = self.slice(from..to);
-        let mut cursor = GraphemeCursor::new(at - from, text.len(), true);
-        let found = if forward {
-            cursor.next_boundary(&text, 0)
-        } else {
-            cursor.prev_boundary(&text, 0)
-        };
+        let row = self.rope.line(line);
+        let mut cursor = GraphemeCursor::new(at - start, end - start, true);
+        // Starts with the text around the caret, and reads more of the line when it is needed.
+        let piece = |from: usize| {
+            let to = self.boundary((start + from + 64).min(end)) - start;
+            let from = self.boundary(start + from) - start;
 
-        match found {
-            Ok(Some(offset)) => from + offset,
-            _ => {
-                if forward {
-                    to
-                } else {
-                    from
+            (from, row.byte_slice(from..to).to_string())
+        };
+        let (mut from, mut text) = piece((at - start).saturating_sub(32));
+
+        loop {
+            let found = if forward {
+                cursor.next_boundary(&text, from)
+            } else {
+                cursor.prev_boundary(&text, from)
+            };
+
+            match found {
+                Ok(offset) => return offset.map_or(if forward { end } else { start }, |o| start + o),
+                Err(GraphemeIncomplete::NextChunk) => (from, text) = piece(from + text.len()),
+                Err(GraphemeIncomplete::PrevChunk) => {
+                    let (before, mut longer) = piece(from.saturating_sub(64));
+                    longer.truncate(from - before);
+                    (from, text) = (before, longer);
                 }
+                Err(GraphemeIncomplete::PreContext(until)) => {
+                    let (before, mut context) = piece(until.saturating_sub(64));
+                    context.truncate(until - before);
+                    cursor.provide_context(&context, before);
+                }
+                Err(GraphemeIncomplete::InvalidOffset) => return if forward { end } else { start },
             }
         }
     }
@@ -988,9 +1000,10 @@ impl Buffer {
     }
 
     pub fn tab(&mut self) {
-        let multi_line = self.sels.iter().any(|s| self.lines_of(*s).len() > 1);
+        // Also a single line that is selected with its line ending.
+        let has_lines = |s: &Sel| self.line_of(s.range().start) != self.line_of(s.range().end);
 
-        if multi_line {
+        if self.sels.iter().any(has_lines) {
             let unit = self.indent.clone();
             let edits = self
                 .touched_lines()
@@ -1060,12 +1073,10 @@ impl Buffer {
 
         let commented = lines
             .iter()
-            .all(|(_, t)| t.trim().starts_with(open) && t.trim().ends_with(close));
-        let column = lines
-            .iter()
-            .map(|(_, t)| t.len() - t.trim_start().len())
-            .min()
-            .unwrap_or(0);
+            .all(|(_, t)| t.trim().strip_prefix(open).is_some_and(|t| t.ends_with(close)));
+        // The indentation that all lines share.
+        let indent = |t: &str| t.len() - t.trim_start_matches([' ', '\t']).len();
+        let column = lines.iter().map(|(_, t)| indent(t)).min().unwrap_or(0);
         let mut edits = Vec::new();
 
         for (line, text) in &lines {
@@ -1107,85 +1118,122 @@ impl Buffer {
         self.apply_around(edits);
     }
 
+    /// The line ending of a line. The last line of a file has none.
+    fn eol_of(&self, line: usize) -> String {
+        self.slice(self.line_end(line)..self.line_start(line + 1))
+    }
+
     /// The text of a line with a line ending, also for the last line of a file.
     fn full_line(&self, line: usize) -> String {
-        let mut text = String::new();
-        self.read_line(line, &mut text);
-        text.push_str(self.eol);
+        let mut text = self.slice(self.line_start(line)..self.line_start(line + 1));
+
+        if !text.ends_with('\n') {
+            text.push_str(self.eol);
+        }
 
         text
     }
 
     /// Duplicates the selected lines below, or the selection inside a line.
     pub fn duplicate(&mut self) {
-        let mut edits = Vec::new();
-        let mut after = Vec::new();
-        let mut shift = 0;
+        // What is inserted, and which selection moves to it. A line with several carets counts once.
+        let mut copies: Vec<(usize, String)> = Vec::new();
+        let mut owners = Vec::new();
+        let sels = self.sorted_sels();
 
-        for sel in self.sorted_sels() {
-            if !sel.is_empty() {
-                let text = self.slice(sel.range());
-                let end = sel.range().end;
-                after.push(Sel::new(end + shift, end + shift + text.len()));
-                shift += text.len();
-                edits.push(Edit {
-                    range: end..end,
-                    text,
-                });
-                continue;
+        for sel in &sels {
+            let (at, text) = if sel.is_empty() {
+                let line = self.line_of(sel.head);
+                (self.line_start(line), self.full_line(line))
+            } else {
+                (sel.range().end, self.slice(sel.range()))
+            };
+            let known = copies
+                .iter()
+                .position(|c| sel.is_empty() && *c == (at, text.clone()));
+            owners.push(known.unwrap_or(copies.len()));
+
+            if known.is_none() {
+                copies.push((at, text));
             }
-
-            let line = self.line_of(sel.head);
-            let text = self.full_line(line);
-            let start = self.line_start(line);
-            after.push(Sel::caret(sel.head + shift + text.len()));
-            shift += text.len();
-            edits.push(Edit {
-                range: start..start,
-                text,
-            });
         }
 
+        let after = sels
+            .iter()
+            .zip(&owners)
+            .map(|(sel, &owner)| {
+                if sel.is_empty() {
+                    let above = copies.iter().filter(|c| c.0 <= sel.head);
+                    return Sel::caret(sel.head + above.map(|c| c.1.len()).sum::<usize>());
+                }
+
+                let at = copies[owner].0;
+                // The order of copies at the same place is the order of the selections.
+                let before: usize = copies
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, c)| (c.0, *i) < (at, owner))
+                    .map(|(_, c)| c.1.len())
+                    .sum();
+
+                Sel::new(at + before, at + before + copies[owner].1.len())
+            })
+            .collect();
+        copies.sort_by_key(|c| c.0);
+        let edits = copies
+            .into_iter()
+            .map(|(at, text)| Edit { range: at..at, text })
+            .collect();
         self.apply(edits, after, false);
     }
 
+    /// The range that removes whole lines, for each block of lines that follow each other.
+    fn line_blocks(&self, lines: &[usize]) -> Vec<Range<usize>> {
+        lines
+            .chunk_by(|a, b| a + 1 == *b)
+            .map(|block| {
+                let (first, last) = (block[0], block[block.len() - 1]);
+                let mut range = self.line_start(first)..self.line_start(last + 1);
+
+                // Without a line below, the line ending above goes.
+                if last + 1 >= self.line_count() && first > 0 {
+                    range.start = self.line_end(first - 1);
+                }
+
+                range
+            })
+            .collect()
+    }
+
     pub fn delete_lines(&mut self) {
-        let mut edits: Vec<Edit> = Vec::new();
-
-        for line in self.touched_lines() {
-            let mut range = self.line_start(line)..self.line_start(line + 1);
-
-            if line + 1 >= self.line_count() && line > 0 {
-                let from = self.line_end(line - 1);
-                range.start = edits.last().map_or(from, |e| e.range.end.max(from));
-            }
-
-            edits.push(Edit {
+        let edits = self
+            .line_blocks(&self.touched_lines())
+            .into_iter()
+            .map(|range| Edit {
                 range,
                 text: String::new(),
-            });
-        }
-
+            })
+            .collect();
         self.apply_around(edits);
         let sels = self.sels.iter().map(|s| Sel::caret(s.head)).collect();
         self.set_sels(sels);
     }
 
     pub fn move_lines(&mut self, down: bool) {
-        let lines = self.lines_of(self.primary());
-        let (first, last) = (lines.start, lines.end - 1);
+        let sel = self.primary();
+        let lines = self.lines_of(sel);
 
-        if (down && last + 1 >= self.line_count()) || (!down && first == 0) {
+        if (down && lines.end >= self.line_count()) || (!down && lines.start == 0) {
             return;
         }
 
-        let sel = self.primary();
+        // The block and the line next to it change places. Every line ending stays where it is
+        // when the file ends without one, otherwise it moves with its line.
         let (top, bottom) = if down {
-            (first, last + 1)
+            (lines.start, lines.end)
         } else {
-            (first - 1, last)
+            (lines.start - 1, lines.end - 1)
         };
-        let range = self.line_start(top)..self.line_end(bottom);
         let mut order: Vec<usize> = (top..=bottom).collect();
 
         if down {
@@ -1194,29 +1242,31 @@ impl Buffer {
             order.rotate_left(1);
         }
 
-        let mut texts = Vec::new();
+        let mut endings: Vec<String> = order.iter().map(|line| self.eol_of(*line)).collect();
 
-        for line in order {
-            let mut text = String::new();
-            self.read_line(line, &mut text);
-            texts.push(text);
+        if let Some(at) = endings.iter().position(String::is_empty) {
+            let count = endings.len();
+            endings.swap(at, count - 1);
         }
 
-        let step = if down {
-            texts[0].len()
-        } else {
-            self.line_end(top) - self.line_start(top)
-        } + self.eol.len();
-        let shift = |at: usize| if down { at + step } else { at.saturating_sub(step) };
-        let after = vec![Sel::new(shift(sel.anchor), shift(sel.head))];
-        self.apply(
-            vec![Edit {
-                range,
-                text: texts.join(self.eol),
-            }],
-            after,
-            false,
-        );
+        let mut text = String::new();
+        let mut moved = 0;
+
+        for (line, ending) in order.iter().zip(&endings) {
+            if *line == lines.start {
+                moved = text.len();
+            }
+
+            text.push_str(&self.slice(self.line_start(*line)..self.line_end(*line)));
+            text.push_str(ending);
+        }
+
+        let range = self.line_start(top)..self.line_start(bottom + 1);
+        let block = self.line_start(lines.start);
+        let end = range.start + text.len();
+        let place = |at: usize| (range.start + moved + (at - block)).min(end);
+        let after = vec![Sel::new(place(sel.anchor), place(sel.head))];
+        self.apply(vec![Edit { range, text }], after, false);
     }
 
     /// The first call selects the word, the next ones add the next place with the same text.
@@ -1234,7 +1284,10 @@ impl Buffer {
         let needle = self.slice(primary.range());
         let text = self.text();
         let from = primary.range().end;
-        let taken = |at: usize| self.sels.iter().any(|s| s.range().start == at);
+        let taken = |at: usize| {
+            let overlaps = |s: &Sel| s.range().start < at + needle.len() && at < s.range().end;
+            self.sels.iter().any(overlaps)
+        };
         let found = memchr::memmem::find_iter(&text.as_bytes()[from..], needle.as_bytes())
             .map(|at| at + from)
             .chain(memchr::memmem::find_iter(text.as_bytes(), needle.as_bytes()))
@@ -1249,35 +1302,63 @@ impl Buffer {
 
     /// The text for the clipboard. Without a selection it is the whole line.
     pub fn copy_text(&self) -> String {
-        let parts: Vec<String> = self
-            .sorted_sels()
-            .into_iter()
-            .map(|s| {
-                if s.is_empty() {
-                    self.full_line(self.line_of(s.head))
-                } else {
-                    self.slice(s.range())
+        let mut text = String::new();
+        let mut last = None;
+        let sels = self.sorted_sels();
+
+        for sel in &sels {
+            if sel.is_empty() {
+                let line = self.line_of(sel.head);
+
+                if last.replace(line) != Some(line) {
+                    text.push_str(&self.full_line(line));
                 }
-            })
-            .collect();
+            } else {
+                text.push_str(&self.slice(sel.range()));
 
-        if parts.len() == 1 {
-            parts.into_iter().next().unwrap()
-        } else {
-            parts.join(self.eol)
+                if sels.len() > 1 {
+                    text.push_str(self.eol);
+                }
+            }
         }
-    }
 
-    pub fn cut(&mut self) -> String {
-        let text = self.copy_text();
-
-        if self.sels.iter().all(Sel::is_empty) {
-            self.delete_lines();
-        } else {
-            self.replace_sels(false, |_, sel| (sel.range(), String::new(), 0));
+        if sels.len() > 1 && sels.last().is_some_and(|s| !s.is_empty()) {
+            text.truncate(text.len() - self.eol.len());
         }
 
         text
+    }
+
+    /// Removes what `copy_text` returns.
+    pub fn cut(&mut self) {
+        let mut lines: Vec<usize> = self
+            .sels
+            .iter()
+            .filter(|s| s.is_empty())
+            .map(|s| self.line_of(s.head))
+            .collect();
+        lines.sort_unstable();
+        lines.dedup();
+        let mut ranges = self.line_blocks(&lines);
+        ranges.extend(self.sels.iter().filter(|s| !s.is_empty()).map(Sel::range));
+        ranges.sort_by_key(|r| r.start);
+        let mut edits: Vec<Edit> = Vec::new();
+
+        for range in ranges {
+            match edits.last_mut() {
+                Some(last) if range.start < last.range.end => {
+                    last.range.end = last.range.end.max(range.end);
+                }
+                _ => edits.push(Edit {
+                    range,
+                    text: String::new(),
+                }),
+            }
+        }
+
+        self.apply_around(edits);
+        let sels = self.sels.iter().map(|s| Sel::caret(s.head)).collect();
+        self.set_sels(sels);
     }
 
     /// The other bracket of the pair next to `at`. It looks at most 200 KB far.
@@ -1464,18 +1545,21 @@ mod tests {
             "mixed\r\nendings\n".as_bytes(),
         ] {
             let (b, _) = Buffer::from_bytes(bytes, Path::new("a.txt")).unwrap();
-            assert_eq!(b.encode(), (bytes.to_vec(), true));
+            assert_eq!(b.encode().unwrap(), bytes);
         }
 
         assert!(Buffer::from_bytes(b"PK\x03\x04\0\0", Path::new("a.txt")).is_none());
     }
 
     #[test]
-    fn text_that_does_not_fit_the_encoding_becomes_utf8() {
+    fn text_that_does_not_fit_the_encoding_is_not_saved() {
         let (mut b, _) = Buffer::from_bytes(b"caf\xE9", Path::new("a.txt")).unwrap();
         b.set_caret(b.len());
         b.insert("日");
-        assert_eq!(b.encode(), ("café日".as_bytes().to_vec(), false));
+        assert!(!b.fits_encoding());
+        assert!(b.save(Path::new("not-written"), Expect::Version(None)).is_err());
+        b.encoding = UTF_8;
+        assert_eq!(b.encode().unwrap(), "café日".as_bytes());
     }
 
     #[test]
@@ -1512,5 +1596,117 @@ mod tests {
         assert_eq!(b.matching_bracket(1), Some((1, 11)));
         assert_eq!(b.matching_bracket(12), Some((1, 11)));
         assert_eq!(b.matching_bracket(0), None);
+    }
+
+    fn after(text: &str, sels: &[(usize, usize)], f: impl Fn(&mut Buffer)) -> (String, Vec<(usize, usize)>) {
+        let mut b = buffer(text);
+        b.set_sels(sels.iter().map(|s| Sel::new(s.0, s.1)).collect());
+        f(&mut b);
+        let sels = b.sels().iter().map(|s| (s.anchor, s.head)).collect();
+        let text = b.text();
+        b.undo();
+        assert_ne!(b.text(), text, "the command changed nothing");
+
+        (text, sels)
+    }
+
+    #[test]
+    fn tab_indents_a_line_that_is_selected_with_its_ending() {
+        assert_eq!(after("abc\nd", &[(0, 4)], Buffer::tab).0, "    abc\nd");
+        assert_eq!(after("abc\n", &[(0, 4)], Buffer::tab).0, "    abc\n");
+        assert_eq!(after("abc", &[(0, 3)], Buffer::tab).0, "    ");
+    }
+
+    #[test]
+    fn comments_work_with_odd_spaces_and_short_delimiters() {
+        let toggle = |text: &str, lang| after(text, &[(0, text.len())], |b| b.toggle_comment(lang)).0;
+        assert_eq!(toggle(" a\n\u{3000}b", Lang::Rust), "//  a\n// \u{3000}b");
+        assert_eq!(toggle("/*/", Lang::Css), "/* /*/ */");
+        assert_eq!(toggle("/**/", Lang::Css), "");
+        assert_eq!(toggle("  /* a */", Lang::Css), "  a");
+    }
+
+    #[test]
+    fn duplicate_works_with_every_mix_of_carets() {
+        let duplicate = |text: &str, sels: &[(usize, usize)]| after(text, sels, Buffer::duplicate);
+        // A selection and a caret behind it on the same line.
+        let (text, sels) = duplicate("abcd\n", &[(0, 1), (3, 3)]);
+        assert_eq!(text, "abcd\naabcd\n");
+        assert_eq!(sels, [(6, 7), (9, 9)]);
+        // Two carets on one line.
+        let (text, sels) = duplicate("abc", &[(0, 0), (2, 2)]);
+        assert_eq!((text.as_str(), sels), ("abc\nabc", vec![(4, 4), (6, 6)]));
+    }
+
+    #[test]
+    fn cut_removes_exactly_what_it_copies() {
+        let cut = |text: &str, sels: &[(usize, usize)]| {
+            let mut b = buffer(text);
+            b.set_sels(sels.iter().map(|s| Sel::new(s.0, s.1)).collect());
+            let copied = b.copy_text();
+            b.cut();
+
+            (copied, b.text())
+        };
+        let text = "one\ntwo\nthree";
+        assert_eq!(
+            cut(text, &[(0, 0), (4, 4)]),
+            ("one\ntwo\n".into(), "three".into())
+        );
+        assert_eq!(
+            cut(text, &[(0, 1), (5, 5)]),
+            ("o\ntwo\n".into(), "ne\nthree".into())
+        );
+        assert_eq!(
+            cut(text, &[(5, 5), (8, 9)]),
+            ("two\nt".into(), "one\nhree".into())
+        );
+        assert_eq!(cut(text, &[(9, 9)]), ("three\n".into(), "one\ntwo".into()));
+        assert_eq!(
+            cut(text, &[(4, 5), (6, 6)]),
+            ("t\ntwo\n".into(), "one\nthree".into())
+        );
+    }
+
+    #[test]
+    fn select_next_occurrence_never_overlaps() {
+        let mut b = buffer("aaa");
+        b.set_sels(vec![Sel::new(1, 3)]);
+        b.select_next_occurrence();
+        assert_eq!(b.sels(), [Sel::new(1, 3)]);
+    }
+
+    #[test]
+    fn lines_keep_their_own_endings() {
+        let up = |text: &str, sel| after(text, &[sel], |b| b.move_lines(false));
+        let down = |text: &str, sel| after(text, &[sel], |b| b.move_lines(true));
+        assert_eq!(down("a\r\nb\nc\n", (0, 0)), ("b\na\r\nc\n".into(), vec![(2, 2)]));
+        assert_eq!(up("a\r\nb\nc", (5, 5)), ("a\r\nc\nb".into(), vec![(3, 3)]));
+        assert_eq!(up("a\r\nb\nc", (3, 6)), ("b\nc\r\na".into(), vec![(0, 3)]));
+        let delete = |text: &str, sel| after(text, &[sel], Buffer::delete_lines).0;
+        assert_eq!(delete("a\nb\nc", (2, 5)), "a");
+        assert_eq!(delete("a\r\nb\nc", (3, 3)), "a\r\nc");
+    }
+
+    #[test]
+    fn the_caret_never_stops_inside_a_long_character() {
+        let long = format!("e{}", "\u{301}".repeat(200));
+        let flags = "\u{1F1E9}\u{1F1EA}".repeat(40);
+        let mut b = buffer(&format!("a{long}b{flags}"));
+        assert_eq!(b.moved(1, Motion::Right), 1 + long.len());
+        assert_eq!(b.moved(1 + long.len(), Motion::Left), 1);
+        let end = b.len();
+        assert_eq!(b.moved(end, Motion::Left), end - 8);
+        b.set_caret(1 + long.len());
+        b.delete(Motion::Left);
+        assert_eq!(b.text(), format!("ab{flags}"));
+    }
+
+    #[test]
+    fn a_reload_takes_over_the_line_ending() {
+        let mut b = buffer("a\nb\n");
+        b.reload("a\r\nb\r\n");
+        b.newline();
+        assert!(b.text().contains("\r\n") && !b.text().replace("\r\n", "").contains('\n'));
     }
 }
