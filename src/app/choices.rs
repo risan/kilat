@@ -5,18 +5,25 @@ use crate::ui::palette::Choice;
 use crate::update;
 use encoding_rs::*;
 
+const DOWNLOADING: &str = "Downloading the new version…";
+
 impl App {
     fn choose(&mut self, hint: &str, choices: Vec<Choice>) {
         self.palette = Some(Palette::choices(hint, choices));
     }
 
+    /// Without the folder that is open now.
+    pub(super) fn recent_folders(&self) -> Vec<PathBuf> {
+        let mut folders = self.settings.recent.clone();
+        folders.retain(|f| Some(f) != self.root.as_ref());
+
+        folders
+    }
+
     pub(super) fn choose_recent(&mut self) {
-        let current = self.root.clone();
         let choices: Vec<Choice> = self
-            .settings
-            .recent
+            .recent_folders()
             .iter()
-            .filter(|f| Some(*f) != current.as_ref())
             .map(|folder| Choice {
                 name: file_title(folder),
                 detail: folder
@@ -205,7 +212,7 @@ impl App {
             Ok(release) => {
                 let version = release.version.clone();
                 let is_newer = update::is_newer(&version);
-                self.release = Some(release).filter(|_| is_newer);
+                self.release = is_newer.then_some(release);
 
                 if by_user && is_newer {
                     self.offer_update();
@@ -230,7 +237,19 @@ impl App {
 
     pub(super) fn offer_update(&mut self) {
         if self.restart.is_some() {
-            self.ask_restart();
+            self.ask(
+                "The new version is ready",
+                "It runs from the next start on. Your open files come back.",
+                vec![
+                    ("Restart now", ModalAction::Restart),
+                    ("Later", ModalAction::Cancel),
+                ],
+            );
+            return;
+        }
+
+        if self.installing {
+            self.say(DOWNLOADING);
             return;
         }
 
@@ -244,7 +263,7 @@ impl App {
         self.ask(
             &title,
             &format!(
-                "You have {}. Kilat downloads the new version and takes the place of the old one.",
+                "You have {}. Kilat downloads the new version and replaces its program file.",
                 env!("CARGO_PKG_VERSION")
             ),
             vec![
@@ -261,7 +280,8 @@ impl App {
             return;
         };
 
-        self.say("Downloading the new version…");
+        self.installing = true;
+        self.say(DOWNLOADING);
         let proxy = self.proxy.clone();
         spawn("install", move || {
             let result = update::install(&release);
@@ -270,10 +290,13 @@ impl App {
     }
 
     pub(super) fn installed(&mut self, release: update::Release, result: Result<PathBuf>) {
+        self.installing = false;
+
         match result {
+            // No question here: it would take the keys from somebody who is typing.
             Ok(exe) => {
                 self.restart = Some(exe);
-                self.ask_restart();
+                self.say("The new version is ready. It runs from the next start on.");
             }
             Err(error) => {
                 self.release = Some(release);
@@ -287,16 +310,5 @@ impl App {
                 );
             }
         }
-    }
-
-    fn ask_restart(&mut self) {
-        self.ask(
-            "The new version is ready",
-            "It runs from the next start on. Your open files come back.",
-            vec![
-                ("Restart now", ModalAction::Restart),
-                ("Later", ModalAction::Cancel),
-            ],
-        );
     }
 }

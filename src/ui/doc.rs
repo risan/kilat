@@ -994,6 +994,7 @@ pub mod tests {
             caret_on: false,
             focused: false,
             caret_rect: Rect::default(),
+            tip: None,
             animating: false,
             now: std::time::Instant::now(),
         }

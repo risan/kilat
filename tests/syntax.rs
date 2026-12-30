@@ -900,7 +900,8 @@ fn powershell() {
 
 #[test]
 fn languages_that_are_tables() {
-    let cases: [(Lang, &str, &[(&str, Kind)]); 12] = [
+    type Case = (Lang, &'static str, &'static [(&'static str, Kind)]);
+    let cases: [Case; 12] = [
         (
             Lang::Cpp,
             "#include <map>\nauto s = R\"(a \"b\")\"; n = 1'000; p->run(); std::vector<int> v;",

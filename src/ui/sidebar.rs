@@ -562,8 +562,8 @@ impl App {
 
         // Behind a palette nothing has the focus.
         let focus = self.focus;
+        self.sidebar.focused = ui_is_free && focus == Focus::Sidebar;
         let focus = move |on| focus == on && ui_is_free;
-        self.sidebar.focused = focus(Focus::Sidebar);
 
         match self.sidebar.mode {
             SidebarMode::Files => self.sidebar.draw_files(ui, body, self.root.is_some()),

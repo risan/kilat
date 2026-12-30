@@ -50,8 +50,9 @@ pub struct Editor {
     found_for: Option<(u64, Regex)>,
     /// Only matches in this part of the text count.
     pub scope: Option<Range<usize>>,
-    /// The brackets next to the caret, for a version of the text and a place of the caret.
-    bracket: Option<((u64, usize), Option<(usize, usize)>)>,
+    /// The brackets next to the caret, and the version of the text and the caret they belong to.
+    bracket: Option<(usize, usize)>,
+    bracket_for: Option<(u64, usize)>,
     /// The name under the mouse while Ctrl is down.
     pub link: Option<Range<usize>>,
     /// The part that was selected first, while the mouse extends by words or lines.
@@ -127,6 +128,7 @@ impl Editor {
             found_for: None,
             scope: None,
             bracket: None,
+            bracket_for: None,
             link: None,
             drag_unit: None,
             drag_block: None,
@@ -1091,11 +1093,12 @@ impl Editor {
     fn bracket(&mut self) -> Option<(usize, usize)> {
         let key = (self.buffer.version(), self.buffer.primary().head);
 
-        if self.bracket.is_none_or(|b| b.0 != key) {
-            self.bracket = Some((key, self.buffer.matching_bracket(key.1)));
+        if self.bracket_for != Some(key) {
+            self.bracket = self.buffer.matching_bracket(key.1);
+            self.bracket_for = Some(key);
         }
 
-        self.bracket?.1
+        self.bracket
     }
 
     fn same_words(&self) -> Option<SameWord> {

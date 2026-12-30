@@ -546,6 +546,7 @@ pub struct App {
     pub toast: Option<(String, Instant)>,
     /// The new version that waits for a yes.
     release: Option<Release>,
+    installing: bool,
     /// The new program, when an update is in place.
     pub restart: Option<PathBuf>,
     /// The window closes only to start the new version.
@@ -767,6 +768,7 @@ impl App {
             tip_on: false,
             toast: None,
             release: None,
+            installing: false,
             restart: None,
             restarts: false,
             quitting: false,
@@ -3679,7 +3681,6 @@ impl App {
 
     fn draw_view(&mut self, area: Rect) {
         let focused = self.focus == Focus::View && self.palette.is_none() && self.modal.is_none();
-        let recent = &self.settings.recent;
         let pattern = self.find.as_ref().and_then(|f| f.pattern.clone());
         let ui = &mut self.ui;
         let old = ui.canvas.push_clip(area);
@@ -3705,7 +3706,10 @@ impl App {
                 ui.label_centered(font, row, &text.clone(), color);
             }
             Some(View::Waiting | View::Loading) => {}
-            None => crate::ui::chrome::draw_welcome(ui, area, recent),
+            None => {
+                let recent = self.recent_folders();
+                crate::ui::chrome::draw_welcome(&mut self.ui, area, &recent);
+            }
         }
 
         self.ui.canvas.set_clip(old);

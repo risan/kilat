@@ -302,7 +302,11 @@ impl App {
         right.cut_right(ui.px(12.0));
 
         if crate::update::is_newer(&self.settings.update_found) {
-            let text = format!("Update to {}", self.settings.update_found);
+            let text = if self.restart.is_some() {
+                "Restart to update".to_owned()
+            } else {
+                format!("Update to {}", self.settings.update_found)
+            };
             let width = ui.text.width(font, &text).ceil() as i32 + ui.px(16.0);
             let rect = right.cut_right(width);
             right.cut_right(ui.px(14.0));

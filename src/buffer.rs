@@ -1785,9 +1785,9 @@ mod tests {
 
         let mut b = with("ab\ncd\nef", &[(4, 4)]);
         b.select_lines();
-        assert_eq!(ranges(&b), [3..6]);
+        assert_eq!(ranges(&b), vec![3..6]);
         b.select_lines();
-        assert_eq!(ranges(&b), [3..8]);
+        assert_eq!(ranges(&b), vec![3..8]);
     }
 
     #[test]
