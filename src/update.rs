@@ -3,8 +3,9 @@
 use crate::win;
 use anyhow::{Context, Result, ensure};
 use std::ffi::OsStr;
+use std::io;
 use std::os::windows::process::CommandExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, SystemTime};
 
@@ -27,7 +28,7 @@ fn numbers(version: &str) -> Option<[u32; 3]> {
     parts?.try_into().ok()
 }
 
-fn parse(text: &str) -> Option<Release> {
+pub fn parse(text: &str) -> Option<Release> {
     let mut words = text.split_whitespace();
     let release = Release {
         version: words.next()?.to_owned(),
@@ -84,22 +85,15 @@ pub fn latest() -> Result<Release> {
 /// program gets another name, and the next start removes it. Returns the program to start.
 pub fn install(release: &Release) -> Result<PathBuf> {
     let exe = std::env::current_exe()?;
-    let (new, old) = (exe.with_extension("new"), exe.with_extension("old"));
+    let new = exe.with_extension("new");
     let result: Result<()> = (|| {
         let url = format!("{DOWNLOADS}/v{}/kilat.exe", release.version);
         let limits = ["--max-time", "600", "--max-filesize", "100000000"].map(OsStr::new);
         curl(&[&limits[..], &[OsStr::new("--output"), new.as_ref(), url.as_ref()]].concat())?;
         let hash = win::sha256(&std::fs::read(&new)?)?;
         ensure!(hash == release.sha256, "The download is damaged");
-        let _ = std::fs::remove_file(&old);
-        std::fs::rename(&exe, &old)?;
 
-        if let Err(error) = std::fs::rename(&new, &exe) {
-            std::fs::rename(&old, &exe)?;
-            return Err(error.into());
-        }
-
-        Ok(())
+        Ok(replace_program(&exe, &new)?)
     })();
 
     if result.is_err() {
@@ -107,6 +101,19 @@ pub fn install(release: &Release) -> Result<PathBuf> {
     }
 
     result.map(|_| exe)
+}
+
+fn replace_program(exe: &Path, new: &Path) -> io::Result<()> {
+    let old = exe.with_extension("old");
+    let _ = std::fs::remove_file(&old);
+    std::fs::rename(exe, &old)?;
+
+    if let Err(error) = std::fs::rename(new, exe) {
+        std::fs::rename(&old, exe)?;
+        return Err(error);
+    }
+
+    Ok(())
 }
 
 /// Removes the program that an update left behind.
@@ -150,6 +157,35 @@ mod tests {
         assert!(due(now - 3600).is_none());
         assert!(due(now - 90_000).is_some());
         assert!(due(now + 900_000).is_some());
+    }
+
+    #[test]
+    fn the_new_program_replaces_the_running_one() {
+        let dir = std::env::temp_dir().join(format!("kilat-update-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (exe, new) = (dir.join("kilat.exe"), dir.join("kilat.new"));
+        // Windows locks the file of a program while it runs.
+        std::fs::copy(std::env::current_exe().unwrap(), &exe).unwrap();
+        let mut running = Command::new(&exe)
+            .args(["--ignored", "--exact", "update::tests::waits_for_the_update"])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+
+        assert!(replace_program(&exe, &new).is_err());
+        assert!(exe.exists());
+        std::fs::write(&new, "new").unwrap();
+        replace_program(&exe, &new).unwrap();
+        assert_eq!(std::fs::read(&exe).unwrap(), b"new");
+        running.kill().unwrap();
+        running.wait().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    #[ignore = "it is the running program of the test above"]
+    fn waits_for_the_update() {
+        std::thread::sleep(Duration::from_secs(20));
     }
 
     #[test]

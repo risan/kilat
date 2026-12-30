@@ -1,7 +1,7 @@
 //! Runs the real program without a window, for tests and screenshots. Each line of the script is
 //! one step: `open path`, `key ctrl+p`, `type text`, `click x y [ctrl]`, `shot file.bmp`, ...
 
-use crate::app::{Action, App, COMMANDS};
+use crate::app::{Action, App, COMMANDS, Msg};
 use crate::settings::Settings;
 use crate::ui::Mods;
 use crate::win::Window;
@@ -70,6 +70,12 @@ fn step(app: &mut App, line: &str, folder: &Path) -> Result<()> {
         "run" => {
             let cmd = COMMANDS.iter().find(|c| c.1 == rest);
             app.run(cmd.context("no such command")?.0);
+        }
+        // The answer of GitHub to a user who asked for the newest version.
+        "newest" => {
+            let release = crate::update::parse(&format!("{rest} {}", "0".repeat(64)));
+            let release = release.context("not a version");
+            app.proxy.send(Msg::Latest(true, release));
         }
         "right-click" => {
             let (x, y) = pair(rest)?;

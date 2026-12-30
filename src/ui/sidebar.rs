@@ -598,9 +598,11 @@ impl Sidebar {
             .set_size(area, 0.0, (count as i32 * height + ui.px(12.0)) as f64);
         let current = self.current();
 
-        if std::mem::take(&mut self.reveal)
+        // A new file gets its row a moment later, when the folder was read again.
+        if self.reveal
             && let Some(row) = current
         {
+            self.reveal = false;
             let height = height as f64;
             self.scroll
                 .reveal_y(row as f64 * height, (row + 1) as f64 * height, height * 2.0);

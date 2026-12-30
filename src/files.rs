@@ -349,6 +349,21 @@ mod tests {
     }
 
     #[test]
+    fn a_rename_replaces_nothing() {
+        let dir = folder("rename");
+        let (a, b) = (dir.join("a"), dir.join("b"));
+        fs::write(&a, "a").unwrap();
+        fs::write(&b, "b").unwrap();
+        assert_eq!(rename(&a, &b).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&b).unwrap(), b"b");
+        rename(&a, &dir.join("c")).unwrap();
+        assert!(!a.exists());
+        rename(&b, &dir.join("B")).unwrap();
+        assert!(dir.join("B").exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn a_write_replaces_the_file_and_leaves_nothing_behind() {
         let dir = folder("write");
         let path = dir.join("a.txt");

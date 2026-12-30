@@ -256,7 +256,8 @@ impl App {
     }
 
     pub(super) fn install_update(&mut self) {
-        let Some(release) = self.release.take() else {
+        // Tests never use the network.
+        let Some(release) = self.release.take().filter(|_| !self.window.is_script()) else {
             return;
         };
 

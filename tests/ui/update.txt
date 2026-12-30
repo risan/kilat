@@ -1,0 +1,11 @@
+newest 999.0.0
+expect-question Kilat 999.0.0 is available
+key esc
+expect-question 
+# It stays in the status bar and among the commands.
+run Check for a new version
+expect-question 
+newest 0.0.1
+expect-question 
+newest nonsense
+expect-question No answer about new versions
