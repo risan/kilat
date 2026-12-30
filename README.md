@@ -51,10 +51,18 @@ The first start after a while takes longer: 0.5 s, 1.3 s and 1.8 s.
 | File in Kilat | Text visible | Private memory | Peak |
 |---|---|---|---|
 | CSV, 100 MB | 76 ms | 4 MB | 5 MB |
-| CSV, 1 GB, 8.7 million rows | 56 ms | 4 MB | 6 MB |
+| CSV, 1 GB, with all rows counted | 56 ms | 5 MB | 7 MB |
 | TypeScript, 43 MB | 73 ms | 48 MB | 131 MB |
-| Excel, 150,000 rows | 59 ms | 24 MB | 25 MB |
+| Excel, 150,000 rows, all loaded | 59 ms | 21 MB | 21 MB |
 | Word, small | 74 ms | 3 MB | 3 MB |
+
+## Limits
+
+- Text files up to 128 MB can be edited. Larger ones open as a read-only list of lines.
+- In a CSV file, cells above 1 MB and rows above 4 MB cannot be edited.
+- Excel charts: column, bar, line, area, pie, doughnut, scatter and combinations. Other kinds show a
+  message in their place. Pictures in Excel sheets are not shown.
+- Definitions are searched in the project and its dependencies, not in the standard libraries.
 
 ## Build
 
