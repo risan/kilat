@@ -1,6 +1,7 @@
 //! What one lookup may ask the disk. The paths come from the text of a project, so they must not
 //! lead out of it, also not through a link, and they must not make work without end.
 
+use crate::files::wsl_path;
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::HashMap;
 use std::fs::Metadata;
@@ -124,6 +125,14 @@ impl<'a> Project<'a> {
         info.is_file().then_some(path)
     }
 
+    /// The file or folder of a Rust or Python module. `names` has the parts that the code spells, and
+    /// `Store` is never the module `store`, also on a disk of Windows, where both lead to one file.
+    pub fn module(&self, folder: &Path, names: &Path) -> Option<PathBuf> {
+        let (path, _) = self.find(&folder.join(names))?;
+
+        has_names(folder, names).then_some(path)
+    }
+
     pub fn is_file(&self, path: &Path) -> bool {
         self.file(path).is_some()
     }
@@ -152,6 +161,24 @@ impl<'a> Project<'a> {
     }
 }
 
+/// Whether the disk has the names in the same upper and lower case.
+fn has_names(folder: &Path, names: &Path) -> bool {
+    // There a wrong name finds nothing at all.
+    if cfg!(not(windows)) || wsl_path(folder).is_some() {
+        return true;
+    }
+
+    let mut folder = folder.to_owned();
+
+    names.components().all(|name| {
+        let is_there = std::fs::read_dir(&folder)
+            .is_ok_and(|entries| entries.flatten().any(|e| e.file_name() == name.as_os_str()));
+        folder.push(name);
+
+        is_there
+    })
+}
+
 /// Takes `.` and `..` out of a path without asking the disk.
 pub fn normalize(path: &Path) -> PathBuf {
     let mut result = PathBuf::new();
@@ -167,4 +194,25 @@ pub fn normalize(path: &Path) -> PathBuf {
     }
 
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_module_has_the_case_of_the_disk() {
+        let dir = std::env::temp_dir().join(format!("kilat-module-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("src/store")).unwrap();
+        std::fs::write(dir.join("src/store/mod.rs"), "").unwrap();
+        let cancel = AtomicBool::new(false);
+        let project = Project::new(Some(&dir), &dir.join("src/main.rs"), &cancel);
+        let has = |folder: &str, names: &str| project.module(&dir.join(folder), Path::new(names)).is_some();
+
+        assert!(has("src", "store/mod.rs") && has("src", "store"));
+        assert!(!has("src", "Store/mod.rs") && !has("src", "Store") && !has("src/store", "Mod.rs"));
+        // The folder around it is not a name in the code.
+        assert_eq!(has("SRC", "store/mod.rs"), cfg!(windows));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

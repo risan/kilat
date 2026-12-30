@@ -159,7 +159,7 @@ impl Search<'_> {
                 let folders = self.project.folders(&self.source.path);
                 let sites = folders.filter_map(|folder| resolve::site_packages(self.project, &folder));
                 sites
-                    .map(|site| site.join(package))
+                    .filter_map(|site| self.project.module(&site, Path::new(package)))
                     .find(|folder| !package.is_empty() && self.project.is_dir(folder))
             }
             _ => None,

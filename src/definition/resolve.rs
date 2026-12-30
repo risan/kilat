@@ -403,7 +403,6 @@ pub fn python_module(project: &Project, file: &Path, module: &str) -> Option<Pat
     let path: PathBuf = name.split('.').filter(|part| !part.is_empty()).collect();
 
     let guess = |folder: &Path| {
-        let path = folder.join(&path);
         // `from . import x` names a folder only, and no extension goes on that.
         let module = |extension| (!name.is_empty()).then(|| path.with_extension(extension));
         let candidates = [
@@ -415,7 +414,8 @@ pub fn python_module(project: &Project, file: &Path, module: &str) -> Option<Pat
         candidates
             .into_iter()
             .flatten()
-            .find_map(|path| project.file(&path))
+            .filter_map(|names| project.module(folder, &names))
+            .find(|path| project.is_file(path))
     };
 
     if dots > 0 {
@@ -598,12 +598,10 @@ fn rust_child(project: &Project, file: &Path, name: &str) -> Option<PathBuf> {
         file.with_extension("")
     };
 
-    [
-        folder.join(format!("{name}.rs")),
-        folder.join(name).join("mod.rs"),
-    ]
-    .iter()
-    .find_map(|path| project.file(path))
+    [format!("{name}.rs"), format!("{name}/mod.rs")]
+        .iter()
+        .filter_map(|names| project.module(&folder, Path::new(names)))
+        .find(|path| project.is_file(path))
 }
 
 /// The file that says `mod` for this one.
