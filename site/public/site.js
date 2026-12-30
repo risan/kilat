@@ -1,6 +1,8 @@
 document.documentElement.classList.add("js");
 
+const still = matchMedia("(prefers-reduced-motion: reduce)");
 const storm = document.querySelector(".storm");
+const sky = document.querySelector(".sky");
 
 function strike() {
   storm.classList.remove("struck");
@@ -8,11 +10,11 @@ function strike() {
   storm.classList.add("struck");
 }
 
-document.querySelector(".sky").addEventListener("click", strike);
+sky.addEventListener("click", strike);
+sky.disabled = still.matches;
 strike();
 
 const lanes = [...document.querySelectorAll(".lane")];
-const still = matchMedia("(prefers-reduced-motion: reduce)");
 let run = 0;
 
 document.getElementById("run").addEventListener("click", () => {

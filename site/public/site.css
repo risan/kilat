@@ -65,6 +65,10 @@ a:hover {
   outline-offset: 3px;
 }
 
+.paper :focus-visible {
+  outline-color: var(--ink);
+}
+
 .wrap {
   width: min(100% - 2.5rem, 72rem);
   margin-inline: auto;
@@ -168,7 +172,7 @@ nav a:hover {
 }
 
 h1 {
-  font-size: clamp(2.8rem, 6vw, 4.7rem);
+  font-size: clamp(min(2.8rem, 13vw), 6vw, 4.7rem);
   line-height: 1.02;
 }
 
@@ -181,7 +185,7 @@ h1 {
   margin-left: 0.06em;
   vertical-align: -0.2em;
   fill: var(--coral);
-  animation: blink 1.1s steps(1) infinite;
+  animation: blink 1.1s steps(1) 4;
 }
 
 @keyframes blink {
@@ -213,6 +217,9 @@ h1 {
   padding: 0;
   border: 0;
   background: none;
+}
+
+.sky:enabled {
   cursor: pointer;
 }
 
@@ -290,6 +297,15 @@ h1 {
 }
 
 /* Speed */
+
+html:not(.js) .controls,
+html:not(.js) [role="tablist"] {
+  display: none;
+}
+
+html:not(.js) .lanes {
+  margin-top: 2rem;
+}
 
 .controls {
   display: flex;
@@ -400,7 +416,7 @@ input {
 
 .kilat .bar b {
   width: 11.9%;
-  background: var(--coral);
+  background: #d13a16;
 }
 
 .sublime .bar b {
@@ -463,12 +479,8 @@ figure img {
   box-shadow: 0 1.5rem 3rem #04201e;
 }
 
-figure + figure {
-  margin-top: 3rem;
-}
-
-.js figure + figure {
-  margin-top: 0;
+html:not(.js) [role="tabpanel"] {
+  margin-top: 2.5rem;
 }
 
 /* Details */
@@ -616,6 +628,17 @@ li b {
 
   figcaption {
     min-height: 7.8em;
+  }
+}
+
+/* A small screen with large text */
+@media (max-width: 19.5rem) {
+  .lane {
+    display: block;
+  }
+
+  .lane h3 {
+    margin-top: 1rem;
   }
 }
 
