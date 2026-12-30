@@ -12,4 +12,20 @@ fi
 home=${cargo%/.cargo/bin/cargo.exe}
 export CARGO_TARGET_DIR="C:\\Users\\${home##*/}\\AppData\\Local\\kilat-target"
 export WSLENV="CARGO_TARGET_DIR${WSLENV:+:$WSLENV}"
-exec "$cargo" "$@"
+
+# Under load, WSL sometimes fails to start a Windows program. It prints this error and nothing ran.
+log=$(mktemp)
+trap 'rm -f "$log"' EXIT
+
+for _ in 1 2 3 4 5; do
+  code=0
+  "$cargo" "$@" 2> >(tee "$log" >&2) || code=$?
+
+  if ! grep -q "UtilAcceptVsock" "$log"; then
+    exit "$code"
+  fi
+
+  sleep 2
+done
+
+exit "$code"

@@ -1,0 +1,33 @@
+write one.txt one
+write two.txt two
+write three.txt three
+open one.txt
+open two.txt
+open three.txt
+expect-tabs 3
+key ctrl+tab
+expect-title one.txt
+key ctrl+shift+tab
+expect-title three.txt
+key ctrl+w
+expect-tabs 2
+expect-title two.txt
+key ctrl+shift+t
+expect-title three.txt
+expect-tabs 3
+# The same file never opens twice.
+open one.txt
+expect-tabs 3
+expect-title one.txt
+# A tab with changes asks before it closes.
+type x
+key ctrl+w
+expect-tabs 3
+key esc
+expect-tabs 3
+expect xone
+key ctrl+w
+key enter
+settle
+expect-tabs 2
+expect-file one.txt xone

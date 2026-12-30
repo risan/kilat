@@ -1,0 +1,43 @@
+write edit.ts let a = 1;\r\nlet b = 2;\r\n
+open edit.ts
+type //
+expect //let a = 1;\nlet b = 2;\n
+key ctrl+z
+expect let a = 1;\nlet b = 2;\n
+key ctrl+y
+key ctrl+s
+settle
+# Line endings stay what they were.
+expect-file edit.ts //let a = 1;\r\nlet b = 2;\r\n
+key ctrl+z
+# Comment, move and duplicate lines
+key ctrl+/
+expect // let a = 1;\nlet b = 2;\n
+key ctrl+/
+expect let a = 1;\nlet b = 2;\n
+key alt+down
+expect let b = 2;\nlet a = 1;\n
+key alt+up
+key ctrl+shift+d
+expect let a = 1;\nlet a = 1;\nlet b = 2;\n
+key ctrl+shift+k
+expect let a = 1;\nlet b = 2;\n
+# Two carets
+key ctrl+home
+key ctrl+d
+key ctrl+d
+type const
+expect const a = 1;\nconst b = 2;\n
+key esc
+key ctrl+a
+key ctrl+c
+expect-clipboard const a = 1;\nconst b = 2;\n
+key ctrl+x
+expect 
+paste one\ntwo\n
+expect one\ntwo\n
+key ctrl+a
+key tab
+expect     one\n    two\n
+key shift+tab
+expect one\ntwo\n

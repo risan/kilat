@@ -555,19 +555,22 @@ impl Layout<'_> {
         let left = x + p.indent_left * self.pt;
         let right = x + width - p.indent_right * self.pt;
         let shape_at = self.view.shapes.len();
+        let mut first_indent = p.indent_first * self.pt;
 
         if let Some(marker) = &p.marker {
             let mut style = p.marker_style;
             style.underline = false;
             let font = self.font(&style);
             let marker_width = self.ui.text.width(font, marker);
-            let hang = (-p.indent_first * self.pt).max(marker_width + 6.0 * self.pt);
+            let marker_x = (left + first_indent).max(x);
+            // The text starts at the indent, or later when the marker needs the room.
+            first_indent = (marker_x + marker_width + 4.0 * self.pt - left).max(0.0);
             let start = self.view.text.len() as u32;
             self.view.text.push_str(marker);
             let end = self.view.text.len() as u32;
             self.view.text.push(' ');
             let piece = Piece {
-                x: (left - hang).max(x),
+                x: marker_x,
                 width: marker_width,
                 text: start..end,
                 font,
@@ -583,11 +586,6 @@ impl Layout<'_> {
 
         let marker_pieces = p.marker.is_some() as u32;
         let chunks = self.chunks(p);
-        let first_indent = if p.marker.is_some() {
-            0.0
-        } else {
-            p.indent_first * self.pt
-        };
         let mut from = 0;
         let mut first = true;
 

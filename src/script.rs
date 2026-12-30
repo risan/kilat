@@ -38,8 +38,8 @@ fn step(app: &mut App, line: &str, folder: &Path) -> Result<()> {
     let (word, rest) = line.split_once(' ').unwrap_or((line, ""));
 
     match word {
-        "open" => app.open(Path::new(rest), None),
-        "folder" => app.open_folder(Path::new(rest)),
+        "open" => app.open(&folder.join(rest), None),
+        "folder" => app.open_folder(&folder.join(rest)),
         "theme" => {
             app.settings.theme = rest.into();
             app.apply_theme();
@@ -94,6 +94,21 @@ fn step(app: &mut App, line: &str, folder: &Path) -> Result<()> {
                 bail!("the text is {text:?}");
             }
         }
+        "write" => {
+            let (name, text) = rest.split_once(' ').context("write needs a name and a text")?;
+            std::fs::write(folder.join(name), text.replace("\\r", "\r").replace("\\n", "\n"))?;
+        }
+        "expect-file" => {
+            let (name, wanted) = rest.split_once(' ').context("expect-file needs a name and a text")?;
+            let text = String::from_utf8_lossy(&std::fs::read(folder.join(name))?)
+                .replace('\r', "\\r")
+                .replace('\n', "\\n");
+
+            if text != wanted {
+                bail!("the file has {text:?}");
+            }
+        }
+        "check-disk" => app.check_disk(),
         "expect-title" => {
             let title = app.tab().map(|t| t.title.clone()).unwrap_or_default();
 

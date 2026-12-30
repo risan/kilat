@@ -54,6 +54,8 @@ enum Source {
 
 /// One row as it was before an edit.
 type OldRow = (u64, Option<Vec<String>>);
+/// The steps to undo and to redo.
+pub type History = (Vec<Vec<OldRow>>, Vec<Vec<OldRow>>);
 
 /// What stays the same when the file is indexed again: selection, scroll position, column widths.
 pub struct Place {
@@ -464,15 +466,19 @@ impl Grid {
         let (rows, columns) = (self.row_count().max(1), self.column_count().max(1));
         let page = (self.body.h / self.row_height).max(2) as u64 - 1;
         let (row, column) = self.caret;
+        // A merged cell is left at its far side.
+        let (far_row, far_column) = self
+            .merge_at(self.caret)
+            .map_or(self.caret, |m| (m.last_row as u64, m.last_col as usize));
         let last_row = match &self.source {
             Source::Book(book) => book.rows.max(1) - 1,
             Source::Rows(_) => rows - 1,
         };
         self.caret = match motion {
             GridMove::Left => (row, column.saturating_sub(1)),
-            GridMove::Right => (row, (column + 1).min(columns - 1)),
+            GridMove::Right => (row, (far_column + 1).min(columns - 1)),
             GridMove::Up => (row.saturating_sub(1), column),
-            GridMove::Down => ((row + 1).min(rows - 1), column),
+            GridMove::Down => ((far_row + 1).min(rows - 1), column),
             GridMove::PageUp => (row.saturating_sub(page), column),
             GridMove::PageDown => ((row + page).min(rows - 1), column),
             GridMove::RowStart => (row, 0),
@@ -482,10 +488,30 @@ impl Grid {
         };
 
         if !extend {
+            self.caret = self.first_of_merge(self.caret);
             self.anchor = self.caret;
         }
 
         self.reveal = true;
+    }
+
+    fn merge_at(&self, (row, column): (u64, usize)) -> Option<CellRange> {
+        let Source::Book(book) = &self.source else {
+            return None;
+        };
+
+        book.merges
+            .iter()
+            .find(|m| {
+                (m.first_row as u64..=m.last_row as u64).contains(&row)
+                    && (m.first_col as usize..=m.last_col as usize).contains(&column)
+            })
+            .copied()
+    }
+
+    fn first_of_merge(&self, cell: (u64, usize)) -> (u64, usize) {
+        self.merge_at(cell)
+            .map_or(cell, |m| (m.first_row as u64, m.first_col as usize))
     }
 
     pub fn copy(&self) -> String {
@@ -645,6 +671,24 @@ impl Grid {
         self.set_cells(cells);
     }
 
+    /// Takes the history out before a save. "As in the file" becomes the text of the row, because
+    /// the save changes the file.
+    pub fn take_history(&mut self) -> History {
+        let mut history = (std::mem::take(&mut self.undo), std::mem::take(&mut self.redo));
+
+        if let Source::Rows(rows) = &self.source {
+            for (row, cells) in history.0.iter_mut().chain(&mut history.1).flatten() {
+                cells.get_or_insert_with(|| rows.stored_row(*row));
+            }
+        }
+
+        history
+    }
+
+    pub fn set_history(&mut self, history: History) {
+        (self.undo, self.redo) = history;
+    }
+
     pub fn undo(&mut self) {
         if let Some(group) = self.undo.pop() {
             let group = self.restore(group);
@@ -749,7 +793,8 @@ impl Grid {
         self.caret = cell;
 
         if !mods.shift {
-            self.anchor = cell;
+            self.caret = self.first_of_merge(cell);
+            self.anchor = self.caret;
         }
 
         if clicks == 2 {
@@ -1100,6 +1145,10 @@ impl Grid {
         }
 
         // The frame around the selection
+        let (sel_bottom, sel_right) = match self.merge_at(self.caret) {
+            Some(m) if self.anchor == self.caret => (m.last_row as u64, m.last_col as usize),
+            _ => (sel_bottom, sel_right),
+        };
         let (x, y) = (x_of(sel_left), y_of(sel_top));
         let bottom = y_of(sel_bottom + 1).min(pane.bottom() + 100);
         let frame = Rect::new(x - 1, y - 1, x_of(sel_right + 1) - x + 1, bottom - y + 1);

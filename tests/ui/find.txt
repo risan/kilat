@@ -1,0 +1,22 @@
+write find.txt apple Apple\npineapple\napples 10 20\n
+open find.txt
+key ctrl+f
+type apple
+key enter
+key enter
+key esc
+expect-line 2
+key ctrl+h
+key ctrl+a
+type apple
+key tab
+type pear
+key ctrl+alt+enter
+expect pear pear\npinepear\npears 10 20\n
+key esc
+key ctrl+z
+expect apple Apple\npineapple\napples 10 20\n
+key ctrl+g
+type 3
+key enter
+expect-line 3

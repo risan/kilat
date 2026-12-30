@@ -1,0 +1,14 @@
+write b.ts 
+open b.ts
+type f(
+type 'x
+type '
+type )
+expect f('x')
+type \s{
+key enter
+type y;
+expect f('x') {\n    y;\n}
+key ctrl+a
+type (
+expect (f('x') {\n    y;\n})

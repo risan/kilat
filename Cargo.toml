@@ -65,3 +65,11 @@ opt-level = 1
 
 [dev-dependencies]
 calamine = "0.41"
+
+# For the edit and test loop: nearly as fast as a release, but builds in seconds.
+[profile.fast]
+inherits = "release"
+lto = false
+codegen-units = 16
+incremental = true
+strip = false

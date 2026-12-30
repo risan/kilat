@@ -1,0 +1,16 @@
+write table.csv id,name\r\n1,"a, ""b"""\r\n2,c\r\n
+open table.csv
+wait 200
+key down
+key right
+key ctrl+c
+expect-clipboard a, "b"
+type new, value
+key enter
+key ctrl+s
+wait 300
+expect-file table.csv id,name\r\n1,"new, value"\r\n2,c\r\n
+key ctrl+z
+key ctrl+s
+wait 300
+expect-file table.csv id,name\r\n1,"a, ""b"""\r\n2,c\r\n

@@ -495,6 +495,11 @@ impl RowFile {
             return;
         }
 
+        self.for_each_stored_cell(row, f);
+    }
+
+    /// Like `for_each_cell`, but without the changes that are not saved yet.
+    fn for_each_stored_cell(&self, row: u64, mut f: impl FnMut(usize, &str)) {
         let Some(block) = self.block(row / STRIDE) else {
             return;
         };
@@ -550,6 +555,13 @@ impl RowFile {
             Some(cells) => edits.insert(row, cells),
             None => edits.remove(&row),
         }
+    }
+
+    pub fn stored_row(&self, row: u64) -> Vec<String> {
+        let mut cells = Vec::new();
+        self.for_each_stored_cell(row, |_, cell| cells.push(cell.to_owned()));
+
+        cells
     }
 
     fn encode_row(&self, cells: &[String], delimiter: u8) -> io::Result<Vec<u8>> {

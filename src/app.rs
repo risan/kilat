@@ -858,6 +858,10 @@ impl App {
             return false;
         }
 
+        let history = match &mut self.tabs[index].view {
+            View::Grid(grid) => Some(grid.take_history()),
+            _ => None,
+        };
         let result = match &mut self.tabs[index].view {
             View::Editor(editor) => editor.buffer.save(&path).map(|changed| {
                 changed.then_some("Saved as UTF-8, because the old encoding has no code for some characters.")
@@ -866,7 +870,7 @@ impl App {
             _ => return false,
         };
 
-        match result {
+        let saved = match result {
             Ok(note) => {
                 let is_grid = matches!(self.tabs[index].view, View::Grid(_));
                 let tab = &mut self.tabs[index];
@@ -901,7 +905,13 @@ impl App {
                 self.show_error("The file was not saved", &error.to_string());
                 false
             }
+        };
+
+        if let (Some(history), View::Grid(grid)) = (history, &mut self.tabs[index].view) {
+            grid.set_history(history);
         }
+
+        saved
     }
 
     fn first_line(&self, index: usize) -> String {
