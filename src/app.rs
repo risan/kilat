@@ -3079,7 +3079,8 @@ impl App {
 
     pub fn set_scale(&mut self, scale: f32) {
         self.ui.scale = scale;
-        self.ui.text.clear();
+        // All text has another size now.
+        self.zoom(self.ui.code_size);
         self.redraw();
     }
 

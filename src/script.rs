@@ -156,6 +156,14 @@ fn step(app: &mut App, line: &str, folder: &Path) -> Result<()> {
                 bail!("{} tabs are open", app.tabs.len());
             }
         }
+        // Clicks where the caret was drawn last.
+        "click-caret" => {
+            let caret = app.ui.caret_rect;
+            let (x, y) = (caret.x + 1, caret.y + caret.h / 2);
+            app.mouse_move(x, y, Mods::default());
+            app.mouse_down(x, y, 1, Mods::default());
+            app.mouse_up(x, y);
+        }
         "expect-clipboard" => {
             let text = app
                 .window

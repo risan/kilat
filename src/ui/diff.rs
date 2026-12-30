@@ -28,13 +28,12 @@ impl Side {
 
         let mut highlighter = Highlighter::new(lang);
         let mut states = vec![StateId::default()];
-        let mut spans = Vec::new();
 
         for line in &lines {
             let body = &text[line.start as usize..line.end as usize];
             let state = *states.last().unwrap();
             // Also for lines that are too long for colours: a comment may start or end in them.
-            states.push(highlighter.line(state, body, &mut spans));
+            states.push(highlighter.state_after(state, body));
         }
 
         Self {
