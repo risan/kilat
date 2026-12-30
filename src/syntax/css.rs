@@ -55,6 +55,14 @@ pub fn code(lx: &mut Lexer) {
                 set_state(lx, START);
             }
             b'"' | b'\'' => lx.quoted(),
+            b'\\' => {
+                // An escaped quote or brace has no meaning here.
+                lx.take(1, Kind::Escape);
+
+                if lx.pos < lx.src.len() {
+                    lx.char(Kind::Escape);
+                }
+            }
             b'#' if next == b'{' => {
                 lx.take(2, Kind::Punctuation);
                 lx.push(Frame::new(Mode::Css, lx.top.lang).flags(HOLE | VALUE));
@@ -134,7 +142,7 @@ fn is_declaration(lx: &Lexer, start: usize) -> bool {
 
 fn selector(lx: &mut Lexer, byte: u8) {
     let next = lx.at(lx.pos + 1);
-    let end = lx.dashed_end(lx.pos + 1);
+    let end = escaped_end(lx, lx.pos + 1);
 
     match byte {
         b'.' if is_digit(next) => number(lx),
@@ -163,6 +171,17 @@ fn selector(lx: &mut Lexer, byte: u8) {
         }
         _ => lx.char(Kind::Text),
     }
+}
+
+/// The end of a name that may hold escapes, such as `.md\:w-1\/2`.
+fn escaped_end(lx: &Lexer, index: usize) -> usize {
+    let mut end = lx.dashed_end(index);
+
+    while lx.at(end) == b'\\' && end + 1 < lx.src.len() {
+        end = lx.dashed_end(lx.char_end(end + 1));
+    }
+
+    end
 }
 
 fn number(lx: &mut Lexer) {
@@ -243,7 +262,17 @@ fn name(lx: &mut Lexer, end: usize, prelude: bool) {
     let keyword = prelude
         && matches!(
             word,
-            b"and" | b"or" | b"not" | b"only" | b"in" | b"from" | b"to" | b"through" | b"if" | b"as" | b"with"
+            b"and"
+                | b"or"
+                | b"not"
+                | b"only"
+                | b"in"
+                | b"from"
+                | b"to"
+                | b"through"
+                | b"if"
+                | b"as"
+                | b"with"
         );
 
     let kind = match word {

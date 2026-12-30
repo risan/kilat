@@ -4,7 +4,10 @@ use super::Lang;
 use std::path::Path;
 
 pub fn detect(path: &Path, first_line: &str) -> Lang {
-    let name = path.file_name().map(|name| name.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
 
     if let Some(lang) = by_name(&name) {
         return lang;
@@ -28,9 +31,8 @@ fn by_name(name: &str) -> Option<Lang> {
         ".bashrc" | ".bash_profile" | ".bash_aliases" | ".profile" | ".zshrc" | ".zshenv" | ".zprofile" => {
             Lang::Shell
         }
-        "composer.lock" | "flake.lock" | "deno.lock" | ".prettierrc" | ".eslintrc" | ".babelrc" | ".swcrc" => {
-            Lang::Json
-        }
+        "composer.lock" | "flake.lock" | "deno.lock" | ".prettierrc" | ".eslintrc" | ".babelrc"
+        | ".swcrc" => Lang::Json,
         "cargo.lock" | "poetry.lock" | "uv.lock" | "pipfile" => Lang::Toml,
         ".editorconfig" | ".gitconfig" | ".gitmodules" | ".gitattributes" | ".npmrc" | ".env" => Lang::Toml,
         ".clang-format" | ".clangd" => Lang::Yaml,

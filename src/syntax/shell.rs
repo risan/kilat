@@ -39,7 +39,9 @@ pub fn code(lx: &mut Lexer) {
 
                 lx.spaces();
             }
-            b'#' if lx.pos == 0 || is_space(lx.at(lx.pos - 1)) => lx.line_comment(),
+            b'#' if lx.top.flags & PARAMETER == 0 && (lx.pos == 0 || is_space(lx.at(lx.pos - 1))) => {
+                lx.line_comment();
+            }
             b'\'' => {
                 argument(lx);
                 lx.take(1, Kind::String);
@@ -85,7 +87,11 @@ pub fn code(lx: &mut Lexer) {
             }
             b'{' | b'}' => {
                 lx.take(1, Kind::Punctuation);
-                lx.top.prev = if byte == b'{' && lx.top.prev != Prev::Value { Prev::Start } else { Prev::Value };
+                lx.top.prev = if byte == b'{' && lx.top.prev != Prev::Value {
+                    Prev::Start
+                } else {
+                    Prev::Value
+                };
             }
             b'[' | b']' => {
                 argument(lx);
@@ -93,7 +99,14 @@ pub fn code(lx: &mut Lexer) {
             }
             b'|' | b'&' | b';' | b'`' => {
                 lx.top.prev = Prev::Start;
-                lx.take(1, if byte == b'`' { Kind::Punctuation } else { Kind::Operator });
+                lx.take(
+                    1,
+                    if byte == b'`' {
+                        Kind::Punctuation
+                    } else {
+                        Kind::Operator
+                    },
+                );
             }
             b'<' if lx.starts_with(lx.pos, b"<<") && lx.at(lx.pos + 2) != b'<' => open_heredoc(lx),
             b'<' if lx.starts_with(lx.pos, b"<<<") => lx.take(3, Kind::Operator),
@@ -115,6 +128,11 @@ fn dollar(lx: &mut Lexer, lonely: Kind) {
     let next = lx.at(lx.pos + 1);
 
     match next {
+        // `$'a\n'` knows escapes, unlike other strings in single quotes.
+        b'\'' if lonely == Kind::Operator => {
+            lx.take(1, Kind::String);
+            lx.quoted();
+        }
         b'(' => {
             lx.take(2, Kind::Punctuation);
             lx.push(Frame::base(Lang::Shell).flags(HOLE));
@@ -144,8 +162,22 @@ fn word(lx: &mut Lexer) {
         is_space(*byte)
             || matches!(
                 *byte,
-                b'|' | b'&' | b';' | b'(' | b')' | b'<' | b'>' | b'"' | b'\'' | b'`' | b'$' | b'\\' | b'='
-                    | b'{' | b'}' | b'[' | b']'
+                b'|' | b'&'
+                    | b';'
+                    | b'('
+                    | b')'
+                    | b'<'
+                    | b'>'
+                    | b'"'
+                    | b'\''
+                    | b'`'
+                    | b'$'
+                    | b'\\'
+                    | b'='
+                    | b'{'
+                    | b'}'
+                    | b'['
+                    | b']'
             )
     };
     let end = start + rest.iter().position(ends).unwrap_or(rest.len()).max(1);

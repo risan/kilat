@@ -80,7 +80,11 @@ fn symbol(lx: &mut Lexer, byte: u8) {
         }
         b',' | b':' | b';' => {
             // `if x: match = 1`: a statement may follow the colon.
-            lx.top.prev = if lx.top.parens == 0 && byte != b',' { Prev::Start } else { Prev::Op };
+            lx.top.prev = if lx.top.parens == 0 && byte != b',' {
+                Prev::Start
+            } else {
+                Prev::Op
+            };
             lx.take(1, Kind::Punctuation);
         }
         b'=' | b'+' | b'-' | b'*' | b'/' | b'%' | b'&' | b'|' | b'^' | b'~' | b'<' | b'>' | b'!' | b'@' => {
@@ -104,9 +108,11 @@ fn decorator(lx: &mut Lexer) {
 
 /// `f"..."`, `rb'...'` and the like.
 fn prefixed_string(lx: &mut Lexer) -> bool {
-    let letters = lx.rest().iter().take(3).take_while(|byte| {
-        matches!(byte.to_ascii_lowercase(), b'r' | b'b' | b'f' | b'u' | b't')
-    });
+    let letters = lx
+        .rest()
+        .iter()
+        .take(3)
+        .take_while(|byte| matches!(byte.to_ascii_lowercase(), b'r' | b'b' | b'f' | b'u' | b't'));
     let len = letters.count();
 
     if len == 0 || len > 2 || !matches!(lx.at(lx.pos + len), b'"' | b'\'') {
@@ -142,22 +148,32 @@ fn open_string(lx: &mut Lexer, prefix: usize, mut flags: u8) {
     }
 
     lx.top.prev = Prev::Value;
-    let kind = if flags & DOC != 0 { Kind::DocComment } else { Kind::String };
+    let kind = if flags & DOC != 0 {
+        Kind::DocComment
+    } else {
+        Kind::String
+    };
     lx.take(prefix + if triple { 3 } else { 1 }, kind);
-    lx.push(Frame::new(Mode::PythonString, Lang::Python).tag(quote.into()).flags(flags));
+    lx.push(
+        Frame::new(Mode::PythonString, Lang::Python)
+            .tag(quote.into())
+            .flags(flags),
+    );
 }
 
 pub fn string(lx: &mut Lexer) {
     let quote = lx.top.tag as u8;
     let flags = lx.top.flags;
-    let kind = if flags & DOC != 0 { Kind::DocComment } else { Kind::String };
+    let kind = if flags & DOC != 0 {
+        Kind::DocComment
+    } else {
+        Kind::String
+    };
     lx.top.flags &= !CONTINUED;
 
     let rest = lx.rest();
     let formatted = flags & FORMATTED != 0;
-    let special = |byte: &u8| {
-        *byte == quote || *byte == b'\\' || formatted && matches!(*byte, b'{' | b'}')
-    };
+    let special = |byte: &u8| *byte == quote || *byte == b'\\' || formatted && matches!(*byte, b'{' | b'}');
     lx.take(rest.iter().position(special).unwrap_or(rest.len()), kind);
     let byte = lx.at(lx.pos);
     let next = lx.at(lx.pos + 1);
@@ -215,9 +231,7 @@ pub fn format(lx: &mut Lexer) {
 /// A string in single quotes ends with its line, together with all holes in it.
 pub fn end_line(lx: &mut Lexer) {
     let in_string = |frame: &Frame| frame.mode != Mode::Python || frame.flags & HOLE != 0;
-    let ends = |frame: Frame| {
-        frame.mode == Mode::PythonString && frame.flags & (TRIPLE | CONTINUED) == 0
-    };
+    let ends = |frame: Frame| frame.mode == Mode::PythonString && frame.flags & (TRIPLE | CONTINUED) == 0;
     let open = lx
         .frames()
         .take_while(in_string)

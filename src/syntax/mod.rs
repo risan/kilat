@@ -159,12 +159,19 @@ pub struct Highlighter {
 
 impl Highlighter {
     pub fn new(lang: Lang) -> Self {
-        Self { lang, stack: Stack::new(lang), doc_details: true }
+        Self {
+            lang,
+            stack: Stack::new(lang),
+            doc_details: true,
+        }
     }
 
     /// Doc comments come out as one kind, so that a reader of the spans can skip them.
     pub(crate) fn without_doc_details(lang: Lang) -> Self {
-        Self { doc_details: false, ..Self::new(lang) }
+        Self {
+            doc_details: false,
+            ..Self::new(lang)
+        }
     }
 
     pub fn lang(&self) -> Lang {
@@ -178,7 +185,10 @@ impl Highlighter {
 
         if self.lang == Lang::Plain {
             if !line.is_empty() {
-                spans.push(Span { end: line.len() as u32, kind: Kind::Text });
+                spans.push(Span {
+                    end: line.len() as u32,
+                    kind: Kind::Text,
+                });
             }
 
             return StateId(0);
