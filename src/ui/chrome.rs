@@ -461,7 +461,7 @@ impl FindBar {
             _ if self.error => "Bad pattern".to_owned(),
             Some(View::Editor(e)) if self.pattern.is_some() => match (e.found.len(), e.found_index()) {
                 (0, _) => "No results".to_owned(),
-                (MAX_FOUND, _) => format!("More than {MAX_FOUND}"),
+                (MAX_FOUND, _) => format!("{MAX_FOUND} or more"),
                 (n, Some(i)) => format!("{i} of {n}"),
                 (n, None) => format!("{n} found"),
             },

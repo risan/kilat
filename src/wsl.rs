@@ -7,16 +7,16 @@ use std::io::{Read, Write};
 use std::path::Path;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, sync_channel};
 use std::time::{Duration, Instant};
 
 /// How long a command may be silent.
 const PATIENCE: Duration = Duration::from_secs(30);
 /// WSL sometimes fails to start a program when the computer is very busy. A new try then works.
 const START_PATIENCE: Duration = Duration::from_secs(3);
-const START_TRIES: usize = 3;
-/// How often a running command looks at `cancel`, and how long it may go on after that.
+const START_TRIES: u32 = 5;
+const START_PAUSE: Duration = Duration::from_millis(200);
+/// How often a running command asks `stop`, and how long it may go on after that.
 const STEP: Duration = Duration::from_millis(50);
 const GRACE: Duration = Duration::from_millis(700);
 const MAX_IDLE: usize = 2;
@@ -54,8 +54,9 @@ impl Shell {
             .ok()?;
         let input = process.stdin.take()?;
         let mut source = process.stdout.take()?;
-        let (sender, output) = channel();
-        std::thread::spawn(move || {
+        // With a limit, so that a command waits when its output is not needed so fast.
+        let (sender, output) = sync_channel(64);
+        let reader = std::thread::Builder::new().spawn(move || {
             let mut bytes = vec![0; 64 << 10];
 
             while let Ok(count @ 1..) = source.read(&mut bytes) {
@@ -64,6 +65,13 @@ impl Shell {
                 }
             }
         });
+
+        if reader.is_err() {
+            let _ = process.kill();
+            let _ = process.wait();
+            return None;
+        }
+
         let random = std::hash::BuildHasher::hash_one(&std::hash::RandomState::new(), process.id());
 
         Some(Self {
@@ -75,12 +83,12 @@ impl Shell {
     }
 
     /// Runs a command and gives its output to `found`, piece by piece. Returns the exit code, or
-    /// None when the shell does not answer or `cancel` was set. The shell is of no use after that.
+    /// None when the shell does not answer or `stop` says true. The shell is of no use after that.
     fn run(
         &mut self,
         line: &str,
         patience: Duration,
-        cancel: &AtomicBool,
+        stop: &dyn Fn() -> bool,
         mut found: impl FnMut(&[u8]),
     ) -> Option<i32> {
         let mark = self.mark.trim();
@@ -103,7 +111,7 @@ impl Shell {
             }
 
             // A new shell costs time too, so a command that is nearly done may finish.
-            if cancel.load(Ordering::Relaxed) && started.elapsed() > GRACE {
+            if started.elapsed() > GRACE && stop() {
                 return None;
             }
 
@@ -138,7 +146,7 @@ pub fn stream(
     place: &Path,
     inside: &str,
     script: &str,
-    cancel: &AtomicBool,
+    stop: &dyn Fn() -> bool,
     found: impl FnMut(&[u8]),
 ) -> Option<i32> {
     let (distro, _) = wsl_path(place).filter(|_| cfg!(windows))?;
@@ -149,20 +157,21 @@ pub fn stream(
     };
     let mut shell = match idle {
         Some(shell) => shell,
-        None => (0..START_TRIES).find_map(|_| {
+        None => (0..START_TRIES).find_map(|i| {
+            std::thread::sleep(START_PAUSE * i);
             let mut command = Command::new("wsl.exe");
             command.args(["-d", &distro, "--exec", "sh"]);
             let mut shell = Shell::start(command)?;
 
             shell
-                .run("true", START_PATIENCE, &AtomicBool::new(false), |_| ())
+                .run("true", START_PATIENCE, &|| false, |_| ())
                 .map(|_| shell)
         })?,
     };
     let code = shell.run(
         &format!("cd {} && {script}", quote(inside)),
         PATIENCE,
-        cancel,
+        stop,
         found,
     )?;
     let mut shells = IDLE.lock().unwrap();
@@ -177,7 +186,7 @@ pub fn stream(
 /// The same with all the output at once.
 pub fn run(place: &Path, inside: &str, script: &str) -> Option<(i32, Vec<u8>)> {
     let mut output = Vec::new();
-    let code = stream(place, inside, script, &AtomicBool::new(false), |bytes| {
+    let code = stream(place, inside, script, &|| false, |bytes| {
         output.extend_from_slice(bytes)
     })?;
 
@@ -190,9 +199,7 @@ mod tests {
 
     fn run(shell: &mut Shell, line: &str) -> Option<(i32, Vec<u8>)> {
         let mut output = Vec::new();
-        let code = shell.run(line, PATIENCE, &AtomicBool::new(false), |b| {
-            output.extend_from_slice(b)
-        })?;
+        let code = shell.run(line, PATIENCE, &|| false, |b| output.extend_from_slice(b))?;
 
         Some((code, output))
     }
@@ -219,16 +226,16 @@ mod tests {
     #[test]
     fn output_arrives_while_the_command_runs_and_a_cancel_ends_it() {
         let mut shell = Shell::start(Command::new("sh")).unwrap();
-        let cancel = AtomicBool::new(false);
+        let enough = std::cell::Cell::new(false);
         let started = Instant::now();
         let long = "head -c 1000 /dev/zero; sleep 20";
-        let code = shell.run(long, PATIENCE, &cancel, |bytes| {
+        let code = shell.run(long, PATIENCE, &|| enough.get(), |bytes| {
             if !bytes.is_empty() {
-                cancel.store(true, Ordering::Relaxed);
+                enough.set(true);
             }
         });
         assert_eq!(code, None);
-        assert!(cancel.load(Ordering::Relaxed) && started.elapsed() < Duration::from_secs(5));
+        assert!(enough.get() && started.elapsed() < Duration::from_secs(5));
     }
 
     #[test]

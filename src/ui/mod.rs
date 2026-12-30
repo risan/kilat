@@ -382,10 +382,12 @@ impl Scroll {
     }
 }
 
-/// A text field with one line.
+/// A text field that shows one line.
 #[derive(Clone, Default, Debug)]
 pub struct Input {
     pub text: String,
+    /// Pasted text keeps its line ends. Otherwise only its first line counts.
+    pub keep_lines: bool,
     caret: usize,
     anchor: usize,
 }
@@ -407,6 +409,7 @@ impl Input {
     pub fn new(text: &str) -> Self {
         Self {
             text: text.to_owned(),
+            keep_lines: false,
             caret: text.len(),
             anchor: 0,
         }
@@ -435,7 +438,11 @@ impl Input {
     }
 
     pub fn insert(&mut self, text: &str) {
-        let line = text.lines().next().unwrap_or("");
+        let line = if self.keep_lines {
+            text
+        } else {
+            text.lines().next().unwrap_or("")
+        };
         let range = self.range();
         self.text.replace_range(range.clone(), line);
         self.caret = range.start + line.len();

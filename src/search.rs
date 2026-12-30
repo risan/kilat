@@ -199,7 +199,9 @@ pub fn search(
     cancel: &AtomicBool,
     found: &(dyn Fn(FileMatches) + Sync),
 ) -> Result<(), String> {
-    let pattern = query.compile().map_err(|e| e.to_string())?;
+    let pattern = query
+        .compile()
+        .map_err(|_| "This is not a valid pattern.".to_owned())?;
     let total = AtomicUsize::new(0);
     let done = || cancel.load(Ordering::Relaxed) || total.load(Ordering::Relaxed) >= MAX_MATCHES;
     let check = |path: &Path, bytes: &mut Vec<u8>, pattern: &Regex| {
@@ -220,30 +222,49 @@ pub fn search(
     };
 
     if wsl_path(root).is_some_and(|_| cfg!(windows)) {
+        // Before the threads start: while the user types, all but the last search are cancelled.
+        let _turn = WSL_TURN.lock().unwrap();
         let (sender, files) = sync_channel::<PathBuf>(1024);
         let files = Mutex::new(files);
-        let answered = std::thread::scope(|scope| {
+        let answer = std::thread::scope(|scope| {
             // Reading over the WSL share is mostly waiting.
-            for _ in 0..16 {
-                scope.spawn(|| {
-                    let mut bytes = Vec::new();
+            let started = (0..16)
+                .filter(|_| {
+                    let work = || {
+                        let mut bytes = Vec::new();
 
-                    while let Some(path) = { files.lock().unwrap().recv().ok() } {
-                        if !done() {
-                            check(&path, &mut bytes, &pattern);
+                        while let Some(path) = { files.lock().unwrap().recv().ok() } {
+                            if !done() {
+                                check(&path, &mut bytes, &pattern);
+                            }
                         }
-                    }
-                });
+                    };
+
+                    std::thread::Builder::new().spawn_scoped(scope, work).is_ok()
+                })
+                .count();
+
+            if started == 0 {
+                return Files::None;
             }
 
-            stream_wsl_files(root, &query.needle(), true, cancel, |path| {
+            let answer = stream_wsl_files(root, &query.needle(), true, &done, |path| {
                 let _ = sender.send(path);
-            })
-            .inspect(|_| drop(sender))
+            });
+            drop(sender);
+
+            answer
         });
 
-        if answered.is_some() {
-            return Ok(());
+        match answer {
+            Files::All => return Ok(()),
+            Files::Some => {
+                return Err(
+                    "WSL stopped answering, so some results may be missing. Search again.".to_owned(),
+                );
+            }
+            // Then all files are read from here.
+            Files::None => {}
         }
     }
 
@@ -270,36 +291,51 @@ pub fn search(
     Ok(())
 }
 
+/// One search in WSL at a time.
+static WSL_TURN: Mutex<()> = Mutex::new(());
+
+/// What git in WSL told about the files with a text.
+enum Files {
+    All,
+    /// It stopped after some of them.
+    Some,
+    None,
+}
+
 /// The files in a WSL folder that contain a text, in upper or lower case. None when the folder is
-/// not in WSL or git there gives no answer; then the caller has to read all files itself.
+/// not in WSL or git there gives no complete answer; then the caller has to read all files itself.
 pub(crate) fn wsl_files_with(
     root: &Path,
     text: &str,
     skip_ignored: bool,
     cancel: &AtomicBool,
 ) -> Option<Vec<PathBuf>> {
+    let _turn = WSL_TURN.lock().unwrap();
     let mut files = Vec::new();
-    stream_wsl_files(root, text, skip_ignored, cancel, |path| files.push(path))?;
+    let stop = || cancel.load(Ordering::Relaxed);
+    let answer = stream_wsl_files(root, text, skip_ignored, &stop, |path| {
+        if files.len() < MAX_FILES {
+            files.push(path);
+        }
+    });
 
-    Some(files)
+    matches!(answer, Files::All).then_some(files)
 }
 
-/// The same, but `found` gets each file as soon as git reports it.
+/// The same, but `found` gets each file as soon as git reports it. The caller has `WSL_TURN`.
 fn stream_wsl_files(
     root: &Path,
     text: &str,
     skip_ignored: bool,
-    cancel: &AtomicBool,
+    stop: &dyn Fn() -> bool,
     mut found: impl FnMut(PathBuf),
-) -> Option<()> {
-    // One at a time: while the user types, all but the last search are cancelled.
-    static TURN: Mutex<()> = Mutex::new(());
+) -> Files {
+    if wsl_path(root).is_none() || cfg!(not(windows)) {
+        return Files::None;
+    }
 
-    wsl_path(root).filter(|_| cfg!(windows))?;
-    let _turn = TURN.lock().unwrap();
-
-    if cancel.load(Ordering::Relaxed) {
-        return Some(());
+    if stop() {
+        return Files::All;
     }
 
     let mut options = vec!["grep", "--no-index", "-a", "-l", "-z", "-i"];
@@ -309,9 +345,11 @@ fn stream_wsl_files(
     }
 
     options.extend(["-F", "-e", text]);
+    // UTF-16 files have the text in other bytes, so all files with their first two bytes count.
+    let utf16 = r#"-e "$(printf '\377\376')" -e "$(printf '\376\377')""#;
     let mut rest = Vec::new();
     let mut any = false;
-    let code = git::stream_in_wsl(root, &options, cancel, |bytes| {
+    let code = git::stream_in_wsl(root, &options, utf16, stop, |bytes| {
         rest.extend_from_slice(bytes);
 
         if let Some(end) = memchr::memrchr(0, &rest) {
@@ -324,27 +362,35 @@ fn stream_wsl_files(
         }
     });
 
-    // 1 means that nothing was found. A higher code comes with some of the files when git could not
-    // read all of them.
-    let usable = code.is_some_and(|c| c <= 1) || any || cancel.load(Ordering::Relaxed);
-
-    usable.then_some(())
+    match code {
+        // 1 means that nothing was found.
+        Some(0 | 1) => Files::All,
+        // A higher code comes with the files that git could read. The others are closed to Kilat too.
+        Some(_) if any => Files::All,
+        None if stop() => Files::All,
+        None if any => Files::Some,
+        _ => Files::None,
+    }
 }
 
 /// Runs work on all paths in several threads. `worker` makes the function for each thread.
 pub(crate) fn for_each_path<F: FnMut(&Path)>(paths: &[PathBuf], worker: impl Fn() -> F + Sync) {
     let next = AtomicUsize::new(0);
+    let run = || {
+        let mut work = worker();
+
+        while let Some(path) = paths.get(next.fetch_add(1, Ordering::Relaxed)) {
+            work(path);
+        }
+    };
     std::thread::scope(|scope| {
         // Reading over the WSL share is mostly waiting.
-        for _ in 0..paths.len().min(16) {
-            scope.spawn(|| {
-                let mut work = worker();
-
-                while let Some(path) = paths.get(next.fetch_add(1, Ordering::Relaxed)) {
-                    work(path);
-                }
-            });
+        for _ in 1..paths.len().min(16) {
+            // This thread does the work too, so it is no problem when another one does not start.
+            let _ = std::thread::Builder::new().spawn_scoped(scope, run);
         }
+
+        run();
     });
 }
 
@@ -379,7 +425,12 @@ fn read(path: &Path, bytes: &mut Vec<u8>) -> bool {
 
     let more = bytes.len() == 8192;
 
-    if more && (file.metadata().is_ok_and(|m| m.len() > MAX_FILE) || file.read_to_end(bytes).is_err()) {
+    if more
+        && (file.metadata().is_ok_and(|m| m.len() > MAX_FILE)
+            // The file may grow meanwhile.
+            || file.take(MAX_FILE).read_to_end(bytes).is_err()
+            || bytes.len() as u64 > MAX_FILE)
+    {
         return false;
     }
 
@@ -400,6 +451,8 @@ fn search_bytes(pattern: &Regex, bytes: &[u8]) -> (Vec<Match>, bool) {
     let mut matches = Vec::new();
     let mut line = 0;
     let mut counted = 0;
+    // The line of the last match: a long line can have many.
+    let (mut start, mut end) = (0, None);
 
     for found in pattern.find_iter(bytes) {
         if found.is_empty() {
@@ -412,8 +465,13 @@ fn search_bytes(pattern: &Regex, bytes: &[u8]) -> (Vec<Match>, bool) {
 
         line += memchr::memchr_iter(b'\n', &bytes[counted..found.start()]).count();
         counted = found.start();
-        let start = memchr::memrchr(b'\n', &bytes[..found.start()]).map_or(0, |i| i + 1);
-        let end = memchr::memchr(b'\n', &bytes[start..]).map_or(bytes.len(), |i| start + i);
+
+        if end.is_none_or(|end| found.start() > end) {
+            start = memchr::memrchr(b'\n', &bytes[..found.start()]).map_or(0, |i| i + 1);
+            end = Some(memchr::memchr(b'\n', &bytes[start..]).map_or(bytes.len(), |i| start + i));
+        }
+
+        let end = end.unwrap_or(bytes.len());
         let range = found.start() - start..found.end() - start;
         let (preview, in_preview) = preview(&bytes[start..end], range.start..range.end.min(end - start));
         matches.push(Match {
@@ -431,6 +489,7 @@ fn search_bytes(pattern: &Regex, bytes: &[u8]) -> (Vec<Match>, bool) {
 fn preview(line: &[u8], range: Range<usize>) -> (String, Range<usize>) {
     let indent = line
         .iter()
+        .take(1000)
         .take_while(|b| b.is_ascii_whitespace())
         .count()
         .min(range.start);

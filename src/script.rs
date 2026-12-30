@@ -216,11 +216,14 @@ fn settle(app: &mut App, time: Duration) -> Result<()> {
     loop {
         // Before the messages are handled: finished work has sent its messages.
         let working = crate::app::is_working();
-        app.receive();
+        let started = crate::app::started_jobs();
+        let received = app.receive();
         app.render(app.ui.canvas.bounds(), |_, _| {});
         let now = Instant::now();
+        // Neither a message nor the drawing started something new.
+        let quiet = !working && !received && started == crate::app::started_jobs();
 
-        if now >= end && !working && !app.ui.animating && !crate::app::is_working() {
+        if now >= end && quiet && !app.ui.animating {
             return Ok(());
         }
 

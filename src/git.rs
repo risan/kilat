@@ -6,7 +6,6 @@ use imara_diff::{Algorithm, Diff, InternedInput};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::AtomicBool;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Status {
@@ -59,9 +58,7 @@ const NO_SERVER: (&str, &str) = ("GIT_ALLOW_PROTOCOL", "none");
 pub(crate) fn run(root: &Path, args: &[&str]) -> Option<(i32, Vec<u8>)> {
     let mut output = Vec::new();
 
-    if let Some(code) = stream_in_wsl(root, args, &AtomicBool::new(false), |bytes| {
-        output.extend_from_slice(bytes)
-    }) {
+    if let Some(code) = stream_in_wsl(root, args, "", &|| false, |bytes| output.extend_from_slice(bytes)) {
         return Some((code, output));
     }
 
@@ -84,18 +81,21 @@ pub(crate) fn run(root: &Path, args: &[&str]) -> Option<(i32, Vec<u8>)> {
     Some((output.status.code()?, output.stdout))
 }
 
-/// Runs git inside WSL, for a folder there. `found` gets the output piece by piece.
+/// Runs git inside WSL, for a folder there. `raw` are more arguments, already written for the shell.
+/// `found` gets the output piece by piece.
 pub(crate) fn stream_in_wsl(
     root: &Path,
     args: &[&str],
-    cancel: &AtomicBool,
+    raw: &str,
+    stop: &dyn Fn() -> bool,
     found: impl FnMut(&[u8]),
 ) -> Option<i32> {
     let (_, inside) = wsl_path(root).filter(|_| cfg!(windows))?;
     let args: Vec<String> = SAFE.iter().chain(args).map(|a| wsl::quote(a)).collect();
-    let script = format!("exec env {}={} git {}", NO_SERVER.0, NO_SERVER.1, args.join(" "));
+    let (name, value) = NO_SERVER;
+    let script = format!("exec env LC_ALL=C {name}={value} git {} {raw}", args.join(" "));
 
-    wsl::stream(root, &inside, &script, cancel, found)
+    wsl::stream(root, &inside, &script, stop, found)
 }
 
 fn git(root: &Path, args: &[&str]) -> Option<Vec<u8>> {
@@ -103,9 +103,9 @@ fn git(root: &Path, args: &[&str]) -> Option<Vec<u8>> {
 }
 
 /// Options that switch off the filters that the repository itself defines. Filters from the settings
-/// of the user, for example for large files, stay on.
-fn without_filters(root: &Path) -> Vec<String> {
-    let output = git(
+/// of the user, for example for large files, stay on. None when git cannot tell.
+fn without_filters(root: &Path) -> Option<Vec<String>> {
+    let (code, output) = run(
         root,
         &[
             "config",
@@ -115,8 +115,13 @@ fn without_filters(root: &Path) -> Vec<String> {
             "--get-regexp",
             r"^filter\.",
         ],
-    );
-    let output = output.unwrap_or_default();
+    )?;
+
+    // 1 means that there are none.
+    if code > 1 {
+        return None;
+    }
+
     let mut parts = output.split(|b| *b == 0).map(String::from_utf8_lossy);
     let mut options = Vec::new();
 
@@ -130,11 +135,11 @@ fn without_filters(root: &Path) -> Vec<String> {
         }
     }
 
-    options
+    Some(options)
 }
 
 pub fn status(root: &Path) -> Option<RepoStatus> {
-    let filters = without_filters(root);
+    let filters = without_filters(root)?;
     let mut args: Vec<&str> = filters.iter().map(String::as_str).collect();
     // The settings of a submodule are not checked, so git must not look into it.
     args.extend([
@@ -210,6 +215,13 @@ pub enum HeadFile {
 
 /// Larger files are not compared.
 pub const MAX_COMPARED: u64 = 20 << 20;
+const MAX_COMPARED_LINES: usize = 500_000;
+
+/// Whether a text is small enough to compare. Many short lines need more memory than a few long ones.
+pub fn is_comparable(text: &str) -> bool {
+    text.len() as u64 <= MAX_COMPARED
+        && memchr::memchr_iter(b'\n', text.as_bytes()).count() <= MAX_COMPARED_LINES
+}
 
 /// None when git gives no answer.
 pub fn head_file(root: &Path, relative: &str) -> Option<HeadFile> {

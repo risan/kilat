@@ -19,6 +19,8 @@ const MAX_COLUMNS: usize = 16_384;
 /// More cells than this are not copied or cleared at once.
 const MAX_COPY: u64 = 2_000_000;
 const MAX_CLEAR: u64 = 100_000;
+/// The most text that goes to or comes from the clipboard at once.
+const MAX_CLIPBOARD: usize = 64 << 20;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum GridMove {
@@ -59,6 +61,15 @@ struct Edit {
     original: String,
 }
 
+/// A selection of whole rows. Wider rows may be found later.
+#[derive(Clone, Copy)]
+struct WholeRows {
+    anchor: (u64, usize),
+    caret: (u64, usize),
+    /// The selection is the whole table.
+    all: bool,
+}
+
 /// What stays the same when the file is indexed again: selection, scroll position, column widths.
 pub struct Place {
     caret: (u64, usize),
@@ -87,7 +98,12 @@ pub struct Grid {
     notice: Option<String>,
     /// Where to go when the scan has reached that place.
     place: Option<Place>,
-    wanted_row: Option<u64>,
+    /// A line and a byte in it, as the project search counts them.
+    wanted_line: Option<(usize, usize)>,
+    whole: Option<WholeRows>,
+    /// How far the names of the sheets are scrolled, and whether the active one must be visible.
+    sheets_x: i32,
+    reveal_sheet: bool,
     reveal: bool,
     measured: bool,
     /// The part with the cells, without the headers.
@@ -153,7 +169,10 @@ impl Grid {
             saving: false,
             notice: None,
             place: None,
-            wanted_row: None,
+            wanted_line: None,
+            whole: None,
+            sheets_x: 0,
+            reveal_sheet: true,
             reveal: false,
             measured: false,
             body: Rect::default(),
@@ -207,6 +226,7 @@ impl Grid {
         book.cancel.store(true, Ordering::Relaxed);
         book.cancel = Arc::default();
         book.sheet = sheet;
+        self.reveal_sheet = true;
         book.blocks.clear();
         book.merges.clear();
         book.charts.clear();
@@ -302,8 +322,9 @@ impl Grid {
         self.place = Some(place);
     }
 
-    pub fn go_to(&mut self, row: u64) {
-        self.wanted_row = Some(row);
+    /// Goes to a place in the text of the file, as soon as its row is known.
+    pub fn go_to(&mut self, line: usize, byte: usize) {
+        self.wanted_line = Some((line, byte));
     }
 
     fn go_to_wanted_place(&mut self) {
@@ -314,8 +335,11 @@ impl Grid {
         let (count, scanning) = (rows.rows(), rows.is_scanning());
         let is_known = |row: u64| row < count || !scanning;
 
-        if let Some(row) = self.wanted_row.take_if(|row| is_known(*row)) {
-            self.select(row, 0);
+        // A row has at least one line, so this row is enough.
+        if let Some((line, byte)) = self.wanted_line.take_if(|w| is_known(w.0 as u64))
+            && let Some(cell) = rows.cell_at_line(line, byte)
+        {
+            self.select(cell.row, cell.column);
         }
 
         let view = self.scroll.view().h as f64;
@@ -417,8 +441,15 @@ impl Grid {
             Source::Book(_) => Vec::new(),
         };
 
-        if let Some(edit) = &self.edit {
-            rows.push((edit.cell.0, vec![edit.input.text.clone()]));
+        if let (Some(edit), Source::Rows(file)) = (&self.edit, &self.source) {
+            let (row, column) = edit.cell;
+            // The typed text at its place in the row. The other cells stay empty when the row cannot
+            // be read.
+            let mut cells = file.row(row).unwrap_or_default();
+            cells.resize(cells.len().max(column + 1), String::new());
+            cells[column] = edit.input.text.clone();
+            rows.retain(|r| r.0 != row);
+            rows.push((row, cells));
         }
 
         let mut text = "Row,Cells\r\n".to_owned();
@@ -540,7 +571,12 @@ impl Grid {
 
     // ---- Selection and editing
 
+    /// Stays where it is when the open cell cannot be accepted.
     pub fn select(&mut self, row: u64, column: usize) {
+        if !self.accept_edit() {
+            return;
+        }
+
         self.place = None;
         self.caret = (row.min(self.row_count().saturating_sub(1)), column);
         self.anchor = self.caret;
@@ -553,6 +589,11 @@ impl Grid {
             self.row_count().saturating_sub(1),
             self.column_count().saturating_sub(1),
         );
+        self.whole = Some(WholeRows {
+            anchor: self.anchor,
+            caret: self.caret,
+            all: true,
+        });
     }
 
     pub fn step(&mut self, motion: GridMove, extend: bool) {
@@ -608,38 +649,94 @@ impl Grid {
             .map_or(cell, |m| (m.first_row as u64, m.first_col as usize))
     }
 
-    pub fn copy(&mut self) -> String {
-        let (top, bottom, left, right) = self.selection();
-        let mut text = String::new();
-        let most = (MAX_COPY / (right - left + 1) as u64).max(1);
+    /// The selected cells for the clipboard. None when they cannot be copied completely.
+    pub fn copy(&mut self) -> Option<String> {
+        let (top, mut bottom, left, right) = self.selection();
+        let whole = self
+            .whole
+            .filter(|w| (w.anchor, w.caret) == (self.anchor, self.caret));
 
-        if bottom - top >= most {
-            self.notice = Some(format!("Only the first {} rows were copied.", group(most)));
+        if whole.is_some_and(|w| w.all) {
+            if self.is_loading() {
+                self.notice = Some("The table is still loading. Copy it again when it is done.".to_owned());
+                return None;
+            }
+
+            bottom = self.row_count().saturating_sub(1);
         }
 
-        for row in top..=bottom.min(top + most - 1) {
+        let too_large = "This is too much for the clipboard, so nothing was copied.";
+
+        if (bottom - top + 1).saturating_mul((right - left + 1) as u64) > MAX_COPY {
+            self.notice = Some(too_large.to_owned());
+            return None;
+        }
+
+        let mut text = String::new();
+
+        for row in top..=bottom {
             if row > top {
                 text.push_str("\r\n");
             }
 
-            let mut cells = vec![String::new(); right - left + 1];
-            self.for_each_text(row, |column, cell| {
-                if (left..=right).contains(&column) {
-                    cells[column - left] = cell;
+            let mut cells = match self.checked_row(row) {
+                Ok(cells) => cells,
+                Err(error) => {
+                    self.notice = Some(format!("Nothing was copied. {error}"));
+                    return None;
                 }
-            });
+            };
+            let end = if whole.is_some() {
+                cells.len().max(right + 1)
+            } else {
+                right + 1
+            };
+            cells.resize(end, String::new());
 
-            // As Excel does it, so that `paste` and other programs find the same cells again.
-            for cell in &mut cells {
+            for (i, cell) in cells[left..].iter().enumerate() {
+                if i > 0 {
+                    text.push('\t');
+                }
+
+                // As Excel does it, so that `paste` and other programs find the same cells again.
                 if cell.starts_with('"') || cell.contains(['\t', '\n', '\r']) {
-                    *cell = format!("\"{}\"", cell.replace('"', "\"\""));
+                    text.push_str(&format!("\"{}\"", cell.replace('"', "\"\"")));
+                } else {
+                    text.push_str(cell);
                 }
             }
 
-            text.push_str(&cells.join("\t"));
+            if text.len() > MAX_CLIPBOARD {
+                self.notice = Some(too_large.to_owned());
+                return None;
+            }
+
+            // An empty last row needs a line end, or it would not count.
+            if row == bottom && left == right && cells[left].is_empty() {
+                text.push_str("\r\n");
+            }
         }
 
-        text
+        Some(text)
+    }
+
+    /// All cells of a row, or an error when they are not known completely.
+    fn checked_row(&self, row: u64) -> io::Result<Vec<String>> {
+        if let Source::Rows(rows) = &self.source {
+            return if row < rows.rows() {
+                rows.row(row)
+            } else {
+                Ok(Vec::new())
+            };
+        }
+
+        let mut cells = Vec::new();
+        self.for_each_text(row, |column, text| {
+            cells.resize(cells.len().max(column + 1), String::new());
+            cells[column] = text;
+        });
+
+        Ok(cells)
     }
 
     fn for_each_text(&self, row: u64, mut f: impl FnMut(usize, String)) {
@@ -673,8 +770,15 @@ impl Grid {
             return;
         }
 
-        let original = self.cell_text(self.caret.0, self.caret.1);
+        let original = match self.checked_row(self.caret.0) {
+            Ok(cells) => cells.into_iter().nth(self.caret.1).unwrap_or_default(),
+            Err(error) => {
+                self.notice = Some(error.to_string());
+                return;
+            }
+        };
         let mut input = Input::new(typed.unwrap_or(&original));
+        input.keep_lines = true;
         input.move_to_end();
         self.anchor = self.caret;
         self.edit = Some(Edit {
@@ -753,11 +857,19 @@ impl Grid {
         let mut cells = Vec::new();
 
         for row in top..=bottom {
-            self.for_each_text(row, |column, text| {
-                if (left..=right).contains(&column) && !text.is_empty() {
+            let texts = match self.checked_row(row) {
+                Ok(texts) => texts,
+                Err(error) => {
+                    self.notice = Some(format!("Nothing was cleared. {error}"));
+                    return;
+                }
+            };
+
+            for (column, text) in texts.iter().enumerate().take(right + 1).skip(left) {
+                if !text.is_empty() {
                     cells.push((row, column, String::new()));
                 }
-            });
+            }
         }
 
         if !cells.is_empty() {
@@ -767,6 +879,11 @@ impl Grid {
 
     pub fn paste(&mut self, text: &str) {
         if !self.can_edit() || text.is_empty() {
+            return;
+        }
+
+        if text.len() > MAX_CLIPBOARD {
+            self.notice = Some("This is too much text to paste into a table.".to_owned());
             return;
         }
 
@@ -900,6 +1017,11 @@ impl Grid {
         if x < self.body.x {
             self.anchor = (cell.0, 0);
             self.caret = (cell.0, self.column_count().saturating_sub(1));
+            self.whole = Some(WholeRows {
+                anchor: self.anchor,
+                caret: self.caret,
+                all: false,
+            });
             return;
         }
 
@@ -1542,6 +1664,11 @@ impl Grid {
         ui.label(font, inner, &text[..text.floor_char_boundary(2000)], theme.text);
     }
 
+    /// Shows other names of sheets, a part of the bar at a time.
+    pub fn scroll_sheets(&mut self, direction: i32) {
+        self.sheets_x += direction * self.body.w / 2;
+    }
+
     fn draw_sheets(&mut self, ui: &mut Ui, bar: Rect) {
         let Source::Book(book) = &self.source else {
             return;
@@ -1557,19 +1684,44 @@ impl Grid {
             .iter()
             .map(|s| ui.text.width(font, &s.name).ceil() as i32 + ui.px(28.0))
             .collect();
-        // Start late enough that the active sheet is visible.
-        let end: i32 = (0..=book.sheet)
-            .filter(|i| !sheets[*i].hidden)
-            .map(|i| widths[i])
-            .sum();
-        let mut x = bar.x + ui.px(8.0) - (end + ui.px(16.0) - bar.w).max(0);
+        let shown = |i: &usize| !sheets[*i].hidden;
+        let total: i32 = (0..sheets.len()).filter(shown).map(|i| widths[i]).sum();
+        let mut names = bar;
+        let most = total + ui.px(16.0) - bar.w;
+
+        if most > 0 {
+            // Not all names fit, so there are buttons to scroll them.
+            let size = ui.px(26.0);
+
+            for (icon, delta) in [('\u{E76C}', 1), ('\u{E76B}', -1)] {
+                let button = names.cut_right(size);
+
+                if ui.hit(button, Action::ScrollSheets(delta), Cursor::Arrow) {
+                    ui.canvas.fill(button, theme.hover);
+                }
+
+                ui.icon(button, icon, 10.0, theme.muted);
+            }
+        }
+
+        let most = (total + ui.px(16.0) - names.w).max(0);
+
+        if std::mem::take(&mut self.reveal_sheet) {
+            let start: i32 = (0..book.sheet).filter(shown).map(|i| widths[i]).sum();
+            let end = start + widths[book.sheet] + ui.px(16.0);
+            self.sheets_x = self.sheets_x.clamp(end - names.w, start.max(end - names.w));
+        }
+
+        self.sheets_x = self.sheets_x.clamp(0, most);
+        ui.canvas.push_clip(names);
+        let mut x = names.x + ui.px(8.0) - self.sheets_x;
 
         for (i, sheet) in sheets.iter().enumerate().filter(|(_, s)| !s.hidden) {
             let rect = Rect::new(x, bar.y, widths[i], bar.h);
             x += widths[i];
             let active = i == book.sheet;
             let hovered = ui.hit(
-                rect.intersect(bar),
+                rect.intersect(names),
                 if active { Action::Nothing } else { Action::Sheet(i) },
                 Cursor::Hand,
             );

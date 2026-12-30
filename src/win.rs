@@ -5,6 +5,8 @@ use crate::settings::{self, Settings};
 use crate::ui::{Cursor, Mods};
 use kilat_core::canvas::{Image, Rect};
 use std::cell::{Cell, RefCell};
+use std::ffi::OsString;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use windows::Win32::Foundation::*;
@@ -156,9 +158,14 @@ impl Window {
     }
 
     /// False when the text did not get there, mostly because another program uses the clipboard.
+    /// The clipboard ends a text at its first NUL character, so such a text is refused.
     pub fn set_clipboard(&self, text: &str) -> bool {
         if text.is_empty() {
             return true;
+        }
+
+        if text.contains('\0') {
+            return false;
         }
 
         let Some(hwnd) = self.handle() else {
@@ -169,25 +176,27 @@ impl Window {
         let units: Vec<u16> = text.encode_utf16().chain([0]).collect();
 
         unsafe {
-            if !open_clipboard(hwnd) {
+            let Ok(memory) = GlobalAlloc(GMEM_MOVEABLE, units.len() * 2) else {
                 return false;
-            }
-
-            let _ = EmptyClipboard();
+            };
+            let target = GlobalLock(memory) as *mut u16;
             let mut done = false;
 
-            if let Ok(memory) = GlobalAlloc(GMEM_MOVEABLE, units.len() * 2) {
-                let target = GlobalLock(memory) as *mut u16;
+            if !target.is_null() {
+                std::ptr::copy_nonoverlapping(units.as_ptr(), target, units.len());
+                let _ = GlobalUnlock(memory);
 
-                if !target.is_null() {
-                    std::ptr::copy_nonoverlapping(units.as_ptr(), target, units.len());
-                    let _ = GlobalUnlock(memory);
-                    // From here on the memory belongs to Windows.
+                if open_clipboard(hwnd) {
+                    let _ = EmptyClipboard();
                     done = SetClipboardData(CF_UNICODETEXT.0 as u32, Some(HANDLE(memory.0))).is_ok();
+                    let _ = CloseClipboard();
                 }
             }
 
-            let _ = CloseClipboard();
+            // After a success the memory belongs to Windows.
+            if !done {
+                let _ = GlobalFree(Some(memory));
+            }
 
             done
         }
@@ -436,12 +445,11 @@ pub fn hand_over(paths: &[PathBuf]) -> bool {
             return false;
         };
 
-        let text: String = paths
+        // As Windows writes them, each with a zero behind it.
+        let units: Vec<u16> = paths
             .iter()
-            .filter_map(|p| p.to_str())
-            .collect::<Vec<_>>()
-            .join("\n");
-        let units: Vec<u16> = text.encode_utf16().collect();
+            .flat_map(|p| p.as_os_str().encode_wide().chain([0]))
+            .collect();
         let data = COPYDATASTRUCT {
             dwData: COPY_PATHS,
             cbData: units.len() as u32 * 2,
@@ -985,14 +993,15 @@ fn handle(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
             } else {
                 unsafe { std::slice::from_raw_parts(data.lpData as *const u16, data.cbData as usize / 2) }
             };
-            let paths = String::from_utf16_lossy(units)
-                .lines()
-                .map(PathBuf::from)
+            let paths = units
+                .split(|u| *u == 0)
+                .filter(|p| !p.is_empty())
+                .map(|p| PathBuf::from(OsString::from_wide(p)))
                 .collect();
             // Through the queue, because the sender waits for the answer, and a dialog may be open.
-            let sent = PROXY.with_borrow(|p| p.as_ref().map(|p| p.send(Msg::Open(paths))));
+            let sent = PROXY.with_borrow(|p| p.as_ref().is_some_and(|p| p.send(Msg::Open(paths))));
 
-            LRESULT(sent.is_some() as isize)
+            LRESULT(sent as isize)
         }
         WM_QUERYENDSESSION => {
             let ready = with_app(|app| app.prepare_shutdown(&settings::folder().join("recovered")));
@@ -1017,6 +1026,8 @@ fn handle(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
             done
         }
         WM_DESTROY => {
+            // A second start has to open its own window from now on.
+            PROXY.set(None);
             unsafe { PostQuitMessage(0) };
             done
         }
