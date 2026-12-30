@@ -21,6 +21,8 @@ const MAX_COPY: u64 = 2_000_000;
 const MAX_CLEAR: u64 = 100_000;
 /// The most text that goes to or comes from the clipboard at once.
 const MAX_CLIPBOARD: usize = 64 << 20;
+/// How much of a cell is drawn: at least the 1,024 characters that Excel shows.
+const MAX_SHOWN_BYTES: usize = 4096;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum GridMove {
@@ -1881,9 +1883,17 @@ impl Book {
             },
         };
 
+        let mut text = self.workbook.format(cell);
+
+        // Thousands of cells can share one long text, and a row keeps those of all its cells, also
+        // of the hidden ones.
+        if text.len() > MAX_SHOWN_BYTES {
+            text = text[..text.floor_char_boundary(MAX_SHOWN_BYTES)].to_owned();
+        }
+
         Shown {
             column,
-            text: self.workbook.format(cell),
+            text,
             number: matches!(cell.value, Value::Number(_)),
             right,
             center,
@@ -2327,6 +2337,20 @@ mod tests {
             pictures > 30 && pictures as i64 <= chart::SHOWN_PIXELS / (890 * 590),
             "{pictures}"
         );
+    }
+
+    #[test]
+    fn only_the_start_of_a_very_long_text_is_kept_for_drawing() {
+        let grid = grid();
+        let Source::Book(book) = &grid.source else {
+            unreachable!()
+        };
+        let long = "é".repeat(100_000);
+        let cell = Cell {
+            value: Value::Text(&long),
+            style: 0,
+        };
+        assert_eq!(book.shown(0, &cell).text.len(), 4096);
     }
 
     #[test]
