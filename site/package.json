@@ -1,0 +1,11 @@
+{
+  "name": "kilat-site",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "check": "cf deploy ./public --profile risan --dry-run"
+  },
+  "devDependencies": {
+    "cf": "^1.4.0"
+  }
+}
