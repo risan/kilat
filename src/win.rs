@@ -438,7 +438,6 @@ pub fn hand_over(paths: &[PathBuf]) -> bool {
 /// Opens the window and runs until it is closed.
 pub fn run(settings: Settings, paths: Vec<PathBuf>) -> anyhow::Result<()> {
     unsafe {
-        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         // Dialogs, dropping files and picture codecs need COM.
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let instance: HINSTANCE = GetModuleHandleW(None)?.into();
