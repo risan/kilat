@@ -1,0 +1,2 @@
+function sharedThing() {}
+function onlyInDist() {}

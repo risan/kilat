@@ -1,0 +1,408 @@
+//! Python.
+
+use super::DefKind;
+use super::parsed::{Place, Reader};
+use crate::syntax::Kind;
+
+struct Open {
+    /// How far the `def` or `class` is indented; its body is indented more.
+    indent: usize,
+    class: bool,
+    place: Place,
+}
+
+pub fn parse(reader: &mut Reader) {
+    let mut stack: Vec<Open> = Vec::new();
+    let file = reader.whole_file();
+    // Inside brackets a new line is not a new statement.
+    let mut group = 0;
+
+    for index in 0..reader.len() {
+        let first = index >= group && (index == 0 || reader.line(index) > reader.line(index - 1));
+
+        if first {
+            let indent = indent(reader, index);
+
+            while stack.last().is_some_and(|open| open.indent >= indent) {
+                stack.pop();
+            }
+        }
+
+        let (place, class) = stack
+            .last()
+            .map_or((&file, false), |open| (&open.place, open.class));
+        let place = place.clone();
+
+        if matches!(reader.sign(index), b'(' | b'[' | b'{') {
+            group = group.max(reader.close(index));
+        }
+
+        if reader.kind(index) == Some(Kind::Keyword) {
+            match reader.word(index) {
+                "def" if reader.is_name(index + 1) => {
+                    let place = function(reader, index, &place, class);
+                    stack.push(Open {
+                        indent: line_indent(reader, index),
+                        class: false,
+                        place,
+                    });
+                }
+                "class" if reader.is_name(index + 1) => {
+                    reader.add(index + 1, DefKind::Type, &place);
+                    let owner = reader.range(index + 1);
+                    let scope = block(reader, index);
+                    reader.out.bodies.push((owner.clone(), scope.clone()));
+                    // A method does not see the names of its class without `self`.
+                    let place = Place {
+                        scope,
+                        owner: Some(owner),
+                        local: place.local,
+                    };
+                    stack.push(Open {
+                        indent: line_indent(reader, index),
+                        class: true,
+                        place,
+                    });
+                }
+                "import" if first => modules(reader, index, &place),
+                "from" if first => names_from(reader, index, &place),
+                "lambda" => lambda(reader, index, &place),
+                "for" => {
+                    let scope = enclosing_group(reader, index);
+                    let place = scope.map_or(place.clone(), |scope| place.function(scope));
+                    targets(reader, index + 1, "in", &place);
+                }
+                "as" if reader.is_name(index + 1) => {
+                    let start = reader.range(index + 1).start;
+                    let imported = reader
+                        .out
+                        .decls
+                        .iter()
+                        .rev()
+                        .take(50)
+                        .any(|decl| decl.name.start == start);
+
+                    if !imported {
+                        reader.add_first_value(index + 1, DefKind::Variable, &place);
+                    }
+                }
+                "type" if reader.is_name(index + 1) => {
+                    reader.add(index + 1, DefKind::Type, &place);
+                }
+                _ => {}
+            }
+
+            continue;
+        }
+
+        if first && reader.word(index) == "self" && reader.is(index + 1, b'.') {
+            attribute(reader, index + 2, &place);
+        } else if first {
+            assignment(reader, index, &place, class);
+        } else if reader.is_name(index) && reader.are(index + 1, b":=") {
+            reader.add_first_value(index, DefKind::Variable, &place);
+        }
+    }
+}
+
+/// The columns before the first word on the line of this token.
+fn indent(reader: &Reader, index: usize) -> usize {
+    let start = reader.range(index).start;
+    let line = reader.text[..start].rfind('\n').map_or(0, |at| at + 1);
+    start - line
+}
+
+fn line_indent(reader: &Reader, index: usize) -> usize {
+    let start = reader.range(index).start;
+    let line = reader.text[..start].rfind('\n').map_or(0, |at| at + 1);
+    let text = &reader.text[line..start];
+    text.len() - text.trim_start().len()
+}
+
+/// From a `def` or `class` to the end of the lines that are indented more.
+fn block(reader: &Reader, keyword: usize) -> std::ops::Range<usize> {
+    let start = reader.range(keyword).start;
+    let own = line_indent(reader, keyword);
+    let mut offset = start
+        + reader.text[start..]
+            .find('\n')
+            .map_or(reader.text.len() - start, |at| at + 1);
+    let mut depth = 0usize;
+
+    // The head may go on over several lines, down to the closing parenthesis alone.
+    for at in keyword..reader.len() {
+        match reader.sign(at) {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+            b':' if depth == 0 => {
+                offset = offset.max(reader.range(at).end);
+                break;
+            }
+            _ => {}
+        }
+    }
+
+    let mut end = offset;
+
+    for line in reader.text[offset..].split_inclusive('\n') {
+        let text = line.trim();
+        let same_line = end == offset && !reader.text[..offset].ends_with('\n');
+
+        if !same_line
+            && !text.is_empty()
+            && !text.starts_with('#')
+            && line.len() - line.trim_start().len() <= own
+        {
+            break;
+        }
+
+        end += line.len();
+    }
+
+    start..end
+}
+
+fn function(reader: &mut Reader, keyword: usize, place: &Place, class: bool) -> Place {
+    let name = keyword + 1;
+
+    if class {
+        reader.add_member(name, DefKind::Method, place);
+    } else {
+        reader.add(name, DefKind::Function, place);
+    }
+
+    let inner = place.function(block(reader, keyword));
+    let open = if reader.is(name + 1, b'[') {
+        reader.close(name + 1) + 1
+    } else {
+        name + 1
+    };
+
+    if reader.is(open, b'(') {
+        parameters(reader, open + 1, reader.close(open), &inner);
+    }
+
+    inner
+}
+
+fn parameters(reader: &mut Reader, start: usize, end: usize, place: &Place) {
+    let mut index = start;
+
+    while index < end {
+        while matches!(reader.sign(index), b'*' | b'/' | b',') && index < end {
+            index += 1;
+        }
+
+        if reader.is_name(index) && index < end {
+            reader.add_first_value(index, DefKind::Variable, place);
+        }
+
+        while index < end && !reader.is(index, b',') {
+            index = if matches!(reader.sign(index), b'(' | b'[' | b'{') {
+                reader.close(index)
+            } else {
+                index
+            } + 1;
+        }
+
+        index += 1;
+    }
+}
+
+fn lambda(reader: &mut Reader, keyword: usize, place: &Place) {
+    let limit = reader.len().min(keyword + 100);
+    let Some(colon) = (keyword..limit).find(|at| reader.is(*at, b':')) else {
+        return;
+    };
+    let mut end = reader.expression_end(colon + 1);
+
+    // Without a bracket or a comma the line ends the lambda.
+    if let Some(next) = (colon + 1..end).find(|at| reader.line(*at) > reader.line(at - 1)) {
+        end = next;
+    }
+
+    let place = place.function(reader.span(keyword, end.max(1) - 1));
+    parameters(reader, keyword + 1, colon, &place);
+}
+
+/// `[x for x in xs]`: the names live between the brackets.
+fn enclosing_group(reader: &Reader, index: usize) -> Option<std::ops::Range<usize>> {
+    if index == 0
+        || reader.line(index) > reader.line(index - 1) && indent(reader, index) == line_indent(reader, index)
+    {
+        // Still a comprehension when a bracket is open around it.
+        let open = (index.saturating_sub(200)..index)
+            .rev()
+            .find(|at| reader.close(*at) > index && is_open(reader, *at));
+        return open.map(|open| reader.span(open, reader.close(open)));
+    }
+
+    let open = (index.saturating_sub(500)..index)
+        .rev()
+        .find(|at| is_open(reader, *at) && reader.close(*at) > index)?;
+    Some(reader.span(open, reader.close(open)))
+}
+
+fn is_open(reader: &Reader, index: usize) -> bool {
+    matches!(reader.sign(index), b'(' | b'[' | b'{')
+}
+
+/// Adds the names up to a keyword: `for a, (b, c) in ...`.
+fn targets(reader: &mut Reader, start: usize, end: &str, place: &Place) {
+    for index in start..reader.len().min(start + 50) {
+        if reader.is_keyword(index, end) {
+            return;
+        }
+
+        if reader.is_name(index) && !reader.is(index + 1, b'.') && !reader.is(index - 1, b'.') {
+            reader.add_first_value(index, DefKind::Variable, place);
+        }
+    }
+}
+
+/// `import a.b, c as d`
+fn modules(reader: &mut Reader, keyword: usize, place: &Place) {
+    let line = reader.line(keyword);
+    let mut index = keyword + 1;
+
+    while index < reader.len() && reader.line(index) == line {
+        let (module, after) = dotted(reader, index);
+
+        if after == index {
+            return;
+        }
+
+        if reader.word(after) == "as" {
+            reader.add_import(after + 1, &module, None, place);
+            index = after + 3;
+        } else {
+            // `import a.b` binds `a`, but the way to `b` is what a reader wants.
+            for at in (index..after).step_by(2) {
+                let part = reader.text[reader.span(index, at)].to_owned();
+                reader.add_import(at, &part, None, place);
+            }
+
+            index = after + 1;
+        }
+    }
+}
+
+/// `a.b.c` or `..a`, and the index after it.
+fn dotted(reader: &Reader, start: usize) -> (String, usize) {
+    let mut index = start;
+
+    while reader.is(index, b'.') || reader.is_name(index) && (index == start || reader.is(index - 1, b'.')) {
+        index += 1;
+    }
+
+    if index == start {
+        (String::new(), start)
+    } else {
+        (reader.text[reader.span(start, index - 1)].to_owned(), index)
+    }
+}
+
+/// `from a.b import c, d as e`
+fn names_from(reader: &mut Reader, keyword: usize, place: &Place) {
+    let (module, after) = dotted(reader, keyword + 1);
+
+    if reader.word(after) != "import" {
+        return;
+    }
+
+    for at in keyword + 1..after {
+        if reader.is_name(at) {
+            let part = reader.text[reader.span(keyword + 1, at)].to_owned();
+            // Not a name of this file, but the cursor may be on it.
+            reader.add_import(
+                at,
+                &part,
+                None,
+                &Place {
+                    scope: reader.range(at),
+                    ..place.clone()
+                },
+            );
+        }
+    }
+
+    let group = reader.is(after + 1, b'(');
+    let end = if group {
+        reader.close(after + 1)
+    } else {
+        reader.len()
+    };
+    let mut index = after + 1 + usize::from(group);
+
+    while index < end && (group || reader.line(index) == reader.line(keyword)) {
+        let renamed = reader.word(index + 1) == "as";
+        let local = index + if renamed { 2 } else { 0 };
+
+        if reader.is_name(local) || reader.is(local, b'*') {
+            reader.add_import(local, &module, Some(reader.word(index)), place);
+        }
+
+        index = local + 2;
+    }
+}
+
+/// `self.name = ...` in a method.
+fn attribute(reader: &mut Reader, index: usize, place: &Place) {
+    let assigned = reader.is(index + 1, b'=') && !reader.is(index + 2, b'=') || reader.is(index + 1, b':');
+    let Some(owner) = place.owner.clone() else {
+        return;
+    };
+    let name = reader.word(index);
+    let known = reader.out.decls.iter().rev().take(200).any(|decl| {
+        decl.member && decl.owner.as_ref() == Some(&owner) && &reader.text[decl.name.clone()] == name
+    });
+
+    if assigned && !known {
+        let hint = reader.type_after(index);
+        let decl = reader.add_member(index, DefKind::Variable, place);
+        decl.local = false;
+        decl.listed = true;
+        decl.type_name = hint;
+    }
+}
+
+/// `name = ...`, `name: Type = ...` and `a, b = ...`
+fn assignment(reader: &mut Reader, start: usize, place: &Place, class: bool) {
+    let line = reader.line(start);
+    let annotated = reader.is(start + 1, b':') && reader.is_name(start) && !reader.is(start + 2, b'=');
+    let equals = (start..reader.len().min(start + 60))
+        .take_while(|at| {
+            reader.line(*at) == line && !matches!(reader.sign(*at), b'.' | b'(' | b'{' | b'[' | b':')
+        })
+        .find(|at| reader.is(*at, b'='));
+
+    let end = match equals {
+        Some(at) if !reader.is(at + 1, b'=') && (at == start + 1 || reader.sign(at - 1) == 0) => at,
+        _ if annotated => start + 1,
+        _ => return,
+    };
+
+    for index in start..end {
+        if !reader.is_name(index) {
+            continue;
+        }
+
+        let kind = if reader.kind(index) == Some(Kind::Constant) {
+            DefKind::Constant
+        } else {
+            DefKind::Variable
+        };
+
+        if class {
+            let hint = reader.type_after(index);
+            reader.add_member(index, kind, place).type_name = hint;
+        } else {
+            reader.add_first_value(index, kind, place);
+        }
+    }
+
+    // `a = b = 1`
+    if equals.is_some() && reader.is(end + 2, b'=') && !reader.is(end + 3, b'=') {
+        assignment(reader, end + 1, place, class);
+    }
+}
