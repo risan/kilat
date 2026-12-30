@@ -47,7 +47,7 @@ pub struct Sidebar {
     options: Query,
     job: u64,
     cancel: Arc<AtomicBool>,
-    searching: bool,
+    pub searching: bool,
     error: Option<String>,
     found: Vec<FileMatches>,
     /// Index of the first row of each file in `found`.
@@ -264,6 +264,27 @@ impl Sidebar {
         }
     }
 
+    pub fn summary(&self) -> String {
+        match &self.error {
+            Some(_) => "This is not a valid pattern.".to_owned(),
+            None if self.options.text.is_empty() => String::new(),
+            None if self.found.is_empty() && self.searching => "Searching…".to_owned(),
+            None if self.found.is_empty() => "Nothing found.".to_owned(),
+            None => {
+                let more = if self.matches >= MAX_MATCHES {
+                    "more than "
+                } else {
+                    ""
+                };
+                format!(
+                    "{more}{} matches in {} files",
+                    self.matches.min(MAX_MATCHES),
+                    self.found.len()
+                )
+            }
+        }
+    }
+
     pub fn click_match(&mut self, row: usize) -> Option<(PathBuf, usize, Range<usize>)> {
         self.chosen = Some(row);
         let file = self.starts.partition_point(|s| *s <= row).checked_sub(1)?;
@@ -469,25 +490,7 @@ impl Sidebar {
         let mut info = area.cut_top(ui.px(28.0));
         info.cut_left(pad);
         info.cut_right(pad);
-        let text = match &self.error {
-            Some(_) => "This is not a valid pattern.".to_owned(),
-            None if self.options.text.is_empty() => String::new(),
-            None if self.found.is_empty() && self.searching => "Searching…".to_owned(),
-            None if self.found.is_empty() => "Nothing found.".to_owned(),
-            None => {
-                let more = if self.matches >= MAX_MATCHES {
-                    "more than "
-                } else {
-                    ""
-                };
-                format!(
-                    "{more}{} matches in {} files",
-                    self.matches.min(MAX_MATCHES),
-                    self.found.len()
-                )
-            }
-        };
-        ui.label(font, info, &text, theme.muted);
+        ui.label(font, info, &self.summary(), theme.muted);
 
         let code = ui
             .text

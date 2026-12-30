@@ -108,6 +108,22 @@ fn step(app: &mut App, line: &str, folder: &Path) -> Result<()> {
                 bail!("the file has {text:?}");
             }
         }
+        // Prints how long the project search takes.
+        "search" => {
+            app.run(crate::app::Cmd::ProjectSearch);
+            let started = Instant::now();
+
+            for c in rest.chars() {
+                app.text_input(&c.to_string());
+            }
+
+            while app.sidebar.searching {
+                app.receive();
+                std::thread::sleep(Duration::from_millis(1));
+            }
+
+            println!("search {rest}: {} ms, {}", started.elapsed().as_millis(), app.sidebar.summary());
+        }
         "check-disk" => app.check_disk(),
         "expect-title" => {
             let title = app.tab().map(|t| t.title.clone()).unwrap_or_default();
