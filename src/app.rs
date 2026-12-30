@@ -464,15 +464,23 @@ pub fn started_jobs() -> usize {
     STARTED.load(Ordering::Acquire)
 }
 
+/// Counts a job as done, also when it crashed.
+struct Job;
+
+impl Drop for Job {
+    fn drop(&mut self) {
+        WORKING.fetch_sub(1, Ordering::Release);
+    }
+}
+
 fn spawn<F: FnOnce() + Send + 'static>(name: &str, work: F) {
     fn run<F: FnOnce()>(work: &Mutex<Option<F>>) {
         let work = work.lock().unwrap().take();
 
         if let Some(work) = work {
+            let _job = Job;
             work();
         }
-
-        WORKING.fetch_sub(1, Ordering::Release);
     }
 
     WORKING.fetch_add(1, Ordering::Relaxed);

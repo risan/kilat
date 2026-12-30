@@ -61,13 +61,13 @@ struct Edit {
     original: String,
 }
 
-/// A selection of whole rows. Wider rows may be found later.
+/// A selection of whole rows or columns. More rows and wider ones may be found later.
 #[derive(Clone, Copy)]
-struct WholeRows {
+struct Whole {
     anchor: (u64, usize),
     caret: (u64, usize),
-    /// The selection is the whole table.
-    all: bool,
+    rows: bool,
+    columns: bool,
 }
 
 /// What stays the same when the file is indexed again: selection, scroll position, column widths.
@@ -100,7 +100,7 @@ pub struct Grid {
     place: Option<Place>,
     /// A line and a byte in it, as the project search counts them.
     wanted_line: Option<(usize, usize)>,
-    whole: Option<WholeRows>,
+    whole: Option<Whole>,
     /// How far the names of the sheets are scrolled, and whether the active one must be visible.
     sheets_x: i32,
     reveal_sheet: bool,
@@ -589,10 +589,11 @@ impl Grid {
             self.row_count().saturating_sub(1),
             self.column_count().saturating_sub(1),
         );
-        self.whole = Some(WholeRows {
+        self.whole = Some(Whole {
             anchor: self.anchor,
             caret: self.caret,
-            all: true,
+            rows: true,
+            columns: true,
         });
     }
 
@@ -656,7 +657,7 @@ impl Grid {
             .whole
             .filter(|w| (w.anchor, w.caret) == (self.anchor, self.caret));
 
-        if whole.is_some_and(|w| w.all) {
+        if whole.is_some_and(|w| w.columns) {
             if self.is_loading() {
                 self.notice = Some("The table is still loading. Copy it again when it is done.".to_owned());
                 return None;
@@ -686,7 +687,7 @@ impl Grid {
                     return None;
                 }
             };
-            let end = if whole.is_some() {
+            let end = if whole.is_some_and(|w| w.rows) {
                 cells.len().max(right + 1)
             } else {
                 right + 1
@@ -1011,16 +1012,23 @@ impl Grid {
         if y < self.body.y && x >= self.body.x {
             self.anchor = (0, cell.1);
             self.caret = (self.row_count().saturating_sub(1), cell.1);
+            self.whole = Some(Whole {
+                anchor: self.anchor,
+                caret: self.caret,
+                rows: false,
+                columns: true,
+            });
             return;
         }
 
         if x < self.body.x {
             self.anchor = (cell.0, 0);
             self.caret = (cell.0, self.column_count().saturating_sub(1));
-            self.whole = Some(WholeRows {
+            self.whole = Some(Whole {
                 anchor: self.anchor,
                 caret: self.caret,
-                all: false,
+                rows: true,
+                columns: false,
             });
             return;
         }
