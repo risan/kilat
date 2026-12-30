@@ -1,0 +1,12 @@
+{
+  "name": "kilat-art",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "render": "node render.js"
+  },
+  "devDependencies": {
+    "playwright": "1.66.1",
+    "three": "0.188.0"
+  }
+}
