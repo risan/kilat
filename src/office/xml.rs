@@ -21,6 +21,8 @@ struct NodeData {
 
 #[derive(Default)]
 pub struct Tree {
+    /// Elements that were too deep are missing.
+    pub cut: bool,
     nodes: Vec<NodeData>,
     attrs: Vec<(Span, Span)>,
     /// Names and attribute values.
@@ -43,6 +45,23 @@ pub fn reader<R: BufRead>(input: R) -> Reader<R> {
     config.allow_dangling_amp = true;
 
     reader
+}
+
+/// Fails at the end of a part that stops inside an element, which the XML reader itself accepts.
+#[derive(Default)]
+pub struct Nesting(usize);
+
+impl Nesting {
+    pub fn see(&mut self, event: &Event) -> Result<()> {
+        match event {
+            Event::Start(_) => self.0 += 1,
+            Event::End(_) => self.0 = self.0.saturating_sub(1),
+            Event::Eof if self.0 > 0 => bail!("a part of the file is incomplete"),
+            _ => {}
+        }
+
+        Ok(())
+    }
 }
 
 pub fn push_reference(out: &mut String, reference: &BytesRef) {
@@ -88,6 +107,7 @@ impl Tree {
         self.attrs.clear();
         self.strings.clear();
         self.text.clear();
+        self.cut = false;
 
         let mut open = Vec::new();
         if let Some(root) = root {
@@ -115,6 +135,7 @@ impl Tree {
             match reader.read_event_into(&mut buf)? {
                 Event::Start(_) if too_deep > 0 || open.len() >= MAX_DEPTH => {
                     too_deep += 1;
+                    self.cut = true;
                 }
                 Event::End(_) if too_deep > 0 => {
                     too_deep -= 1;
@@ -149,6 +170,7 @@ impl Tree {
                 Event::GeneralRef(reference) if too_deep == 0 => {
                     push_reference(&mut self.text, &reference);
                 }
+                Event::Eof if !open.is_empty() => bail!("a part of the file is incomplete"),
                 Event::Eof => return Ok(()),
                 _ => {}
             }

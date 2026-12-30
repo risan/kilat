@@ -255,6 +255,7 @@ impl Grid {
                 book.blocks.push(Arc::new(block));
             }
             SheetEvent::Merges(merges) => book.merges = merges,
+            SheetEvent::HiddenRows(_) => {}
             SheetEvent::Charts(charts) => {
                 book.charts = charts.into_iter().map(chart::ChartBox::new).collect();
                 self.edges.clear();
@@ -1884,6 +1885,8 @@ mod tests {
             legend: None,
             value_format: "General".into(),
             second_format: "General".into(),
+            date1904: false,
+            unsupported: None,
             plots: vec![Plot {
                 kind: ChartKind::Column,
                 grouping: Grouping::Clustered,

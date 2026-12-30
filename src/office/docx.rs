@@ -4,12 +4,12 @@ use super::color::{self, Theme};
 use super::docx_styles::{ParaProps, RunProps, StyleSheet, TableProps, symbol};
 use super::file::SharedFile;
 use super::numbering::Numbering;
-use super::package::{Package, Relations, first_of_kind};
+use super::package::{Package, Relations};
 use super::word::{
     Align, Block, Document, Inline, MAX_ITEMS, MAX_TEXT, Paragraph, TOO_LARGE, Table, TableCell, TextStyle,
     UNREADABLE,
 };
-use super::xml::{self, Node, Tree};
+use super::xml::{self, Nesting, Node, Tree};
 use anyhow::{Result, bail};
 use quick_xml::events::Event;
 use std::collections::HashMap;
@@ -77,7 +77,7 @@ pub fn open(file: SharedFile) -> Result<Document> {
     }
 
     let relations = package.relations(&main);
-    let part = |kind: &str| first_of_kind(&relations, kind).and_then(|part| package.tree(part).ok());
+    let part = |kind: &str| package.related(&relations, kind);
     let theme = part("theme").map_or_else(Theme::default, |tree| Theme::read(&tree));
     let styles = StyleSheet::read(part("styles").as_ref(), &theme);
     let numbering = Numbering::read(part("numbering").as_ref(), &styles);
@@ -130,20 +130,35 @@ impl Converter<'_> {
         let mut buf = Vec::new();
         let mut tree = Tree::default();
         let mut in_body = false;
+        let mut has_body = false;
+        let mut nesting = Nesting::default();
         while self.items_left > 0 {
             buf.clear();
-            match reader.read_event_into(&mut buf)? {
+            let event = reader.read_event_into(&mut buf)?;
+            // A block is read to its end right here, so it does not count.
+            if !(in_body && matches!(event, Event::Start(_))) {
+                nesting.see(&event)?;
+            }
+
+            match event {
                 Event::Start(element) if in_body => {
                     let result = tree.fill(&mut reader, Some(&element));
+                    if tree.cut {
+                        self.package.mark_incomplete();
+                    }
+
                     if let Some(node) = tree.root() {
                         self.read_block(node, Surroundings::default(), out);
                     }
 
                     result?;
                 }
-                Event::Start(element) => in_body = element.local_name().as_ref() == "body",
+                Event::Start(element) => {
+                    in_body = element.local_name().as_ref() == "body";
+                    has_body |= in_body;
+                }
                 Event::End(element) if element.local_name().as_ref() == "body" => in_body = false,
-                Event::Eof if in_body => bail!("the document is incomplete"),
+                Event::Eof if !has_body => bail!("the document has no content"),
                 Event::Eof => break,
                 _ => {}
             }
@@ -161,6 +176,14 @@ impl Converter<'_> {
         }
 
         self.items_left > 0
+    }
+
+    /// Counts one more thing that the document keeps.
+    fn take_item(&mut self) -> bool {
+        let left = self.items_left > 0;
+        self.items_left = self.items_left.saturating_sub(1);
+
+        left
     }
 
     fn read_blocks(&mut self, parent: Node, around: Surroundings, out: &mut Vec<Block>) {
@@ -217,11 +240,10 @@ impl Converter<'_> {
     }
 
     fn read_paragraph(&mut self, node: Node, around: Surroundings, out: &mut Vec<Block>) {
-        if self.items_left == 0 {
+        if !self.take_item() {
             return;
         }
 
-        self.items_left -= 1;
         let settings = node.child("pPr");
         let style_id = settings.and_then(|settings| settings.child_val("pStyle"));
         let style = self.styles.paragraph(style_id);
@@ -386,7 +408,11 @@ impl Converter<'_> {
                 }
                 "tab" | "ptab" => self.push(Inline::Tab, line),
                 "br" => match node.attr("type") {
-                    Some("page") => line.page_breaks.push(line.content.len()),
+                    Some("page") => {
+                        if self.take_item() {
+                            line.page_breaks.push(line.content.len());
+                        }
+                    }
                     _ => self.push(Inline::LineBreak, line),
                 },
                 "cr" => self.push(Inline::LineBreak, line),
@@ -429,8 +455,7 @@ impl Converter<'_> {
     }
 
     fn push(&mut self, inline: Inline, line: &mut Line) {
-        if self.items_left > 0 {
-            self.items_left -= 1;
+        if self.take_item() {
             line.content.push(inline);
         }
     }
@@ -498,8 +523,10 @@ impl Converter<'_> {
                     } else {
                         own.and_then(emu_size)
                     };
-                    if let Some(id) = node.find("blip").and_then(|blip| blip.attr("embed")) {
-                        self.push_image(id, size, line);
+                    // A linked picture has no `embed`, and is not shown.
+                    match node.find("blip").and_then(|blip| blip.attr("embed")) {
+                        Some(id) => self.push_image(id, size, line),
+                        None => self.package.mark_incomplete(),
                     }
                 }
                 "shape" | "rect" => self.read_graphics(node, node.attr("style").and_then(vml_size), line),
@@ -515,6 +542,7 @@ impl Converter<'_> {
 
     fn push_image(&mut self, id: &str, size: Option<(f32, f32)>, line: &mut Line) {
         let Some(relation) = self.relations.get(id).filter(|relation| !relation.external) else {
+            self.package.mark_incomplete();
             return;
         };
 
@@ -533,9 +561,13 @@ impl Converter<'_> {
             }
         };
 
-        if let (Some(image), Some((width, height))) = (image, size.or(Some((0.0, 0.0)))) {
-            self.push(Inline::Image { image, width, height }, line);
-        }
+        let Some(image) = image else {
+            self.package.mark_incomplete();
+            return;
+        };
+
+        let (width, height) = size.unwrap_or_default();
+        self.push(Inline::Image { image, width, height }, line);
     }
 
     fn read_table(&mut self, node: Node, around: Surroundings) -> Option<Table> {
@@ -567,6 +599,10 @@ impl Converter<'_> {
                 continue;
             }
 
+            if !self.take_item() {
+                break;
+            }
+
             let mut cells = Vec::new();
             let mut columns_left = MAX_COLUMNS as u16;
             let skipped = settings.and_then(|settings| settings.child("gridBefore")?.number::<u16>("val"));
@@ -588,11 +624,10 @@ impl Converter<'_> {
                     break;
                 }
 
-                if self.items_left == 0 {
+                if !self.take_item() {
                     break;
                 }
 
-                self.items_left -= 1;
                 let conditions = look.conditions(index, row_count, column, cell_count);
                 let props = style.for_cell(&conditions);
                 table.borders |= cell

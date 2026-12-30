@@ -4,6 +4,8 @@ use std::path::PathBuf;
 
 #[path = "fixtures/office/damage.rs"]
 mod damage;
+#[path = "fixtures/office/memory.rs"]
+mod memory;
 
 fn fixture(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -16,6 +18,7 @@ struct Sheet {
     layout: Layout,
     blocks: Vec<RowBlock>,
     merges: Vec<CellRange>,
+    hidden: Vec<u32>,
     charts: Vec<Chart>,
 }
 
@@ -31,6 +34,7 @@ fn load(book: &Workbook, index: usize) -> Sheet {
             }
             SheetEvent::Rows(block) => sheet.blocks.push(block),
             SheetEvent::Merges(merges) => sheet.merges = merges,
+            SheetEvent::HiddenRows(rows) => sheet.hidden.extend(rows),
             SheetEvent::Charts(charts) => sheet.charts = charts,
         }
 
@@ -371,13 +375,7 @@ fn a_width_counts_only_for_its_own_columns() {
 
 #[test]
 fn a_whole_workbook_has_no_warning() {
-    for name in [
-        "styles.xlsx",
-        "charts.xlsx",
-        "by_hand.xlsx",
-        "view.xlsx",
-        "book.xls",
-    ] {
+    for name in ["styles.xlsx", "charts.xlsx", "view.xlsx", "book.xls"] {
         let book = Workbook::open(&fixture(name)).unwrap();
         (0..book.sheets().len()).for_each(|index| drop(load(&book, index)));
         assert_eq!(book.warning(), None, "{name}");
@@ -418,35 +416,82 @@ fn a_damaged_sheet_gives_its_rows_and_an_error() {
     }
 }
 
-/// The chart part of a sheet that has one, with these series.
-fn with_series(sheet: &str, series: &str) -> Vec<Chart> {
-    let cells = damage::with_part(&fixture("by_hand.xlsx"), "xl/worksheets/sheet1.xml", |out| {
-        out.push_str(&format!(
-            "<worksheet><sheetData>{sheet}</sheetData><drawing id='rId1'/></worksheet>"
-        ));
-    });
-    let chart = damage::with_part(&cells, "xl/charts/c.xml", |out| {
-        out.push_str(&format!(
-            "<chartSpace><chart><plotArea><lineChart>{series}</lineChart></plotArea></chart></chartSpace>"
-        ));
-    });
-    let book = Workbook::open(&chart).unwrap();
-    let charts = load(&book, 0).charts;
-    for copy in [cells, chart] {
-        let _ = std::fs::remove_file(copy);
+/// A copy of `by_hand.xlsx` with other parts, one after the other.
+fn changed(parts: &[(&str, &str)]) -> PathBuf {
+    let mut path = fixture("by_hand.xlsx");
+    for (step, (part, content)) in parts.iter().enumerate() {
+        let next = damage::with_part(&path, part, |out| out.push_str(content));
+        if step > 0 {
+            let _ = std::fs::remove_file(path);
+        }
+
+        path = next;
     }
 
-    charts
+    path
 }
+
+/// The first sheet of such a copy, and the warning after it was loaded.
+fn load_changed(parts: &[(&str, &str)]) -> (Sheet, Option<&'static str>) {
+    let copy = changed(parts);
+    let book = Workbook::open(&copy).unwrap();
+    let sheet = load(&book, 0);
+    let _ = std::fs::remove_file(copy);
+
+    (sheet, book.warning())
+}
+
+const WARNING: Option<&str> = Some("Part of this workbook could not be read.");
+
+fn worksheet(data: &str) -> String {
+    format!("<worksheet><sheetData>{data}</sheetData><drawing id='rId1'/></worksheet>")
+}
+
+fn chart_part(area: &str) -> String {
+    format!("<chartSpace><chart><plotArea>{area}</plotArea></chart></chartSpace>")
+}
+
+/// The chart part of a sheet that has one, with these series.
+fn with_series(sheet: &str, series: &str) -> Vec<Chart> {
+    let chart = chart_part(&format!("<lineChart>{series}</lineChart>"));
+    let parts = [
+        ("xl/worksheets/sheet1.xml", worksheet(sheet)),
+        ("xl/charts/c.xml", chart),
+    ];
+
+    load_changed(&parts.each_ref().map(|(part, content)| (*part, content.as_str())))
+        .0
+        .charts
+}
+
+/// The charts of a sheet with one chart part that has this plot area.
+fn with_area(area: &str) -> (Vec<Chart>, Option<&'static str>) {
+    let (sheet, warning) = load_changed(&[("xl/charts/c.xml", &chart_part(area))]);
+
+    (sheet.charts, warning)
+}
+
+/// A drawing with a chart for each of these relationship ids.
+fn drawing(ids: &[&str]) -> String {
+    let anchors = ids
+        .iter()
+        .map(|id| format!("<absoluteAnchor><ext cx='9525' cy='9525'/><chart id='{id}'/></absoluteAnchor>"));
+
+    format!("<wsDr>{}</wsDr>", anchors.collect::<String>())
+}
+
+const POINT: &str = "<ser><val><numLit><pt idx='0'><v>1</v></pt></numLit></val></ser>";
 
 /// Looking at every cell of the rows for each series would take minutes here.
 #[test]
 fn chart_values_in_wide_rows_are_found_fast() {
     let row = format!("<row>{}</row>", "<c><v>7</v></c>".repeat(16_384));
-    let series = "<ser><val><numRef><f>'A &amp; B'!$C$1:$C$40</f></numRef></val></ser>";
+    let ranges = vec!["'A &amp; B'!$C$1:$C$40"; 9000].join(",");
+    let series = format!("<ser><val><numRef><f>({ranges})</f></numRef></val></ser>");
     let started = std::time::Instant::now();
-    let charts = with_series(&row.repeat(40), &series.repeat(9000));
-    assert_eq!(charts[0].plots[0].series[8999].values, [Some(7.0); 40]);
+    let charts = with_series(&row.repeat(40), &series);
+    let values = &charts[0].plots[0].series[0].values;
+    assert_eq!((values.len(), values.last()), (360_000, Some(&Some(7.0))));
     assert!(started.elapsed().as_secs() < 15, "{:?}", started.elapsed());
 }
 
@@ -484,6 +529,275 @@ fn a_number_format_does_not_repeat_text_for_ever() {
     for copy in [copy, sheet] {
         let _ = std::fs::remove_file(copy);
     }
+}
+
+/// A stray end tag must not add the same text again, which takes memory without an end.
+#[test]
+fn stray_end_tags_do_not_repeat_shared_strings() {
+    let strings = format!(
+        "<sst><si><t>{}</t></si>{}</sst>",
+        "x".repeat(100_000),
+        "</si>".repeat(4000)
+    );
+    let sheet = "<worksheet><sheetData><row><c t='s'><v>0</v></c><c t='s'><v>5</v></c></row>\
+                 </sheetData></worksheet>";
+    let parts = [
+        ("xl/sharedStrings.xml", strings.as_str()),
+        ("xl/worksheets/sheet1.xml", sheet),
+    ];
+    let copy = changed(&parts);
+    let (book, peak) = memory::peak_of(|| Workbook::open(&copy).unwrap());
+    let _ = std::fs::remove_file(copy);
+    assert!(peak < 50 << 20, "{peak}");
+
+    let sheet = load(&book, 0);
+    assert_eq!(text(&book, &sheet, 0, 0).len(), 100_000);
+    assert_eq!(text(&book, &sheet, 0, 1), "");
+    assert_eq!(book.warning(), WARNING);
+}
+
+#[test]
+fn a_stray_end_tag_does_not_end_a_cell_again() {
+    let sheet = "<worksheet><sheetData><row><c><v>1</v></c></c></row></sheetData></worksheet>";
+    let (sheet, warning) = load_changed(&[("xl/worksheets/sheet1.xml", sheet)]);
+    assert_eq!((sheet.blocks.len(), warning), (1, None));
+}
+
+#[test]
+fn many_sheets_with_one_part_share_its_name() {
+    let sheets: String = (0..5000)
+        .map(|number| format!("<sheet name='s{number}' id='rId1'/>"))
+        .collect();
+    let relations = format!(
+        "<Relationships><Relationship Id='rId1' Type='x/worksheet' Target='{}'/></Relationships>",
+        "a".repeat(60_000)
+    );
+    let parts = [
+        (
+            "xl/workbook.xml",
+            &*format!("<workbook><sheets>{sheets}</sheets></workbook>"),
+        ),
+        ("xl/_rels/workbook.xml.rels", &*relations),
+    ];
+    let copy = changed(&parts);
+    let (book, peak) = memory::peak_of(|| Workbook::open(&copy).unwrap());
+    let _ = std::fs::remove_file(copy);
+    assert_eq!(book.sheets().len(), 5000);
+    assert!(peak < 50 << 20, "{peak}");
+}
+
+/// Each target gets the folder of the workbook in front, so their number has a limit.
+#[test]
+fn the_relationships_of_a_part_have_a_limit() {
+    let many: String = (0..2000)
+        .map(|number| {
+            format!(
+                "<Relationship Id='x{number}' Type='x/other' Target='{}'/>",
+                "a".repeat(20_000)
+            )
+        })
+        .collect();
+    let relations = format!(
+        "<Relationships><Relationship Id='rId1' Type='x/worksheet' Target='worksheets/sheet1.xml'/>\
+         {many}</Relationships>"
+    );
+    let (sheet, warning) = load_changed(&[("xl/_rels/workbook.xml.rels", &relations)]);
+    assert!(!sheet.blocks.is_empty());
+    assert_eq!(warning, WARNING);
+}
+
+#[test]
+fn a_workbook_that_stops_early_has_a_warning() {
+    // Every element that there is, is whole.
+    let strings = "<sst><si><t>only this</t></si>";
+    let (_, warning) = load_changed(&[("xl/sharedStrings.xml", strings)]);
+    assert_eq!(warning, WARNING);
+
+    let styles = "<styleSheet><cellXfs><xf numFmtId='0'/>";
+    let (_, warning) = load_changed(&[("xl/styles.xml", styles)]);
+    assert_eq!(warning, WARNING);
+
+    let relations = "<Relationships><Relationship Id='rId1' Type='x/worksheet' Target='worksheets/sheet1.xml'/>\
+                     <Relationship Id='rId3' Type='x/styles' Target='gone.xml'/></Relationships>";
+    let (_, warning) = load_changed(&[("xl/_rels/workbook.xml.rels", relations)]);
+    assert_eq!(warning, WARNING);
+
+    for sheet in [
+        "<worksheet><sheetViews/>",
+        "<worksheet><sheetData><row/></sheetData>",
+    ] {
+        let copy = changed(&[("xl/worksheets/sheet1.xml", sheet)]);
+        let book = Workbook::open(&copy).unwrap();
+        let result = book.load_sheet(0, &mut |_| true);
+        let _ = std::fs::remove_file(copy);
+        assert!(result.is_err(), "{sheet}");
+    }
+}
+
+#[test]
+fn a_reference_to_a_missing_string_has_a_warning() {
+    // The second row of this file refers to string 99 of 2.
+    let book = Workbook::open(&fixture("by_hand.xlsx")).unwrap();
+    let sheet = load(&book, 0);
+    assert_eq!(text(&book, &sheet, 1, 2), "");
+    assert_eq!(text(&book, &sheet, 1, 0), "1/1/1904");
+    assert_eq!(book.warning(), WARNING);
+}
+
+/// A copy of `book.xls` in which one record was changed.
+fn patched_xls(name: &str, change: impl Fn(&mut Vec<u8>)) -> PathBuf {
+    let mut bytes = std::fs::read(fixture("book.xls")).unwrap();
+    change(&mut bytes);
+    let path = std::env::temp_dir().join(format!("kilat-{}-{name}.xls", std::process::id()));
+    std::fs::write(&path, bytes).unwrap();
+
+    path
+}
+
+#[test]
+fn an_old_sheet_without_its_last_record_has_an_error() {
+    let copy = patched_xls("end", |bytes| {
+        // The end of the first sheet, right before the start of the second one.
+        let end = bytes
+            .windows(8)
+            .rposition(|records| records == [0x0A, 0, 0, 0, 0x09, 0x08, 0x10, 0]);
+        bytes[end.unwrap()] = 0xFF;
+    });
+    let book = Workbook::open(&copy).unwrap();
+    let mut rows = 0;
+    let result = book.load_sheet(0, &mut |event| {
+        rows += usize::from(matches!(event, SheetEvent::Rows(_)));
+        true
+    });
+    let _ = std::fs::remove_file(copy);
+    assert!(result.is_err() && rows > 0);
+}
+
+#[test]
+fn hidden_rows_are_told() {
+    let data = "<row r='2' hidden='1'><c><v>1</v></c></row><row r='3'/><row r='5' ht='0' customHeight='1'/>";
+    let (sheet, _) = load_changed(&[("xl/worksheets/sheet1.xml", &worksheet(data))]);
+    assert_eq!(sheet.hidden, [1, 4]);
+
+    let copy = patched_xls("hidden", |bytes| {
+        // The record of the second row: its type, length and row number.
+        let record = bytes
+            .windows(6)
+            .position(|record| record == [0x08, 0x02, 0x10, 0, 1, 0]);
+        bytes[record.unwrap() + 4 + 12] |= 0x20;
+    });
+    let book = Workbook::open(&copy).unwrap();
+    assert_eq!(load(&book, 0).hidden, [1]);
+    let _ = std::fs::remove_file(copy);
+}
+
+#[test]
+fn merged_ranges_do_not_overlap() {
+    let range = |reference: &str| format!("<mergeCell ref='{reference}'/>");
+    let ranges = ["B2:C3", "C3:D4", "A1:A9", "D1:E2", "A5:B5", "B2:C3", "A10:E10"];
+    let sheet = format!(
+        "<worksheet><sheetData/><mergeCells>{}</mergeCells></worksheet>",
+        ranges.map(range).concat()
+    );
+    let (sheet, warning) = load_changed(&[("xl/worksheets/sheet1.xml", &sheet)]);
+    let kept: Vec<_> = sheet
+        .merges
+        .iter()
+        .map(|merge| (merge.first_row, merge.first_col))
+        .collect();
+    assert_eq!(kept, [(0, 0), (0, 3), (1, 1), (9, 0)]);
+    assert_eq!(warning, WARNING);
+}
+
+#[test]
+fn a_chart_part_is_read_once() {
+    let (sheet, warning) = load_changed(&[("xl/drawings/d.xml", &drawing(&["rId1", "rId1", "rId1"]))]);
+    assert_eq!(sheet.charts.len(), 1);
+    assert_eq!(warning, WARNING);
+}
+
+/// Charts that give nothing cost as much to read as the others.
+#[test]
+fn chart_references_without_a_chart_count_too() {
+    let mut ids = vec!["gone"; 500];
+    ids.push("rId1");
+    let (sheet, warning) = load_changed(&[("xl/drawings/d.xml", &drawing(&ids))]);
+    assert!(sheet.charts.is_empty());
+    assert_eq!(warning, WARNING);
+}
+
+#[test]
+fn a_chart_has_as_many_series_as_excel_allows() {
+    let area = format!("<lineChart>{}</lineChart>", POINT.repeat(1000));
+    let (charts, warning) = with_area(&area);
+    assert_eq!(charts[0].plots[0].series.len(), 255);
+    assert_eq!(warning, WARNING);
+}
+
+#[test]
+fn point_colors_take_from_the_budget_of_points() {
+    let color = "<dPt><idx val='0'/><spPr><solidFill><srgbClr val='FF0000'/></solidFill></spPr></dPt>";
+    // The first series leaves one point of the two million.
+    let area = format!(
+        "<barChart><ser><val><numLit><ptCount val='1999999'/><pt idx='0'><v>1</v></pt></numLit></val></ser><ser>{}</ser></barChart>",
+        color.repeat(10)
+    );
+    let (charts, warning) = with_area(&area);
+    assert_eq!(charts[0].plots[0].series[1].point_colors.len(), 1);
+    assert_eq!(warning, WARNING);
+}
+
+#[test]
+fn a_chart_value_that_cannot_be_looked_up_has_a_warning() {
+    for formula in ["Gone!$A$1:$A$3", "SomeName", "'A &amp; B'!Name"] {
+        let area = format!("<lineChart><ser><val><numRef><f>{formula}</f></numRef></val></ser></lineChart>");
+        let (_, warning) = with_area(&area);
+        assert_eq!(warning, WARNING, "{formula}");
+    }
+}
+
+#[test]
+fn chart_kinds_that_are_not_drawn_say_so() {
+    for (element, note) in [
+        ("radarChart", "Radar charts are not shown"),
+        ("bubbleChart", "Bubble charts are not shown"),
+        ("stockChart", "Stock charts are not shown"),
+        ("surface3DChart", "Surface charts are not shown"),
+        ("plotAreaRegion", "This kind of chart is not shown"),
+    ] {
+        let (charts, _) = with_area(&format!("<{element}>{POINT}</{element}>"));
+        assert_eq!(charts[0].unsupported, Some(note));
+        assert!(charts[0].plots.is_empty());
+    }
+
+    let mixed = format!("<barChart>{POINT}</barChart><radarChart>{POINT}</radarChart>");
+    let (charts, _) = with_area(&mixed);
+    assert_eq!(charts[0].unsupported, Some("Radar charts are not shown"));
+    assert_eq!(charts[0].plots.len(), 1);
+}
+
+#[test]
+fn scatter_points_are_numbered_only_without_numbers_for_x() {
+    let series = |x: &str| {
+        let area = format!(
+            "<scatterChart><ser>{x}<yVal><numLit><pt idx='0'><v>1</v></pt></numLit></yVal></ser></scatterChart>"
+        );
+        with_area(&area).0.remove(0).plots.remove(0).series.remove(0)
+    };
+    assert!(series("").numbered);
+    assert!(series("<xVal><strRef><strCache><pt idx='0'><v>a</v></pt></strCache></strRef></xVal>").numbered);
+    // These name their numbers, which are not there.
+    assert!(!series("<xVal><numRef><f>Gone!$A$1</f></numRef></xVal>").numbered);
+    assert!(!series("<xVal><numLit><ptCount val='1'/></numLit></xVal>").numbered);
+}
+
+#[test]
+fn chart_dates_count_from_the_day_of_the_workbook() {
+    let area = "<lineChart><ser><cat><numRef><numCache><formatCode>yyyy-mm-dd</formatCode>\
+                <pt idx='0'><v>0</v></pt></numCache></numRef></cat></ser></lineChart>";
+    let (charts, _) = with_area(area);
+    assert!(charts[0].date1904);
+    assert_eq!(charts[0].plots[0].series[0].categories, ["1904-01-01"]);
 }
 
 #[test]

@@ -3,8 +3,11 @@
 use super::docx_styles::{ParaProps, RunProps, StyleSheet, symbol};
 use super::xml::{Node, Tree};
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 const LEVELS: usize = 9;
+
+type Levels = HashMap<usize, Level>;
 
 #[derive(Clone)]
 struct Level {
@@ -12,7 +15,8 @@ struct Level {
     format: String,
     /// Such as `%1.%2.`, or the bullet itself.
     text: String,
-    restarts: bool,
+    /// A paragraph of a level below this number restarts the count. None means of any level above.
+    restarts_after: Option<usize>,
     /// Shows the numbers of all levels as decimals.
     legal: bool,
     para: ParaProps,
@@ -28,8 +32,9 @@ struct List {
 
 #[derive(Default)]
 pub struct Numbering {
-    /// The abstract lists, which hold the levels and share a counter.
-    templates: HashMap<u32, HashMap<usize, Level>>,
+    /// The abstract lists, which hold the levels and share a counter. Any number of them can be
+    /// links to the same levels.
+    templates: HashMap<u32, Rc<Levels>>,
     lists: HashMap<u32, List>,
     counters: HashMap<u32, [Option<u32>; LEVELS]>,
     /// Lists whose own start value was used, with the level.
@@ -60,7 +65,7 @@ impl Numbering {
                 links.push((id, style));
             }
 
-            numbering.templates.insert(id, read_levels(node, styles));
+            numbering.templates.insert(id, Rc::new(read_levels(node, styles)));
         }
 
         for node in root.children().filter(|node| node.name() == "num") {
@@ -103,7 +108,7 @@ impl Numbering {
         let list = self.lists.get(&list_id)?;
         let template = self.templates.get(&list.template)?;
         let find = |level: usize| list.levels.get(&level).or_else(|| template.get(&level));
-        let settings = find(level).filter(|_| level < LEVELS)?;
+        let settings = find(level)?;
 
         let counters = self.counters.entry(list.template).or_default();
         let own_start = list
@@ -117,7 +122,8 @@ impl Numbering {
         };
         counters[level] = Some(count);
         for (deeper, counter) in counters.iter_mut().enumerate().skip(level + 1) {
-            if find(deeper).is_none_or(|settings| settings.restarts) {
+            let after = find(deeper).and_then(|settings| settings.restarts_after);
+            if after.is_none_or(|after| level < after) {
                 *counter = None;
             }
         }
@@ -136,7 +142,7 @@ impl Numbering {
             };
 
             chars.next();
-            if let Some(shown_settings) = find(shown).filter(|_| shown < LEVELS) {
+            if let Some(shown_settings) = find(shown) {
                 let count = counters[shown].unwrap_or(shown_settings.start);
                 let format = if settings.legal {
                     "decimal"
@@ -159,7 +165,7 @@ impl Numbering {
     }
 }
 
-fn read_levels(parent: Node, styles: &StyleSheet) -> HashMap<usize, Level> {
+fn read_levels(parent: Node, styles: &StyleSheet) -> Levels {
     let levels = parent
         .children()
         .filter(|node| node.name() == "lvl")
@@ -188,13 +194,15 @@ fn read_levels(parent: Node, styles: &StyleSheet) -> HashMap<usize, Level> {
                 format,
                 // Longer ones are not real, and would be copied into every paragraph.
                 text: text.chars().take(200).collect(),
-                restarts: node.child_val("lvlRestart") != Some("0"),
+                // The file counts the levels from 1 here, and 0 means never.
+                restarts_after: node.child("lvlRestart").and_then(|restart| restart.number("val")),
                 legal: node.flag("isLgl").unwrap_or(false),
                 para: node.child("pPr").map(ParaProps::read).unwrap_or_default(),
                 run: run.map(|run| styles.read_run(run)).unwrap_or_default(),
             };
 
-            Some((node.number("ilvl")?, level))
+            let number = node.number("ilvl").filter(|number| *number < LEVELS)?;
+            Some((number, level))
         });
 
     levels.collect()

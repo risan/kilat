@@ -1,6 +1,7 @@
 //! Reads the charts of a sheet: anchors from the drawing part, the rest from the chart parts.
 
 use super::color::Theme;
+use super::numfmt::clamp_code;
 use super::package::Relations;
 use super::sheet::{
     Anchor, CellRange, Chart, ChartEnd, ChartKind, Grouping, LegendPos, MAX_COLS, MAX_ROWS, Plot, Series,
@@ -8,10 +9,15 @@ use super::sheet::{
 };
 use super::xlsx::{Book, parse_range};
 use super::xml::Node;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 const EMU_PER_PIXEL: f64 = 9525.0;
+/// Chart parts that are read for a sheet, also those that give nothing.
 const MAX_CHARTS: usize = 500;
+/// Excel allows 255 series in a chart.
+const MAX_SERIES: usize = 255;
+/// A chart combines a few, such as columns with a line.
+const MAX_PLOTS: usize = 16;
 /// Over all charts of a sheet; a count in the file is not to be trusted.
 const MAX_POINTS: usize = 2_000_000;
 /// Cell ranges to look up, over all charts of a sheet.
@@ -48,33 +54,46 @@ struct ChartReader<'a> {
     book: &'a Book,
     workbook: &'a Workbook,
     charts: Vec<Chart>,
+    charts_left: usize,
+    /// The chart parts that were read, by their number in the file.
+    parts: HashSet<usize>,
+    /// The number of each sheet, by its name in small letters.
+    sheets: HashMap<String, usize>,
     /// By sheet, so that each sheet is read only once.
     lookups: BTreeMap<usize, Vec<Lookup>>,
-    lookup_count: usize,
+    lookups_left: usize,
     points_left: usize,
     visits_left: usize,
     label_bytes_left: usize,
 }
 
 pub fn read(book: &Book, workbook: &Workbook, drawing: &str) -> Vec<Chart> {
+    let sheets = workbook.sheets().iter().enumerate();
     let mut reader = ChartReader {
         book,
         workbook,
         charts: Vec::new(),
+        charts_left: MAX_CHARTS,
+        parts: HashSet::new(),
+        sheets: sheets
+            .map(|(index, sheet)| (sheet.name.to_lowercase(), index))
+            .collect(),
         lookups: BTreeMap::new(),
-        lookup_count: 0,
+        lookups_left: MAX_LOOKUPS,
         points_left: MAX_POINTS,
         visits_left: MAX_VISITS,
         label_bytes_left: MAX_LABELS,
     };
 
-    if let Ok(tree) = book.package.tree(drawing)
-        && let Some(root) = tree.root()
-    {
-        let relations = book.package.relations(drawing);
-        for anchor in root.children() {
-            reader.read_anchor(anchor, &relations);
+    let tree = book.package.tree(drawing);
+    match tree.as_ref().ok().and_then(|tree| tree.root()) {
+        Some(root) => {
+            let relations = book.package.relations(drawing);
+            for anchor in root.children() {
+                reader.read_anchor(anchor, &relations);
+            }
         }
+        None => book.package.mark_incomplete(),
     }
 
     reader.look_up_cells();
@@ -120,25 +139,39 @@ impl ChartReader<'_> {
             _ => None,
         };
         let Some((from, to)) = place else {
+            if anchor.descendants().any(|node| node.name() == "chart") {
+                self.book.package.mark_incomplete();
+            }
+
             return;
         };
 
         for reference in anchor.descendants().filter(|node| node.name() == "chart") {
-            let relation = reference.attr("id").and_then(|id| relations.get(id));
-            if self.charts.len() >= MAX_CHARTS {
+            let Some(left) = self.charts_left.checked_sub(1) else {
+                self.book.package.mark_incomplete();
                 return;
-            }
+            };
 
-            if let Some(tree) = relation.and_then(|relation| self.book.package.tree(&relation.target).ok())
-                && let Some(chart) = tree.root().and_then(|root| root.child("chart"))
-            {
-                self.read_chart(chart, from, to);
+            self.charts_left = left;
+            let relation = reference.attr("id").and_then(|id| relations.get(id));
+            let package = &self.book.package;
+            // Excel gives each chart a part of its own, so a second use of one only costs time.
+            let tree = relation
+                .filter(|relation| {
+                    let number = package.index(&relation.target);
+                    number.is_some_and(|number| self.parts.insert(number))
+                })
+                .and_then(|relation| package.tree(&relation.target).ok());
+            match tree.as_ref().and_then(|tree| tree.root()?.child("chart")) {
+                Some(chart) => self.read_chart(chart, from, to),
+                None => package.mark_incomplete(),
             }
         }
     }
 
     fn read_chart(&mut self, node: Node, from: Anchor, to: ChartEnd) {
         let Some(area) = node.child("plotArea") else {
+            self.book.package.mark_incomplete();
             return;
         };
 
@@ -159,17 +192,39 @@ impl ChartReader<'_> {
                 }),
             value_format: String::new(),
             second_format: String::new(),
+            date1904: self.workbook.date1904,
             plots: Vec::new(),
+            unsupported: None,
         });
 
         let axes: Vec<Node> = area
             .children()
             .filter(|node| node.name().ends_with("Ax"))
             .collect();
-        let plots: Vec<(Node, ChartKind)> = area
-            .children()
-            .filter_map(|node| Some((node, kind_of(node)?)))
-            .collect();
+        let mut axis_ids = HashMap::new();
+        for axis in &axes {
+            if let Some(id) = axis.child_val("axId") {
+                axis_ids.entry(id).or_insert(*axis);
+            }
+        }
+
+        let mut plots: Vec<(Node, ChartKind)> = Vec::new();
+        for node in area.children() {
+            match kind_of(node) {
+                Some(kind) if plots.len() < MAX_PLOTS => plots.push((node, kind)),
+                Some(_) => self.book.package.mark_incomplete(),
+                None => {
+                    let chart = &mut self.charts[index];
+                    chart.unsupported = chart.unsupported.or(unsupported(node.name()));
+                }
+            }
+        }
+
+        // The newer kinds, such as a waterfall, have no element for their plot here.
+        if plots.is_empty() {
+            self.charts[index].unsupported.get_or_insert(UNSUPPORTED);
+        }
+
         // The second axis id of a plot is that of its values.
         let value_axis = |plot: Node| {
             let id = plot
@@ -177,9 +232,7 @@ impl ChartReader<'_> {
                 .filter(|node| node.name() == "axId")
                 .nth(1)?
                 .val()?;
-            axes.iter()
-                .copied()
-                .find(|axis| axis.child_val("axId") == Some(id))
+            axis_ids.get(id).copied()
         };
         let crosses_at_end = |axis: Node| axis.child_val("crosses") == Some("max");
         let any_at_end = plots
@@ -209,7 +262,8 @@ impl ChartReader<'_> {
             self.read_plot(*plot, *kind, secondary_axis);
         }
 
-        if self.charts[index].plots.iter().all(|plot| plot.series.is_empty()) {
+        let chart = &self.charts[index];
+        if chart.unsupported.is_none() && chart.plots.iter().all(|plot| plot.series.is_empty()) {
             self.charts.pop();
             self.lookups
                 .values_mut()
@@ -318,7 +372,17 @@ impl ChartReader<'_> {
 
         let theme = &self.book.theme;
         let mut order = Vec::new();
+        let taken: usize = self.charts[chart]
+            .plots
+            .iter()
+            .map(|plot| plot.series.len())
+            .sum();
         for (index, node) in node.children().filter(|node| node.name() == "ser").enumerate() {
+            if taken + index >= MAX_SERIES {
+                self.book.package.mark_incomplete();
+                break;
+            }
+
             order.push(
                 node.child("order")
                     .and_then(|order| order.number::<u32>("val"))
@@ -337,10 +401,12 @@ impl ChartReader<'_> {
                     let index = point.child("idx")?.number("val")?;
                     Some((index, shape_color(point, kind, theme)?))
                 });
+            let point_colors = point_colors.take_while(|_| self.charge(1)).collect();
             let is_round = matches!(kind, ChartKind::Pie | ChartKind::Doughnut);
             self.charts[chart].plots[plot].series.push(Series {
                 color: color.or_else(|| (!is_round).then(|| theme.accent(color_index))),
-                point_colors: point_colors.collect(),
+                point_colors,
+                numbered: true,
                 ..Series::default()
             });
 
@@ -353,6 +419,14 @@ impl ChartReader<'_> {
             ];
             for (name, slot) in sources {
                 if let Some(source) = node.child(name) {
+                    // Numbers, unlike texts, say where each point is.
+                    let numbers = source
+                        .children()
+                        .any(|reference| matches!(reference.name(), "numRef" | "numLit"));
+                    if name == "xVal" && numbers {
+                        self.charts[chart].plots[plot].series[index].numbered = false;
+                    }
+
                     self.read_points(source, slot);
                 }
             }
@@ -455,7 +529,9 @@ impl ChartReader<'_> {
                         .or(code)
                         .filter(|code| *code != "General");
                     let text = match (code, text.trim().parse::<f64>()) {
-                        (Some(code), Ok(number)) => super::sheet::format_number(number, code),
+                        (Some(code), Ok(number)) => {
+                            super::sheet::format_number(number, code, self.workbook.date1904)
+                        }
                         _ => text.to_string(),
                     };
                     self.set_text(slot, index, text);
@@ -484,7 +560,15 @@ impl ChartReader<'_> {
             char == ',' && !quoted
         });
         for part in parts {
+            // Every try counts, also one that finds nothing.
+            let Some(left) = self.lookups_left.checked_sub(1) else {
+                self.book.package.mark_incomplete();
+                return;
+            };
+
+            self.lookups_left = left;
             let Some((sheet, cells)) = part.rsplit_once('!') else {
+                self.book.package.mark_incomplete();
                 continue;
             };
 
@@ -493,20 +577,13 @@ impl ChartReader<'_> {
                 .strip_prefix('\'')
                 .and_then(|name| name.strip_suffix('\''))
                 .unwrap_or(name);
-            let name = name.replace("''", "'");
-            let sheets = self.workbook.sheets();
-            let sheet = sheets
-                .iter()
-                .position(|sheet| sheet.name.to_lowercase() == name.to_lowercase());
+            let name = name.replace("''", "'").to_lowercase();
+            let sheet = self.sheets.get(&name).copied();
             let (Some(sheet), Some(range)) = (sheet, parse_range(cells)) else {
+                self.book.package.mark_incomplete();
                 continue;
             };
 
-            if self.lookup_count >= MAX_LOOKUPS {
-                return;
-            }
-
-            self.lookup_count += 1;
             let chart = self.charts.len() - 1;
             self.lookups.entry(sheet).or_default().push(Lookup {
                 chart,
@@ -519,7 +596,16 @@ impl ChartReader<'_> {
     }
 
     fn look_up_cells(&mut self) {
+        // Many sheets can name one part, which is read once for all of them.
+        let mut parts: BTreeMap<Option<usize>, (usize, Vec<Lookup>)> = BTreeMap::new();
         for (sheet, lookups) in std::mem::take(&mut self.lookups) {
+            let part = self.book.part(sheet);
+            let number = part.and_then(|part| self.book.package.index(part));
+            let (_, all) = parts.entry(number).or_insert((sheet, Vec::new()));
+            all.extend(lookups);
+        }
+
+        for (sheet, lookups) in parts.into_values() {
             let last_row = lookups
                 .iter()
                 .map(|lookup| lookup.range.last_row)
@@ -577,11 +663,16 @@ impl ChartReader<'_> {
 
                 self.set_number(lookup.chart, lookup.slot, index, number);
             }
+            (Slot::X(plot, series), Value::Text(_)) => {
+                self.charts[lookup.chart].plots[plot].series[series].numbered = true;
+            }
             (Slot::X(..) | Slot::Values(..), _) => {}
             _ if self.label_bytes_left == 0 => {}
             _ => {
-                let text = self.workbook.format(cell).trim().to_string();
-                self.set_text_of(lookup.chart, lookup.slot, index, text);
+                let text = self.workbook.format(cell);
+                // A long text takes a while to write, even when nothing of it is kept.
+                self.visits_left = self.visits_left.saturating_sub(text.len() / 64);
+                self.set_text_of(lookup.chart, lookup.slot, index, text.trim().to_string());
             }
         }
     }
@@ -595,7 +686,7 @@ impl ChartReader<'_> {
             &mut chart.value_format
         };
         if format.is_empty() {
-            *format = code.to_string();
+            *format = clamp_code(code).to_string();
         }
     }
 
@@ -605,10 +696,11 @@ impl ChartReader<'_> {
 
     fn set_text_of(&mut self, chart: usize, slot: Slot, index: usize, text: String) {
         let mut text = text;
+        let length = text.len();
         text.truncate(text.floor_char_boundary(MAX_LABEL.min(self.label_bytes_left)));
         text.shrink_to_fit();
         self.label_bytes_left -= text.len();
-        if self.label_bytes_left == 0 {
+        if text.len() < length {
             self.book.package.mark_incomplete();
         }
 
@@ -661,26 +753,33 @@ impl ChartReader<'_> {
         }
     }
 
+    /// Takes points from the budget of the sheet, and says whether there were enough.
+    fn charge(&mut self, points: usize) -> bool {
+        let Some(left) = self.points_left.checked_sub(points) else {
+            self.book.package.mark_incomplete();
+            return false;
+        };
+
+        self.points_left = left;
+        true
+    }
+
     /// Makes a list at least `len` long, as far as the budget goes.
     fn pad(&mut self, chart: usize, slot: Slot, len: usize) {
-        let left = self.points_left;
-        let mut used = 0;
-        if let Some(list) = self.numbers(chart, slot) {
-            used = len.saturating_sub(list.len());
-            if used <= left {
-                list.resize(list.len() + used, None);
-            }
-        } else if let Some(list) = self.categories(chart, slot) {
-            used = len.saturating_sub(list.len());
-            if used <= left {
-                list.resize(list.len() + used, String::new());
-            }
+        let now = self.numbers(chart, slot).map(|list| list.len());
+        let now = now.or_else(|| self.categories(chart, slot).map(|list| list.len()));
+        let Some(more) = now.and_then(|now| len.checked_sub(now)) else {
+            return;
+        };
+
+        if !self.charge(more) {
+            return;
         }
 
-        if used <= left {
-            self.points_left -= used;
-        } else {
-            self.book.package.mark_incomplete();
+        if let Some(list) = self.numbers(chart, slot) {
+            list.resize(len, None);
+        } else if let Some(list) = self.categories(chart, slot) {
+            list.resize(len, String::new());
         }
     }
 }
@@ -735,7 +834,7 @@ fn read_axis_format(axis: Option<Node>, format: &mut String) {
     if let Some(code) = own.attr("formatCode")
         && (!linked || format.is_empty())
     {
-        *format = code.to_string();
+        *format = clamp_code(code).to_string();
     }
 }
 
@@ -751,11 +850,26 @@ fn kind_of(plot: Node) -> Option<ChartKind> {
     Some(match plot.name() {
         "barChart" | "bar3DChart" if plot.child_val("barDir") == Some("bar") => ChartKind::Bar,
         "barChart" | "bar3DChart" => ChartKind::Column,
-        "lineChart" | "line3DChart" | "stockChart" | "radarChart" => ChartKind::Line,
+        "lineChart" | "line3DChart" => ChartKind::Line,
         "areaChart" | "area3DChart" => ChartKind::Area,
         "pieChart" | "pie3DChart" | "ofPieChart" => ChartKind::Pie,
         "doughnutChart" => ChartKind::Doughnut,
-        "scatterChart" | "bubbleChart" => ChartKind::Scatter,
+        "scatterChart" => ChartKind::Scatter,
+        _ => return None,
+    })
+}
+
+const UNSUPPORTED: &str = "This kind of chart is not shown";
+
+/// What to say about a plot that `kind_of` does not know. Another geometry, such as lines for the
+/// spokes of a radar, would read as other data.
+fn unsupported(plot: &str) -> Option<&'static str> {
+    Some(match plot {
+        "bubbleChart" => "Bubble charts are not shown",
+        "radarChart" => "Radar charts are not shown",
+        "stockChart" => "Stock charts are not shown",
+        "surfaceChart" | "surface3DChart" => "Surface charts are not shown",
+        name if name.ends_with("Chart") => UNSUPPORTED,
         _ => return None,
     })
 }

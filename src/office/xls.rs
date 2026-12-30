@@ -11,6 +11,7 @@ use super::xlsx::{DEFAULT_COLUMN_WIDTH, DEFAULT_ROW_HEIGHT, FormatTable, color_p
 use anyhow::{Context, Result, anyhow, bail};
 use std::collections::HashMap;
 use std::io::{BufReader, Read, Seek, SeekFrom};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 pub const TOO_OLD: &str = "This file is from Excel 95 or older. Save it as .xlsx in Excel first.";
 const PASSWORD: &str = "This file is protected with a password. Remove the password in Excel first.";
@@ -40,6 +41,7 @@ mod kind {
     pub const LABEL: u16 = 0x204;
     pub const BOOLERR: u16 = 0x205;
     pub const STRING: u16 = 0x207;
+    pub const ROW: u16 = 0x208;
     pub const DEFAULTROWHEIGHT: u16 = 0x225;
     pub const WINDOW2: u16 = 0x23E;
     pub const RK: u16 = 0x27E;
@@ -51,8 +53,8 @@ pub struct Book {
     stream: Stream,
     /// Where each sheet starts in the stream.
     offsets: Vec<u32>,
-    /// Some of the strings, styles or sheet names could not be read.
-    pub incomplete: bool,
+    /// Something of the file is not shown.
+    pub incomplete: AtomicBool,
 }
 
 struct Font {
@@ -161,7 +163,7 @@ pub fn open(file: SharedFile) -> Result<Workbook> {
         source: Source::Xls(Book {
             stream,
             offsets,
-            incomplete: incomplete || strings_cut,
+            incomplete: AtomicBool::new(incomplete || strings_cut),
         }),
     })
 }
@@ -431,13 +433,17 @@ impl Book {
             return Ok(());
         }
 
-        if !merges.is_empty() && !writer.send(SheetEvent::Merges(merges)) {
+        if !merges.is_empty() && !writer.send_merges(merges) {
             return Ok(());
         }
 
         let result = self.read_cells(workbook, offset, &mut writer);
         if !matches!(result, Ok(false)) {
             writer.finish();
+        }
+
+        if writer.dropped {
+            self.incomplete.store(true, Ordering::Relaxed);
         }
 
         result.map(|_| ())
@@ -456,7 +462,8 @@ impl Book {
         }
 
         let mut depth = 1;
-        while let Some(record) = records.next()? {
+        loop {
+            let record = records.next()?.context("the sheet is incomplete")?;
             match record {
                 kind::BOF => depth += 1,
                 kind::EOF if depth == 1 => break,
@@ -486,7 +493,8 @@ impl Book {
         let mut previous = (0, 0);
         let mut frozen = false;
         let mut pane = (0, 0);
-        let result = self.for_each_record(offset, |record, records| {
+        // The second pass reports the errors, after it has shown what it could read.
+        let _ = self.for_each_record(offset, |record, records| {
             let data = &records.data;
             let field = |index: usize| u16_at(data, index * 2).unwrap_or(0);
             match record {
@@ -546,11 +554,6 @@ impl Book {
             layout.frozen_rows = u32::from(pane.1);
         }
 
-        // An incomplete sheet still shows its cells, and the second pass reports the error.
-        if merges.is_empty() && layout.columns.is_empty() {
-            result?;
-        }
-
         Ok((layout, merges, in_order))
     }
 
@@ -567,6 +570,10 @@ impl Book {
                     Some(((row, col, style), text)) => writer.push_text(row, col, style, &text),
                     None => Ok(true),
                 };
+            }
+
+            if record == kind::ROW && u16_at(data, 12).is_some_and(|flags| flags & 0x20 != 0) {
+                writer.hide_row(u32::from(field(0)?));
             }
 
             if !is_cell(record) {
@@ -598,7 +605,14 @@ impl Book {
                 kind::BLANK => PackedValue::EMPTY,
                 kind::NUMBER => number_at(data, 6).context("the sheet is damaged")?,
                 kind::RK => PackedValue::number(rk(u32_at(data, 6).context("the sheet is damaged")?)),
-                kind::LABELSST => PackedValue::shared(u32_at(data, 6).context("the sheet is damaged")?),
+                kind::LABELSST => {
+                    let index = u32_at(data, 6).context("the sheet is damaged")?;
+                    if index as usize >= workbook.strings.len() {
+                        self.incomplete.store(true, Ordering::Relaxed);
+                    }
+
+                    PackedValue::shared(index)
+                }
                 kind::BOOLERR => match (data.get(6), data.get(7)) {
                     (Some(value), Some(0)) => PackedValue::bool(*value != 0),
                     (Some(code), _) => error_value(*code),

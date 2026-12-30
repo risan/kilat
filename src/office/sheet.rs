@@ -1,13 +1,14 @@
 //! One model for .xlsx, .xlsm and .xls, filled by streaming readers.
 
 use super::file::SharedFile;
-use super::numfmt::NumberFormat;
+use super::numfmt::{NumberFormat, clamp_code};
 use super::{xls, xlsx};
 use anyhow::{Context, Result, bail};
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
+use std::sync::atomic::Ordering;
 
 pub(super) const MAX_ROWS: u32 = 1_048_576;
 pub(super) const MAX_COLS: u32 = 16_384;
@@ -72,6 +73,10 @@ impl Strings {
 
         let start = if index == 0 { 0 } else { self.ends[index - 1] };
         &self.text[start as usize..*end as usize]
+    }
+
+    pub fn len(&self) -> usize {
+        self.ends.len()
     }
 
     pub fn shrink(&mut self) {
@@ -254,6 +259,10 @@ pub(super) struct BlockWriter<'a> {
     next: (u32, u32),
     /// All cells of a sheet that are not in order, until the end.
     disorder: Option<Vec<LooseCell>>,
+    /// Hidden rows that were not sent yet.
+    hidden: Vec<u32>,
+    /// Some cells or merged ranges contradict others, and are left out.
+    pub dropped: bool,
 }
 
 struct LooseCell {
@@ -276,6 +285,8 @@ impl<'a> BlockWriter<'a> {
             block_rows: Self::FIRST_ROWS,
             next: (0, 0),
             disorder: None,
+            hidden: Vec::new(),
+            dropped: false,
         }
     }
 
@@ -283,6 +294,22 @@ impl<'a> BlockWriter<'a> {
     /// the end.
     pub fn allow_disorder(&mut self) {
         self.disorder = Some(Vec::new());
+    }
+
+    pub fn hide_row(&mut self, row: u32) {
+        if row < MAX_ROWS {
+            self.hidden.push(row);
+        }
+    }
+
+    /// Sends the merged ranges. Excel does not allow them to overlap, and with that no screen has
+    /// more of them than it has cells. Returns false when the receiver wants no more.
+    pub fn send_merges(&mut self, merges: Vec<CellRange>) -> bool {
+        let count = merges.len();
+        let merges = disjoint(merges);
+        self.dropped |= merges.len() < count;
+
+        self.send(SheetEvent::Merges(merges))
     }
 
     /// Adds a cell. Returns false when the receiver wants no more.
@@ -313,6 +340,7 @@ impl<'a> BlockWriter<'a> {
 
     fn make_room(&mut self, row: u32, col: u32) -> Room {
         if row >= MAX_ROWS || col >= MAX_COLS {
+            self.dropped = true;
             return Room::Taken;
         }
 
@@ -321,6 +349,7 @@ impl<'a> BlockWriter<'a> {
         }
 
         if (row, col) < self.next {
+            self.dropped = true;
             return Room::Taken;
         }
 
@@ -391,6 +420,11 @@ impl<'a> BlockWriter<'a> {
     }
 
     fn flush(&mut self) -> bool {
+        // Before the rows, so that no hidden one is on the screen for a moment.
+        if !self.hidden.is_empty() && !(self.sink)(SheetEvent::HiddenRows(std::mem::take(&mut self.hidden))) {
+            return false;
+        }
+
         if self.block.rows.is_empty() {
             return true;
         }
@@ -422,6 +456,32 @@ pub struct CellRange {
     pub first_col: u16,
     pub last_row: u32,
     pub last_col: u16,
+}
+
+/// The ranges that share no cell with one before them, in the order of their first rows.
+fn disjoint(mut merges: Vec<CellRange>) -> Vec<CellRange> {
+    merges.sort_by_key(|merge| (merge.first_row, merge.first_col));
+    // The ranges that can still meet a later one, by their first column. They share no column.
+    let mut open: BTreeMap<u16, (u16, u32)> = BTreeMap::new();
+    merges.retain(|merge| {
+        while let Some((&first_col, &(last_col, last_row))) = open.range(..=merge.last_col).next_back() {
+            if last_row < merge.first_row {
+                open.remove(&first_col);
+                continue;
+            }
+
+            if last_col >= merge.first_col {
+                return false;
+            }
+
+            break;
+        }
+
+        open.insert(merge.first_col, (merge.last_col, merge.last_row));
+        true
+    });
+
+    merges
 }
 
 #[derive(Clone, Debug, Default)]
@@ -459,6 +519,8 @@ pub enum SheetEvent {
     Layout(Layout),
     Rows(RowBlock),
     Merges(Vec<CellRange>),
+    /// Rows that the sheet does not show. They come before the rows with their cells.
+    HiddenRows(Vec<u32>),
     Charts(Vec<Chart>),
 }
 
@@ -500,6 +562,9 @@ pub struct Series {
     pub categories: Vec<String>,
     /// The x values of a scatter chart.
     pub x: Vec<Option<f64>>,
+    /// The file gives no x values, or only texts. Then the points of a scatter chart are numbered,
+    /// as Excel does it. Otherwise a point without a value in `x` has no place.
+    pub numbered: bool,
     pub values: Vec<Option<f64>>,
 }
 
@@ -542,7 +607,11 @@ pub struct Chart {
     pub value_format: String,
     /// The same for the second value axis, when there is one.
     pub second_format: String,
+    /// The day 0 of the dates in the formats is in 1904.
+    pub date1904: bool,
     pub plots: Vec<Plot>,
+    /// Says that the chart, or a part of it, is of a kind that is not drawn.
+    pub unsupported: Option<&'static str>,
 }
 
 impl Workbook {
@@ -578,7 +647,7 @@ impl Workbook {
     pub fn warning(&self) -> Option<&'static str> {
         let missing = match &self.source {
             Source::Xlsx(book) => book.package.is_incomplete(),
-            Source::Xls(book) => book.incomplete,
+            Source::Xls(book) => book.incomplete.load(Ordering::Relaxed),
         };
 
         missing.then_some("Part of this workbook could not be read.")
@@ -684,14 +753,15 @@ impl Workbook {
 }
 
 /// Formats a number with an Excel format code (chart axes).
-pub fn format_number(value: f64, code: &str) -> String {
+pub fn format_number(value: f64, code: &str, date1904: bool) -> String {
+    let code = clamp_code(code);
     thread_local! {
         static PARSED: RefCell<HashMap<String, NumberFormat>> = RefCell::default();
     }
 
     PARSED.with_borrow_mut(|parsed| {
         if let Some(format) = parsed.get(code) {
-            return format.number(value, false);
+            return format.number(value, date1904);
         }
 
         if parsed.len() >= 64 {
@@ -699,7 +769,7 @@ pub fn format_number(value: f64, code: &str) -> String {
         }
 
         let format = NumberFormat::parse(code);
-        let text = format.number(value, false);
+        let text = format.number(value, date1904);
         parsed.insert(code.to_string(), format);
 
         text

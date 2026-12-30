@@ -8,6 +8,11 @@ const INVALID_DATE: &str = "########";
 /// Excel allows 255 characters.
 const MAX_CODE: usize = 1024;
 
+/// A code without what no real one has, so that it is cheap to keep and to compare.
+pub(super) fn clamp_code(code: &str) -> &str {
+    &code[..code.floor_char_boundary(MAX_CODE)]
+}
+
 pub struct NumberFormat {
     pub code: String,
     /// For numbers: positive, negative, zero, or as their conditions say.

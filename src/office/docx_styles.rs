@@ -8,6 +8,16 @@ use std::collections::HashMap;
 
 /// Longer chains of styles are not real, or go in circles.
 const MAX_CHAIN: usize = 32;
+/// The parts of a table style that are used. A style inherits those of the ones below it, so other
+/// names would be copied into each style.
+const TABLE_PARTS: [&str; 6] = [
+    "band1Horz",
+    "band2Horz",
+    "firstCol",
+    "lastCol",
+    "firstRow",
+    "lastRow",
+];
 
 #[derive(Clone, Copy)]
 pub struct FontKind {
@@ -69,7 +79,7 @@ pub struct TableStyle {
     pub borders: bool,
     whole: TableProps,
     /// For the first row and the like.
-    parts: HashMap<String, TableProps>,
+    parts: HashMap<&'static str, TableProps>,
 }
 
 #[derive(Clone, Default)]
@@ -87,8 +97,8 @@ pub struct StyleSheet {
     tables: HashMap<String, TableStyle>,
     default_paragraph: Style,
     default_table: TableStyle,
-    major_font: String,
-    minor_font: String,
+    major_font: Option<FontKind>,
+    minor_font: Option<FontKind>,
 }
 
 impl RunProps {
@@ -213,7 +223,7 @@ impl TableStyle {
         let mut parts = self.parts.clone();
         for (name, props) in &over.parts {
             let below = parts.get(name).copied().unwrap_or_default();
-            parts.insert(name.clone(), below.with(*props));
+            parts.insert(*name, below.with(*props));
         }
 
         TableStyle {
@@ -245,8 +255,8 @@ struct RawStyle<'a> {
 impl StyleSheet {
     pub fn read(tree: Option<&Tree>, theme: &Theme) -> StyleSheet {
         let mut sheet = StyleSheet {
-            major_font: theme.major_font.clone(),
-            minor_font: theme.minor_font.clone(),
+            major_font: Some(font_kind(&theme.major_font)),
+            minor_font: Some(font_kind(&theme.minor_font)),
             ..StyleSheet::default()
         };
         let Some(root) = tree.and_then(Tree::root) else {
@@ -340,7 +350,11 @@ impl StyleSheet {
             parts: node
                 .children()
                 .filter(|node| node.name() == "tblStylePr")
-                .filter_map(|node| Some((node.attr("type")?.to_string(), props(node))))
+                .filter_map(|node| Some((node.attr("type")?, props(node))))
+                .filter_map(|(name, props)| {
+                    let known = TABLE_PARTS.iter().find(|part| **part == name)?;
+                    Some((*known, props))
+                })
                 .collect(),
         });
         RawStyle {
@@ -379,12 +393,11 @@ impl StyleSheet {
             }),
             font: node.child("rFonts").and_then(|fonts| {
                 let theme = fonts.attr("asciiTheme").or_else(|| fonts.attr("hAnsiTheme"));
-                let name = match theme {
-                    Some(theme) if theme.starts_with("major") => &self.major_font,
-                    Some(_) => &self.minor_font,
-                    None => fonts.attr("ascii").or_else(|| fonts.attr("hAnsi"))?,
-                };
-                Some(font_kind(name))
+                match theme {
+                    Some(theme) if theme.starts_with("major") => self.major_font,
+                    Some(_) => self.minor_font,
+                    None => fonts.attr("ascii").or_else(|| fonts.attr("hAnsi")).map(font_kind),
+                }
             }),
             caps: node.flag("caps"),
             hidden: node.flag("vanish"),

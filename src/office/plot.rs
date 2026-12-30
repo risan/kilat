@@ -94,7 +94,8 @@ impl ChartView {
                 .clone()
                 .any(|(plot, _)| plot.grouping == Grouping::PercentStacked);
 
-            value_axis(plots).with_labels(|value, step| value_label(value, step, percent, format))
+            let label = |value, step| value_label(value, step, percent, format, chart.date1904);
+            value_axis(plots).with_labels(label)
         };
         let axis = value_axis(false, &chart.value_format);
         let has_second = chart.plots.iter().any(|plot| plot.secondary_axis);
@@ -103,7 +104,8 @@ impl ChartView {
         let across = is_scatter.then(|| {
             let all = spots.iter().flatten().flatten().map(|spot| spot.x);
 
-            axis_around(all, false).with_labels(|value, step| value_label(value, step, false, "General"))
+            axis_around(all, false)
+                .with_labels(|value, step| value_label(value, step, false, "General", false))
         });
         let series = || {
             let plots = chart.plots.iter().enumerate();
@@ -165,11 +167,9 @@ fn spots_of(plot: &Plot) -> Vec<Vec<Spot>> {
 
     let mut all = Vec::new();
     for series in &plot.series {
-        // Without any x value, the points are numbered.
-        let numbered = series.x.iter().all(Option::is_none);
         let mut spots = Vec::new();
         for (index, value) in series.values.iter().enumerate() {
-            let x = if numbered {
+            let x = if series.numbered || plot.kind != ChartKind::Scatter {
                 Some((index + 1) as f64)
             } else {
                 series.x.get(index).and_then(finite)
@@ -233,13 +233,13 @@ fn axis_around(values: impl Iterator<Item = f64>, from_zero: bool) -> Axis {
     Axis::new(low, high, from_zero)
 }
 
-fn value_label(value: f64, step: f64, percent: bool, format: &str) -> String {
+fn value_label(value: f64, step: f64, percent: bool, format: &str, date1904: bool) -> String {
     if percent {
         return format!("{:.*}%", decimals(step * 100.0), value * 100.0);
     }
 
     if format != "General" {
-        return format_number(value, format);
+        return format_number(value, format, date1904);
     }
 
     // 1500000 becomes "1.5M", so that the labels stay short, if they still differ then.
@@ -251,12 +251,12 @@ fn value_label(value: f64, step: f64, percent: bool, format: &str) -> String {
     }
 
     if step < 1e-6 {
-        return format_number(value, "General");
+        return format_number(value, "General", false);
     }
 
     match decimals(step) {
-        0 => format_number(value, "#,##0"),
-        count => format_number(value, &format!("#,##0.{}", "0".repeat(count))),
+        0 => format_number(value, "#,##0", false),
+        count => format_number(value, &format!("#,##0.{}", "0".repeat(count)), false),
     }
 }
 
@@ -301,7 +301,9 @@ mod tests {
             legend: None,
             value_format: "General".into(),
             second_format: "0%".into(),
+            date1904: false,
             plots,
+            unsupported: None,
         })
     }
 
@@ -328,7 +330,8 @@ mod tests {
 
     #[test]
     fn scatter_points_without_any_x_fit_on_their_axis() {
-        let points = series(&[Some(4.0), None, Some(12.0)]);
+        let mut points = series(&[Some(4.0), None, Some(12.0)]);
+        points.numbered = true;
         let view = view(vec![plot(ChartKind::Scatter, Grouping::Clustered, vec![points])]);
         let across = view.across.as_ref().unwrap();
         let parts: Vec<_> = view.spots[0][0].iter().map(|spot| across.part(spot.x)).collect();
@@ -336,6 +339,14 @@ mod tests {
             parts[0] > 0.0 && parts[0] < parts[1] && parts[1] <= 1.0,
             "{parts:?}"
         );
+    }
+
+    /// The file has x values, but none of them can be read.
+    #[test]
+    fn scatter_points_get_no_invented_x() {
+        let points = series(&[Some(4.0), Some(8.0)]);
+        let view = view(vec![plot(ChartKind::Scatter, Grouping::Clustered, vec![points])]);
+        assert!(view.spots[0][0].is_empty());
     }
 
     #[test]
@@ -373,11 +384,13 @@ mod tests {
         ];
         for (low, high, expected) in cases {
             let axis = Axis::new(low, high, false)
-                .with_labels(|value, step| value_label(value, step, false, "General"));
+                .with_labels(|value, step| value_label(value, step, false, "General", false));
             assert_eq!(labels(&axis), expected);
         }
 
-        assert_eq!(value_label(0.125, 0.125, true, "General"), "12.5%");
+        assert_eq!(value_label(0.125, 0.125, true, "General", false), "12.5%");
+        assert_eq!(value_label(0.0, 1.0, false, "yyyy-mm-dd", false), "1900-01-00");
+        assert_eq!(value_label(0.0, 1.0, false, "yyyy-mm-dd", true), "1904-01-01");
     }
 
     #[test]

@@ -115,7 +115,11 @@ impl DocView {
             return "Word document, read-only, too long to show completely".to_owned();
         }
 
-        "Word document, read-only".to_owned()
+        // The message about it goes away; this stays as long as the document is open.
+        match &self.doc.warning {
+            Some(warning) => format!("Word document, read-only. {warning}"),
+            None => "Word document, read-only".to_owned(),
+        }
     }
 
     fn layout(&mut self, ui: &mut Ui, width: i32) {
@@ -516,18 +520,20 @@ impl Layout<'_> {
         let mut can_break = can_break;
 
         for word in breaks::parts(text) {
-            let solid = self.ui.text.width(font, word.trim_end_matches(' '));
-            let pieces = if solid > room {
-                breaks::split_to_width(word, room, |letter| self.ui.text.width(font, letter))
-            } else {
-                vec![word]
-            };
+            let too_wide = self.ui.text.width(font, word.trim_end_matches(' ')) > room;
+            let mut rest = word;
 
-            for piece in pieces {
+            while !rest.is_empty() {
                 if self.chunks_left == 0 {
                     return;
                 }
 
+                let piece;
+                (piece, rest) = if too_wide {
+                    breaks::split_first(rest, room, |letter| self.ui.text.width(font, letter))
+                } else {
+                    (rest, "")
+                };
                 self.chunks_left -= 1;
                 let start = self.view.text.len() as u32;
                 self.view.text.push_str(piece);

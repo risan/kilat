@@ -9,6 +9,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use zip::ZipArchive;
 use zip::read::ZipFile;
 
+/// Of the relationships of one part. Each target takes the folder of the part in front of it, so a
+/// small file can ask for far more memory than its own size.
+const MAX_RELATION_BYTES: usize = 16 << 20;
+
 pub struct Package {
     archive: ZipArchive<SharedFile>,
     incomplete: AtomicBool,
@@ -63,7 +67,8 @@ impl Package {
         self.incomplete.load(Ordering::Relaxed)
     }
 
-    fn index(&self, part: &str) -> Option<usize> {
+    /// The number of a part in the zip, which is the same however its name is written.
+    pub fn index(&self, part: &str) -> Option<usize> {
         let part = part.trim_start_matches('/');
         self.archive.index_for_name_raw(part.as_bytes()).or_else(|| {
             // Some programs write other letter cases, or backslashes.
@@ -113,7 +118,7 @@ impl Package {
     pub fn tree(&self, part: &str) -> Result<Tree> {
         let mut tree = Tree::default();
         let result = self.read(part, |input| tree.fill(&mut xml::reader(input), None));
-        if result.is_err() && self.has(part) {
+        if tree.cut || (result.is_err() && self.has(part)) {
             self.mark_incomplete();
         }
 
@@ -122,6 +127,16 @@ impl Package {
         }
 
         Ok(tree)
+    }
+
+    /// The tree of a part that another one refers to, so it has to be there.
+    pub fn related(&self, relations: &Relations, kind: &str) -> Option<Tree> {
+        let tree = self.tree(first_of_kind(relations, kind)?);
+        if tree.is_err() {
+            self.mark_incomplete();
+        }
+
+        tree.ok()
     }
 
     /// The relationships of a part, by id. Empty when it has none. `""` is the package itself.
@@ -137,22 +152,36 @@ impl Package {
             return relations;
         };
 
+        let mut bytes_left = MAX_RELATION_BYTES;
         for node in root.children() {
             let (Some(id), Some(target)) = (node.attr("Id"), node.attr("Target")) else {
                 continue;
             };
 
+            // No part name or address is this long.
+            if target.len() > usize::from(u16::MAX) {
+                self.mark_incomplete();
+                continue;
+            }
+
             let external = node.attr("TargetMode") == Some("External");
             let kind = node.attr("Type").unwrap_or("").rsplit('/').next().unwrap_or("");
+            let target = if external {
+                target.to_string()
+            } else {
+                resolve(folder, target)
+            };
+            let Some(left) = bytes_left.checked_sub(id.len() + kind.len() + target.len()) else {
+                self.mark_incomplete();
+                break;
+            };
+
+            bytes_left = left;
             relations.insert(
                 id.to_string(),
                 Relation {
                     kind: kind.to_string(),
-                    target: if external {
-                        target.to_string()
-                    } else {
-                        resolve(folder, target)
-                    },
+                    target,
                     external,
                 },
             );
