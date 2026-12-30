@@ -214,6 +214,11 @@ impl RowBlock {
         )
     }
 
+    /// One more than the last column with a cell.
+    pub fn columns(&self) -> usize {
+        self.cols.iter().max().map_or(0, |col| usize::from(*col) + 1)
+    }
+
     fn new() -> RowBlock {
         RowBlock {
             rows: Vec::new(),
