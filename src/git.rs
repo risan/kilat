@@ -345,16 +345,17 @@ mod tests {
         let found: Vec<_> = status
             .changes
             .iter()
-            .map(|c| (c.path.to_str().unwrap(), c.status))
+            .map(|c| (c.path.clone(), c.status))
             .collect();
+        let path = |name| join(Path::new("/r"), name);
         assert_eq!(
             found,
             [
-                ("/r/both", Status::Conflict),
-                ("/r/gone", Status::Deleted),
-                ("/r/new.rs", Status::Renamed),
-                ("/r/src/a b.rs", Status::Modified),
-                ("/r/x/é.txt", Status::Added),
+                (path("both"), Status::Conflict),
+                (path("gone"), Status::Deleted),
+                (path("new.rs"), Status::Renamed),
+                (path("src/a b.rs"), Status::Modified),
+                (path("x/é.txt"), Status::Added),
             ]
         );
         assert_eq!(status.changes[2].old, "old.rs");

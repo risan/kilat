@@ -1456,7 +1456,14 @@ mod tests {
     use super::*;
 
     fn buffer(text: &str) -> Buffer {
-        Buffer::new(text, Lang::JavaScript)
+        let mut buffer = Buffer::new(text, Lang::JavaScript);
+
+        // Windows has another line end for a text without one.
+        if !text.contains('\n') {
+            buffer.eol = "\n";
+        }
+
+        buffer
     }
 
     #[test]

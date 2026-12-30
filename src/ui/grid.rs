@@ -787,10 +787,20 @@ impl Grid {
         }
 
         let mut cells = Vec::new();
+        // Many cells of a workbook can share one long text.
+        let mut size = 0;
         self.for_each_text(row, |column, text| {
-            cells.resize(cells.len().max(column + 1), String::new());
-            cells[column] = text;
+            size += text.len();
+
+            if size <= MAX_CLIPBOARD {
+                cells.resize(cells.len().max(column + 1), String::new());
+                cells[column] = text;
+            }
         });
+
+        if size > MAX_CLIPBOARD {
+            return Err(io::Error::other("A row has too much text."));
+        }
 
         Ok(cells)
     }
@@ -1023,9 +1033,16 @@ impl Grid {
             }
             Source::Book(book) => {
                 let (workbook, blocks) = (book.workbook.clone(), book.blocks.clone());
+                let rows = book.hidden.clone();
+                let columns: Vec<bool> = (0..self.column_count())
+                    .map(|c| self.is_column_hidden(c))
+                    .collect();
+                let is_hidden = move |row: u32, column: usize| {
+                    rows.binary_search(&row).is_ok() || columns.get(column) == Some(&true)
+                };
                 Box::new(move |cancel| {
                     Ok(find_in_blocks(
-                        &workbook, &blocks, &pattern, from, forward, cancel,
+                        &workbook, &blocks, &is_hidden, &pattern, from, forward, cancel,
                     ))
                 })
             }
@@ -2024,6 +2041,7 @@ pub fn brightness(color: u32) -> u32 {
 fn find_in_blocks(
     workbook: &Workbook,
     blocks: &[Arc<RowBlock>],
+    is_hidden: &dyn Fn(u32, usize) -> bool,
     pattern: &Regex,
     from: CellPos,
     forward: bool,
@@ -2046,6 +2064,11 @@ fn find_in_blocks(
         for row in first..=last {
             workbook.for_each_cell(block, row, &mut |column, cell| {
                 let at = (row as u64, column as usize);
+
+                if is_hidden(row, at.1) {
+                    return;
+                }
+
                 let side = match at.cmp(&start) {
                     std::cmp::Ordering::Less => &mut before,
                     std::cmp::Ordering::Equal => &mut here,
@@ -2229,6 +2252,18 @@ mod tests {
         let (one, other) = (pixels(&ui, cell(&grid, 2, 3)), pixels(&ui, cell(&grid, 3, 3)));
         assert!(one == other, "without room, every number looks the same");
         assert!(one.iter().any(|p| *p != ui.theme.editor));
+    }
+
+    #[test]
+    fn a_search_passes_over_hidden_rows() {
+        let mut grid = grid();
+        let find = |grid: &Grid| {
+            let any = Regex::new(".").unwrap();
+            grid.finder(any, true)(&AtomicBool::new(false)).unwrap().unwrap()
+        };
+        let first = find(&grid);
+        grid.add(SheetEvent::HiddenRows(vec![first.row as u32]));
+        assert_ne!(find(&grid).row, first.row);
     }
 
     #[test]
