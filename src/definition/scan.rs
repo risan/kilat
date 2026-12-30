@@ -16,7 +16,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// More candidates than this help nobody.
-const MAX_RESULTS: usize = 50;
+pub const MAX_RESULTS: usize = 50;
 
 pub struct Query<'a> {
     pub name: &'a str,
@@ -62,7 +62,7 @@ pub fn scan(folder: &Path, query: &Query, dependencies: bool, cancel: &AtomicBoo
         }
     };
 
-    if let Some(files) = wsl_files_with(folder, needle, !dependencies, cancel) {
+    if let Some(files) = wsl_files_with(folder, ascii_part(needle), !dependencies, cancel) {
         for_each_path(&files, || {
             |path| {
                 if !cancel.load(Ordering::Relaxed) {
@@ -105,6 +105,14 @@ pub fn scan(folder: &Path, query: &Query, dependencies: bool, cancel: &AtomicBoo
     }
 
     best(found.into_inner().unwrap_or_default())
+}
+
+/// The longest part in ASCII: git compares bytes, and a file in another encoding than UTF-8 has
+/// other bytes for the rest. Empty when there is none, which lists all files.
+fn ascii_part(name: &str) -> &str {
+    name.split(|c: char| !c.is_ascii())
+        .max_by_key(|part| part.len())
+        .unwrap_or_default()
 }
 
 fn best(mut found: Vec<Candidate>) -> Vec<Location> {
@@ -244,6 +252,13 @@ fn distance(path: &Path, from: &Path) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn git_in_wsl_is_asked_for_bytes_that_every_encoding_has() {
+        assert_eq!(ascii_part("total"), "total");
+        assert_eq!(ascii_part("caf\u{e9}Total"), "Total");
+        assert_eq!(ascii_part("\u{e9}\u{e8}"), "");
+    }
 
     /// The list of files from WSL has no sizes.
     #[test]

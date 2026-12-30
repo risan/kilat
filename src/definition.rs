@@ -7,6 +7,7 @@ mod js;
 mod json;
 mod parsed;
 mod php;
+mod project;
 mod python;
 mod resolve;
 mod rust;
@@ -16,6 +17,7 @@ mod source;
 mod tokens;
 
 use crate::syntax::{Lang, is_ident};
+use project::Project;
 use source::Source;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -118,8 +120,10 @@ pub fn find(
     cancel: &AtomicBool,
 ) -> Vec<Location> {
     let source = Source::new(path, lang, text.to_owned());
+    let project = Project::new(root, path, cancel);
     search::Search {
         root,
+        project: &project,
         source: &source,
         cancel,
     }

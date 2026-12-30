@@ -1,7 +1,30 @@
 use kilat_core::definition::{DefKind, find, outline, word_at};
 use kilat_core::syntax::Lang;
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
+
+/// Counts what each thread asks for, to see that a lookup does not copy a text again and again.
+struct Counting;
+
+thread_local! {
+    static ALLOCATED: Cell<usize> = const { Cell::new(0) };
+}
+
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        ALLOCATED.with(|bytes| bytes.set(bytes.get() + layout.size()));
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
+        unsafe { System.dealloc(pointer, layout) }
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: Counting = Counting;
 
 fn project(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -103,47 +126,311 @@ fn columns_are_those_of_the_editor() {
     }
 }
 
+/// The files that the lookup at the `|` in `place` gives.
+fn targets(root: &Path, file: &str, place: &str) -> Vec<PathBuf> {
+    let path = root.join(file);
+    let text = std::fs::read_to_string(&path).unwrap();
+    let at = text
+        .find(&place.replacen('|', "", 1))
+        .unwrap_or_else(|| panic!("{place} is not in {file}"));
+    let at = at + place.find('|').expect("a cursor in the place");
+    let cancel = AtomicBool::new(false);
+    let found = find(Some(root), &path, Lang::detect(&path, ""), &text, at, &cancel);
+    found.into_iter().map(|location| location.path).collect()
+}
+
+/// The cases that lead out of the root, also through a link.
+fn escapes<'a>(root: &Path, cases: &[(&'a str, &str)]) -> Vec<(&'a str, Vec<PathBuf>)> {
+    let real = std::fs::canonicalize(root).unwrap();
+    let outside = |path: &PathBuf| !std::fs::canonicalize(path).unwrap().starts_with(&real);
+    cases
+        .iter()
+        .map(|(file, place)| (*file, targets(root, file, place)))
+        .filter(|(_, found)| found.iter().any(outside))
+        .collect()
+}
+
 #[test]
-fn never_leaves_the_project_by_an_absolute_path() {
-    let outside = write_project(
-        "outside",
+fn never_leaves_the_project() {
+    let walls = write_project(
+        "walls",
         &[
-            ("far.ts", "export const far = 1;"),
-            ("Far.php", "<?php\nnamespace Far;\nclass Far {}"),
+            ("outside/far.ts", "export const far = 1;"),
+            ("outside/far.d.ts", "export const far: number;"),
+            ("outside/Far.php", "<?php\nnamespace Far;\nclass Far {}"),
+            ("outside/far.go", "package outside\nfunc Far() {}"),
+            ("outside/far.py", "def far():\n    pass\n"),
+            ("outside/far.md", "# Far"),
+            ("outside/far.scss", "$far: 1;"),
+            (
+                "outside/config.json",
+                r#"{ "compilerOptions": { "paths": { "far": ["./far"] } } }"#,
+            ),
+            ("mod.rs", "pub fn far() {}"),
         ],
     );
-    let config = format!(r#"{{ "compilerOptions": {{ "paths": {{ "far": ["{outside}/far"] }} }} }}"#);
-    let based = format!(r#"{{ "compilerOptions": {{ "baseUrl": "{outside}" }} }}"#);
-    let composer = format!(r#"{{ "autoload": {{ "psr-4": {{ "Far\\\\": "{outside}" }} }} }}"#);
-    let main = format!(
-        "import {{ far }} from \"/{outside}/far\";\nimport {{ far as near }} from \"../outside/far\";"
-    );
+    let walls = Path::new(&walls);
+    let outside = walls.join("outside").to_str().unwrap().replace('\\', "/");
+    let alias =
+        |target: &str| format!(r#"{{ "compilerOptions": {{ "paths": {{ "far": ["{target}"] }} }} }}"#);
+    let based = |base: &str| format!(r#"{{ "compilerOptions": {{ "baseUrl": "{base}" }} }}"#);
+    let composer = |path: &str| format!(r#"{{ "autoload": {{ "psr-4": {{ "Far\\\\": "{path}" }} }} }}"#);
+    let import = "import { far } from \"far\";";
+    let absolute = format!("import {{ far }} from \"/{outside}/far\";");
     let root = write_project(
-        "inside",
+        "walls/inside",
         &[
-            ("main.ts", &main),
-            ("paths/tsconfig.json", &config),
-            ("paths/main.ts", "import { far } from \"far\";"),
-            ("base/tsconfig.json", &based),
-            ("base/main.ts", "import { far } from \"far\";"),
-            ("composer.json", &composer),
-            ("main.php", "<?php\nuse Far\\Far;"),
+            ("absolute.ts", absolute.as_str()),
+            ("absolute/tsconfig.json", &alias(&format!("{outside}/far"))),
+            ("absolute/main.ts", import),
+            ("absolute-base/tsconfig.json", &based(&outside)),
+            ("absolute-base/main.ts", import),
+            ("absolute-composer/composer.json", &composer(&outside)),
+            ("absolute-composer/main.php", "<?php\nuse Far\\Far;"),
+            ("relative.ts", "import { far } from \"../outside/far\";"),
+            ("alias/tsconfig.json", &alias("../../outside/far")),
+            ("alias/main.ts", import),
+            ("base/tsconfig.json", &based("../../outside")),
+            ("base/main.ts", import),
+            (
+                "extends/tsconfig.json",
+                r#"{ "extends": "../../outside/config" }"#,
+            ),
+            ("extends/main.ts", import),
+            (
+                "pkg/node_modules/dep/package.json",
+                r#"{ "types": "../../../../outside/far.d.ts" }"#,
+            ),
+            ("pkg/main.ts", "import { far } from \"dep\";"),
+            ("composer/composer.json", &composer("../../outside")),
+            ("composer/main.php", "<?php\nuse Far\\Far;"),
+            ("maps/composer.json", "{}"),
+            (
+                "maps/vendor/composer/autoload_psr4.php",
+                "<?php return array(\n'Far\\\\' => array($baseDir . '/../../outside'),\n);",
+            ),
+            ("maps/main.php", "<?php\nuse Far\\Far;"),
+            ("go.mod", "module app"),
+            ("main.go", "package main\nimport \"app/../outside\"\n"),
+            ("py/main.py", "from ...outside.far import far\n"),
+            ("Cargo.toml", "[package]"),
+            ("mod.rs", "use super::far;"),
+            ("readme.md", "[far](../outside/far.md)"),
+            ("style.scss", "@import \"../outside/far\";"),
         ],
     );
-    let own = |file: &str, offset: usize| {
-        let root = Path::new(&root);
-        let path = root.join(file);
-        let text = std::fs::read_to_string(&path).unwrap();
-        let lang = Lang::detect(&path, "");
-        let found = find(Some(root), &path, lang, &text, offset, &AtomicBool::new(false));
-        found.iter().all(|location| location.path == path)
+    let found = escapes(
+        Path::new(&root),
+        &[
+            ("absolute.ts", "{ |far"),
+            ("absolute/main.ts", "{ |far"),
+            ("absolute-base/main.ts", "{ |far"),
+            ("absolute-composer/main.php", "Far\\|Far"),
+            ("relative.ts", "{ |far"),
+            ("alias/main.ts", "{ |far"),
+            ("base/main.ts", "{ |far"),
+            ("extends/main.ts", "{ |far"),
+            ("pkg/main.ts", "{ |far"),
+            ("composer/main.php", "Far\\|Far"),
+            ("maps/main.php", "Far\\|Far"),
+            ("main.go", "\"app/|.."),
+            ("py/main.py", "import |far"),
+            ("mod.rs", "super::|far"),
+            ("readme.md", "[|far]"),
+            ("style.scss", "\"../|outside"),
+        ],
+    );
+    assert!(found.is_empty(), "{found:#?}");
+}
+
+#[test]
+fn imports_within_the_root_still_work() {
+    let root = write_project(
+        "siblings",
+        &[
+            (
+                "app/main.ts",
+                "import { near } from \"../shared/near\";\nimport { far } from \"far\";",
+            ),
+            (
+                "app/tsconfig.json",
+                r#"{ "extends": "../base.json", "compilerOptions": {} }"#,
+            ),
+            (
+                "base.json",
+                r#"{ "compilerOptions": { "baseUrl": ".", "paths": { "far": ["shared/far"] } } }"#,
+            ),
+            ("shared/near.ts", "export const near = 1;"),
+            ("shared/far.ts", "export const far = 1;"),
+        ],
+    );
+    let root = Path::new(&root);
+    assert_eq!(
+        targets(root, "app/main.ts", "{ |near"),
+        [root.join("shared/near.ts")]
+    );
+    assert_eq!(
+        targets(root, "app/main.ts", "{ |far"),
+        [root.join("shared/far.ts")]
+    );
+}
+
+/// Without an open folder the nearest manifest says where the project ends.
+#[test]
+fn a_file_outside_any_folder_stays_in_its_package() {
+    let folder = write_project(
+        "loose",
+        &[
+            ("pkg/package.json", "{}"),
+            (
+                "pkg/src/deep/a.ts",
+                "import { near } from \"../util\";\nimport { far } from \"../../../far\";",
+            ),
+            ("pkg/src/util.ts", "export const near = 1;"),
+            ("far.ts", "export const far = 1;"),
+        ],
+    );
+    let path = Path::new(&folder).join("pkg/src/deep/a.ts");
+    let text = std::fs::read_to_string(&path).unwrap();
+    let at = |word: &str| {
+        let cancel = AtomicBool::new(false);
+        let offset = text.find(word).unwrap();
+        let found = find(None, &path, Lang::TypeScript, &text, offset, &cancel);
+        found[0].path.file_name().unwrap().to_str().unwrap().to_owned()
     };
-    assert!(own("main.ts", 10));
-    assert!(own("paths/main.ts", 10));
-    assert!(own("base/main.ts", 10));
-    assert!(own("main.php", 16));
-    // The next folder is fine: projects in one repository import each other.
-    assert!(!own("main.ts", main.rfind("near").unwrap()));
+    assert_eq!(at("near"), "util.ts");
+    assert_eq!(at("far }"), "a.ts");
+}
+
+#[cfg(unix)]
+#[test]
+fn links_are_followed_only_within_the_root() {
+    let walls = write_project(
+        "links",
+        &[
+            ("outside/far.ts", "export const far = 1;"),
+            ("outside/far.go", "package store\nfunc Far() {}"),
+            ("outside/index.d.ts", "export const far: number;"),
+            ("inside/lib/index.ts", "export const lib = 1;"),
+            (
+                "inside/node_modules/.pnpm/dep@1/node_modules/dep/index.d.ts",
+                "export const dep: number;",
+            ),
+            ("inside/web/main.ts", "import { lib } from \"@own/lib\";"),
+            (
+                "inside/pnpm.ts",
+                "import { dep } from \"dep\";\nimport { far } from \"evil\";",
+            ),
+            ("inside/folder.ts", "import { far } from \"./linked/far\";"),
+            ("inside/file.ts", "import { far } from \"./far_link\";"),
+            ("inside/go.mod", "module app"),
+            (
+                "inside/main.go",
+                "package main\nimport \"app/store\"\nfunc main() { store.Far() }\n",
+            ),
+            ("inside/store/store.go", "package store\nfunc Near() {}"),
+        ],
+    );
+    let root = Path::new(&walls).join("inside");
+    let link = |target: &str, name: &str| {
+        let name = root.join(name);
+        std::fs::create_dir_all(name.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(target, name).unwrap();
+    };
+    link("../outside", "linked");
+    link("../outside/far.ts", "far_link.ts");
+    link("../../outside/far.go", "store/far.go");
+    link("../../outside", "node_modules/evil");
+    link(".pnpm/dep@1/node_modules/dep", "node_modules/dep");
+    link("../../../lib", "web/node_modules/@own/lib");
+
+    let found = escapes(
+        &root,
+        &[
+            ("folder.ts", "{ |far"),
+            ("file.ts", "{ |far"),
+            ("pnpm.ts", "{ |far"),
+            ("main.go", "store.|Far"),
+        ],
+    );
+    assert!(found.is_empty(), "{found:#?}");
+    assert_eq!(
+        targets(&root, "pnpm.ts", "{ |dep"),
+        [root.join("node_modules/dep/index.d.ts")]
+    );
+    assert_eq!(
+        targets(&root, "web/main.ts", "{ |lib"),
+        [root.join("web/node_modules/@own/lib/index.ts")]
+    );
+
+    // A folder that is opened through a link is the project like any other.
+    let alias = Path::new(&walls).join("alias");
+    std::os::unix::fs::symlink("inside", &alias).unwrap();
+    assert_eq!(
+        targets(&alias, "pnpm.ts", "{ |dep"),
+        [alias.join("node_modules/dep/index.d.ts")]
+    );
+}
+
+#[test]
+fn a_long_prefix_is_not_copied_for_each_path() {
+    // A copy for each of the paths would be 128 MB.
+    let prefix = "A".repeat(32 << 10);
+    let paths = vec!["'a/'"; 4000].join(",");
+    let composer = format!(
+        r#"{{ "autoload": {{ "psr-4": {{ "{prefix}\\": [{}] }} }} }}"#,
+        paths.replace('\'', "\"")
+    );
+    let map = format!("<?php return array(\n'{prefix}\\\\' => array({paths}),\n);");
+    let main = format!("<?php\nuse {prefix}\\Far;\n");
+
+    let own = [("composer.json", composer.as_str()), ("main.php", main.as_str())];
+    let installed = [
+        ("composer.json", "{}"),
+        ("vendor/composer/autoload_psr4.php", map.as_str()),
+        ("main.php", main.as_str()),
+    ];
+
+    for (name, files) in [("prefix-own", &own[..]), ("prefix-installed", &installed[..])] {
+        let root = write_project(name, files);
+        let before = ALLOCATED.get();
+        targets(Path::new(&root), "main.php", "\\|Far");
+        let asked = ALLOCATED.get() - before;
+        assert!(asked < 64 << 20, "{name} asked for {} MB", asked >> 20);
+    }
+}
+
+#[test]
+fn files_that_are_missing_count_as_work() {
+    let missing: Vec<String> = (0..20_000).map(|number| format!("\"./no{number}\"")).collect();
+    let config = format!(r#"{{ "extends": [{}, "./real"] }}"#, missing.join(","));
+    let root = write_project(
+        "missing",
+        &[
+            ("tsconfig.json", config.as_str()),
+            (
+                "real.json",
+                r#"{ "compilerOptions": { "paths": { "far": ["./far"] } } }"#,
+            ),
+            ("far.ts", "export const far = 1;"),
+            ("main.ts", "import { far } from \"far\";"),
+        ],
+    );
+    let found = targets(Path::new(&root), "main.ts", "{ |far");
+    assert!(!found.contains(&Path::new(&root).join("far.ts")), "{found:?}");
+}
+
+#[test]
+fn a_list_of_candidates_has_an_end() {
+    let files: Vec<String> = (0..60).map(|number| format!("p{number}/Card.vue")).collect();
+    let mut files: Vec<(&str, &str)> = files.iter().map(|file| (file.as_str(), "<p></p>")).collect();
+    let script = format!("class A {{\n{}}}\nother.same();\n", "same() {}\n".repeat(100));
+    files.push(("main.vue", "<template><Card /></template>"));
+    files.push(("main.ts", &script));
+    let root = write_project("candidates", &files);
+    let root = Path::new(&root);
+    assert_eq!(targets(root, "main.vue", "<|Card").len(), 50);
+    assert_eq!(targets(root, "main.ts", "other.|same").len(), 50);
 }
 
 /// Stops the lookup after some seconds, so that a wrong one fails and does not hang.

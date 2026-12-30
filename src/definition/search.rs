@@ -1,8 +1,9 @@
 //! The steps from a name under the cursor to its definition.
 
 use super::parsed::{Decl, Import};
+use super::project::Project;
 use super::resolve::{self, Family, family};
-use super::scan::{Query, scan};
+use super::scan::{MAX_RESULTS, Query, scan};
 use super::source::Source;
 use super::{DefKind, Location, word_at};
 use crate::syntax::{Kind, Lang};
@@ -40,7 +41,10 @@ impl Trail {
 }
 
 pub struct Search<'a> {
+    /// The open folder, where a name is looked for.
     pub root: Option<&'a Path>,
+    /// Where an import or a link may lead.
+    pub project: &'a Project<'a>,
     pub source: &'a Source,
     pub cancel: &'a AtomicBool,
 }
@@ -147,15 +151,15 @@ impl Search<'_> {
         };
         let folder = match self.family() {
             Family::Web if !import.module.starts_with('.') => {
-                resolve::package_folder(self.root, &self.source.path, &import.module)
+                resolve::package_folder(self.project, &self.source.path, &import.module)
             }
             Family::Python => {
                 let package = import.module.split('.').next().unwrap_or_default();
-                let folders = self.source.path.ancestors().skip(1).take(20);
-                let sites = folders.filter_map(resolve::site_packages);
+                let folders = self.project.folders(&self.source.path);
+                let sites = folders.filter_map(|folder| resolve::site_packages(self.project, &folder));
                 sites
                     .map(|site| site.join(package))
-                    .find(|folder| !package.is_empty() && folder.is_dir())
+                    .find(|folder| !package.is_empty() && self.project.is_dir(folder))
             }
             _ => None,
         };
@@ -180,7 +184,7 @@ impl Search<'_> {
 
         match family(lang) {
             Family::Web => {
-                let target = resolve::web_module(self.root, file, &import.module)?;
+                let target = resolve::web_module(self.project, file, &import.module)?;
 
                 match name {
                     Some(name) => self.exported(&target, name, trail),
@@ -189,7 +193,7 @@ impl Search<'_> {
             }
             Family::Php => {
                 let name = import.module.rsplit('\\').next()?;
-                let target = Source::load(&resolve::php_class(self.root, file, &import.module)?)?;
+                let target = Source::load(&resolve::php_class(self.project, file, &import.module)?)?;
                 Some(
                     target
                         .exported(name)
@@ -197,7 +201,7 @@ impl Search<'_> {
                 )
             }
             Family::Python => {
-                let module = resolve::python_module(self.root, file, &import.module);
+                let module = resolve::python_module(self.project, file, &import.module);
                 let Some(name) = name else {
                     return module.map(|path| file_start(&path));
                 };
@@ -209,10 +213,10 @@ impl Search<'_> {
                 // `from package import module`
                 let dot = if import.module.ends_with('.') { "" } else { "." };
                 let path = format!("{}{dot}{name}", import.module);
-                resolve::python_module(self.root, file, &path).map(|path| file_start(&path))
+                resolve::python_module(self.project, file, &path).map(|path| file_start(&path))
             }
             Family::Rust => {
-                let (target, rest) = resolve::rust_path(self.root, file, &import.module)?;
+                let (target, rest) = resolve::rust_path(self.project, file, &import.module)?;
 
                 match rest.as_slice() {
                     [] => Some(file_start(&target)),
@@ -228,8 +232,8 @@ impl Search<'_> {
                 }
             }
             Family::Go => {
-                let folder = resolve::go_package(self.root, file, &import.module)?;
-                resolve::first_go_file(&folder).map(|path| file_start(&path))
+                let folder = resolve::go_package(self.project, file, &import.module)?;
+                resolve::first_go_file(self.project, &folder).map(|path| file_start(&path))
             }
             Family::Css | Family::Other => None,
         }
@@ -297,7 +301,7 @@ impl Search<'_> {
         }
 
         for module in all {
-            let next = resolve::web_module(self.root, path, module);
+            let next = resolve::web_module(self.project, path, module);
 
             if let Some(found) = next.and_then(|next| self.exported(&next, name, trail)) {
                 return Some(found);
@@ -357,7 +361,7 @@ impl Search<'_> {
             return Some(heading(source, anchor).into_iter().collect());
         }
 
-        let path = resolve::linked_file(self.root, &source.path, source.lang, path)?;
+        let path = resolve::linked_file(self.project, &source.path, source.lang, path)?;
         let heading = Source::load(&path)
             .filter(|_| !anchor.is_empty())
             .and_then(|file| heading(&file, anchor));
@@ -377,7 +381,7 @@ impl Search<'_> {
         let imported = matches!(before(1), "from" | "import") || matches!(before(2), "import" | "require");
         let relative = text.starts_with(['.', '/', '@', '~']);
 
-        if imported && let Some(path) = resolve::web_module(self.root, &source.path, text) {
+        if imported && let Some(path) = resolve::web_module(self.project, &source.path, text) {
             return vec![file_start(&path)];
         }
 
@@ -385,7 +389,7 @@ impl Search<'_> {
             return Vec::new();
         }
 
-        let file = resolve::linked_file(self.root, &source.path, source.lang, text);
+        let file = resolve::linked_file(self.project, &source.path, source.lang, text);
         file.map(|path| file_start(&path)).into_iter().collect()
     }
 
@@ -444,6 +448,7 @@ impl Search<'_> {
             .filter(|decl| decl.kind == DefKind::Selector);
         let own: Vec<_> = own
             .filter(|decl| source.is_named(decl, name))
+            .take(MAX_RESULTS)
             .map(|decl| source.location(decl))
             .collect();
 
@@ -564,6 +569,7 @@ impl Search<'_> {
             .filter(|decl| !decl.local && decl.import.is_none());
         decls
             .filter(move |decl| self.source.is_named(decl, name))
+            .take(MAX_RESULTS)
             .map(|decl| self.source.location(decl))
     }
 
@@ -579,7 +585,7 @@ impl Search<'_> {
         }
 
         let vendor = root.join("vendor");
-        if vendor.is_dir() {
+        if self.project.is_dir(&vendor) {
             scan(&vendor, query, true, self.cancel)
         } else {
             found
@@ -607,7 +613,7 @@ impl Search<'_> {
     }
 
     fn in_go_package(&self, folder: &Path, find: impl Fn(&Source) -> Option<Location>) -> Option<Location> {
-        let files = resolve::go_files(folder)
+        let files = resolve::go_files(self.project, folder)
             .into_iter()
             .filter(|path| *path != self.source.path);
         let sources = files
@@ -669,7 +675,10 @@ impl Search<'_> {
         let walk = ignore::WalkBuilder::new(root).require_git(false).build();
         let entries = walk.take_while(|_| !self.cancelled()).flatten();
         let found = entries.filter(|entry| entry.file_name().to_str() == Some(&file));
-        found.map(|entry| file_start(entry.path())).collect()
+        found
+            .take(MAX_RESULTS)
+            .map(|entry| file_start(entry.path()))
+            .collect()
     }
 
     fn wanted_kind(&self, name: &Name) -> Option<DefKind> {
@@ -739,6 +748,7 @@ impl Search<'_> {
             .members(name.text, None)
             // The keys of plain objects are no members of an unknown owner.
             .filter(|decl| decl.listed)
+            .take(MAX_RESULTS)
             .map(|decl| source.location(decl))
             .collect();
 
@@ -853,7 +863,7 @@ impl Search<'_> {
         let source = self.source;
 
         if self.family() == Family::Go {
-            let Some(folder) = resolve::go_package(self.root, &source.path, &import.module) else {
+            let Some(folder) = resolve::go_package(self.project, &source.path, &import.module) else {
                 return Owned::External;
             };
             let find = |file: &Source| file.exported(name.text).map(|decl| file.location(decl));
