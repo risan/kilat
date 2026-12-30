@@ -57,10 +57,29 @@ key ctrl+1
 expect-title open.txt
 key ctrl+end
 type needle
+write app/closed.txt needle old\n
 run Replace in project
 type needle
 settle
-expect-found 3 matches in 2 files
-write app/three.md needle needle\n
-key ctrl+shift+alt+enter
-expect-question 
+expect-found 4 matches in 3 files
+write app/closed.txt needle new\n
+key tab
+key ctrl+a
+type pin
+key enter
+expect-question Replace 4 matches in 3 files?
+key enter
+settle
+expect-question Some files did not change
+key enter
+key ctrl+1
+expect a pin\npin
+expect-file app/closed.txt needle new\n
+# Text that is only in the editor, so git in WSL does not know it.
+key ctrl+1
+key ctrl+end
+type onlyhere
+run Search in project
+type onlyhere
+settle
+expect-found 1 match in 1 file

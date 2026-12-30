@@ -310,7 +310,7 @@ impl Sidebar {
         if *folder && self.open.contains(path) != right {
             self.click_file(row);
         } else if right {
-            if *folder {
+            if *folder && self.rows.get(row + 1).is_some_and(|next| next.depth > *depth) {
                 self.step(1);
             }
         } else if let Some(parent) = self.rows[..row].iter().rposition(|r| r.depth < *depth) {

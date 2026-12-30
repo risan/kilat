@@ -189,7 +189,13 @@ impl App {
 
     /// The user changed the settings by hand.
     pub(super) fn reload_settings(&mut self) {
-        let new = Settings::load();
+        let new = match Settings::read() {
+            Ok(new) => new.unwrap_or_default().0,
+            Err(_) => {
+                self.say("The settings cannot be read, so the old ones stay. Save the file as UTF-8.");
+                return;
+            }
+        };
         let wrap = self.settings.wrap;
         self.settings.sidebar = new.sidebar;
         self.settings.sidebar_width = new.sidebar_width;
@@ -229,15 +235,21 @@ impl App {
                 return;
             }
 
-            // Another window may have checked meanwhile.
-            self.save_preferences();
+            // Another window may have checked meanwhile, or the user switched the check off there.
+            if !self.save_preferences() {
+                return;
+            }
+
             let due = update::due(self.settings.update_checked);
             let Some(now) = due.filter(|_| self.settings.updates) else {
                 return;
             };
 
             self.settings.update_checked = now;
-            self.save_preferences();
+
+            if !self.save_preferences() || !self.settings.updates {
+                return;
+            }
         }
 
         let proxy = self.proxy.clone();

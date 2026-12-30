@@ -21,4 +21,4 @@ key enter
 expect-question No answer about new versions
 key enter
 expect-question 
-expect-toast Kilat 0.1.0 is the newest version.
+expect-toast Kilat {version} is the newest version.

@@ -372,7 +372,8 @@ enum Drag {
     Scrollbar(ScrollId, bool, (i32, i32)),
     Sidebar,
     Column(usize, i32),
-    Tab(usize),
+    /// The id of the tab.
+    Tab(u64),
 }
 
 pub enum View {
@@ -1302,14 +1303,6 @@ impl App {
         };
 
         let id = tab.id;
-        let is_removed = |gone: &PathBuf| tab.path.as_ref().is_some_and(|p| p.starts_with(gone));
-
-        if self.is_changing() && self.removing.as_ref().is_some_and(is_removed) {
-            self.say("This file is being deleted.");
-            self.stay_open();
-            return;
-        }
-
         match &tab.view {
             View::Editor(editor) if !request.to_utf8 && !editor.buffer.fits_encoding() => {
                 let encoding = editor.buffer.encoding.name();
@@ -1360,8 +1353,14 @@ impl App {
                 path
             }
         };
-        let now = Stamp::of(&path);
 
+        if let Err(error) = self.check_place(&path, Some(id)) {
+            self.stay_open();
+            self.show_error("The file was not saved", &error.to_string());
+            return;
+        }
+
+        let now = Stamp::of(&path);
         let known = request.overwrite.or(self.tabs[index].disk);
 
         if old.as_ref() == Some(&path) && now.is_some() && now != known {
@@ -1994,18 +1993,18 @@ impl App {
             return;
         };
 
-        let unsaved: HashMap<PathBuf, String> = self
+        let open: HashMap<PathBuf, _> = self
             .tabs
             .iter()
             .filter(|t| !t.is_diff)
             .filter_map(|t| match (&t.view, &t.path) {
-                (View::Editor(e), Some(path)) if e.buffer.is_dirty() => Some((path.clone(), e.buffer.text())),
+                (View::Editor(e), Some(path)) => Some((path.clone(), e.buffer.snapshot())),
                 _ => None,
             })
             .collect();
         let proxy = self.proxy.clone();
         spawn("search", move || {
-            let result = search::search(&root, &query, &unsaved, &cancel, &|found| {
+            let result = search::search(&root, &query, &open, &cancel, &|found| {
                 proxy.send(Msg::Found(job, found));
             });
             proxy.send(Msg::SearchDone(job, result.err()));
@@ -3274,7 +3273,11 @@ impl App {
                 return;
             }
             Some(Drag::Tab(from)) => {
-                let from = *from;
+                let id = *from;
+                let Some(from) = self.tabs.iter().position(|t| t.id == id) else {
+                    self.drag = None;
+                    return;
+                };
                 let over = self.ui.hits.iter().rev().find_map(|h| match h.action {
                     Action::SelectTab(i) if h.rect.contains(x, h.rect.y) => Some((i, h.rect)),
                     _ => None,
@@ -3282,12 +3285,12 @@ impl App {
 
                 if let Some((to, rect)) = over
                     && to != from
+                    && to < self.tabs.len()
                     && ((to > from) == (x > rect.x + rect.w / 2))
                 {
                     let tab = self.tabs.remove(from);
                     self.tabs.insert(to, tab);
                     self.active = to;
-                    self.drag = Some(Drag::Tab(to));
                     self.redraw();
                 }
 
@@ -3434,7 +3437,7 @@ impl App {
             Action::ColumnResize(column) => self.drag = Some(Drag::Column(column, x)),
             Action::SelectTab(index) => {
                 self.select_tab(index);
-                self.drag = Some(Drag::Tab(index));
+                self.drag = self.tab().map(|t| Drag::Tab(t.id));
             }
             // The window buttons act when the mouse goes up, as in every other program.
             Action::Minimize | Action::Maximize | Action::Close => {}

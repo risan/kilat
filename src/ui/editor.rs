@@ -483,9 +483,10 @@ impl Editor {
         // The end of a wrapped row belongs to the next row.
         if self.wrap && next < self.row_count() && self.line_at_row(next) == line {
             let layout = self.layout(ui, line);
-            let end = self.buffer.line_start(line) + layout.range(next - self.first_row(line)).start;
+            let part = next - self.first_row(line);
 
-            if at == end {
+            // The text can be newer than the rows, and shorter.
+            if part < layout.parts.len() && at == self.buffer.line_start(line) + layout.range(part).start {
                 return self.buffer.moved(at, Motion::Left);
             }
         }
@@ -786,9 +787,12 @@ impl Editor {
 
         if !all {
             let own = self.buffer.primary().range();
-            let is_inside = within.start <= own.start && own.end <= within.end;
 
-            if !is_inside || find_in(&replacer.pattern, &text, own.clone()).next() != Some(own.clone()) {
+            // A match can overlap the ones that are shown: `aa` in `aaa`.
+            if !find_in(&replacer.pattern, &text, within)
+                .take_while(|found| found.start <= own.start)
+                .any(|found| found == own)
+            {
                 return Some(0);
             }
 

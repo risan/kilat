@@ -723,19 +723,33 @@ impl RowFile {
         let mut column = 0;
 
         if let Format::Csv { delimiter } = self.format {
-            let is_past = |before: &[u8]| {
-                let text = self.decode(before);
-
-                match spot {
-                    Spot::Bytes(range) => text.len() > range.start,
-                    Spot::Column(column) => text.chars().count() > *column,
-                }
-            };
             let bytes = &raw.bytes[range.clone()];
-            let from = at.min(range.end) - range.start;
-            column = fields(bytes, delimiter)
-                .iter()
-                .rposition(|f| f.start <= from || !is_past(&bytes[from..f.start]))?;
+            let mut from = at.min(range.end) - range.start;
+            let fields = fields(bytes, delimiter);
+            column = fields.partition_point(|f| f.start <= from).checked_sub(1)?;
+            // The text between the start and the field, in the unit of the place.
+            let mut passed = 0;
+
+            for (index, field) in fields.iter().enumerate().skip(column + 1) {
+                let text = self.decode(&bytes[from..field.start]);
+                from = field.start;
+                let wanted = match spot {
+                    Spot::Bytes(range) => {
+                        passed += text.len();
+                        range.start
+                    }
+                    Spot::Column(column) => {
+                        passed += text.chars().count();
+                        *column
+                    }
+                };
+
+                if passed > wanted {
+                    break;
+                }
+
+                column = index;
+            }
         }
 
         Some(CellPos {
@@ -1758,6 +1772,16 @@ mod tests {
         let at = |spot| file.cell_at_line(0, &spot).unwrap().column;
         assert_eq!((at(Spot::Bytes(2..2)), at(Spot::Bytes(3..3))), (0, 1));
         assert_eq!((at(Spot::Column(1)), at(Spot::Column(2))), (0, 1));
+
+        // The first field of a very long row.
+        let file = open("wide", "a,".repeat(500_000).as_bytes());
+        let start = std::time::Instant::now();
+        assert_eq!(file.cell_at_line(0, &Spot::Column(1)).unwrap().column, 0);
+        assert_eq!(
+            file.cell_at_line(0, &Spot::Column(600_000)).unwrap().column,
+            300_000
+        );
+        assert!(start.elapsed().as_secs() < 5);
     }
 
     #[test]
