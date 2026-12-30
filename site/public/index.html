@@ -75,12 +75,26 @@
 <section class="giga" id="gigabyte">
   <div class="wrap">
     <div class="intro"><h2>How long is a gigabyte?</h2>
-    <p>This table has 14,820,000 rows. Kilat shows a file of this size in 56 ms and uses at most 7 MB for it. Pull the firefly to walk to the end.</p></div>
-    <div class="walk">
-      <p class="row"><b>Row 1</b><span class="far">On paper, with 5 mm for each row, you are at the start.</span></p>
-      <div class="road"><input id="km" type="range" min="0" max="1000" value="0" aria-label="Your place in the file"><ol aria-hidden="true"><li>Start</li><li>8.8 km<br>Mount Everest</li><li>42.2 km<br>A marathon</li><li>74.1 km<br>The last row</li></ol></div>
-      <div class="sheet"><div class="cells"></div></div>
+    <p>Imagine that you print a table of 1 GB. With 5 mm for each row, the paper is 74 km long. Kilat shows a file of this size in 56 ms, and uses at most 7 MB for it.</p></div>
+    <p class="act"><button class="button" type="button" id="fly"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5l11 7-11 7z"/></svg><span>Fly to the last row</span></button></p>
+  </div>
+  <div class="scene">
+    <div class="sky" aria-hidden="true"><i class="stars"></i><i class="sun"></i><img src="/img/cloud.webp" width="223" height="110" alt=""><img src="/img/cloud.webp" width="223" height="110" alt=""><img src="/img/cloud.webp" width="223" height="110" alt=""></div>
+    <div class="hills far" aria-hidden="true"></div>
+    <div class="hills near" aria-hidden="true"></div>
+    <div class="world" aria-hidden="true">
+      <div class="paper"></div>
+      <div class="spot" data-km="0"><img src="/img/printer.webp" width="368" height="300" alt=""></div><div class="spot" data-km="21.6"><b>Manhattan is 21.6 km long</b><img src="/img/city.webp" width="450" height="420" alt=""></div><div class="spot" data-km="33"><b>From England to France: 33 km</b><img src="/img/ship.webp" width="629" height="330" alt=""></div><div class="spot" data-km="42.2"><b>A marathon: 42.2 km</b><img src="/img/finish.webp" width="349" height="340" alt=""></div><div class="spot" data-km="74.1"><b>The last row: 74.1 km</b><img src="/img/last.webp" width="238" height="340" alt=""></div><div class="spot tree" data-km="6.4"><img src="/img/tree.webp" width="177" height="200" alt=""></div><div class="spot tree" data-km="7.6"><img src="/img/tree.webp" width="177" height="200" alt=""></div><div class="spot tree" data-km="13.2"><img src="/img/tree.webp" width="177" height="200" alt=""></div><div class="spot tree" data-km="17.4"><img src="/img/tree.webp" width="177" height="200" alt=""></div><div class="spot tree" data-km="18.3"><img src="/img/tree.webp" width="177" height="200" alt=""></div><div class="spot tree" data-km="29.2"><img src="/img/tree.webp" width="177" height="200" alt=""></div><div class="spot tree" data-km="38.9"><img src="/img/tree.webp" width="177" height="200" alt=""></div><div class="spot tree" data-km="48.3"><img src="/img/tree.webp" width="177" height="200" alt=""></div><div class="spot tree" data-km="49.2"><img src="/img/tree.webp" width="177" height="200" alt=""></div><div class="spot tree" data-km="55.1"><img src="/img/tree.webp" width="177" height="200" alt=""></div><div class="spot tree" data-km="60.4"><img src="/img/tree.webp" width="177" height="200" alt=""></div><div class="spot tree" data-km="61.5"><img src="/img/tree.webp" width="177" height="200" alt=""></div><div class="spot tree" data-km="66.8"><img src="/img/tree.webp" width="177" height="200" alt=""></div><div class="spot tree" data-km="78.5"><img src="/img/tree.webp" width="177" height="200" alt=""></div><div class="spot tree" data-km="80"><img src="/img/tree.webp" width="177" height="200" alt=""></div>
     </div>
+    <div class="guide" aria-hidden="true"><i></i></div>
+    <div class="wrap">
+      <p class="count"><b>0 km</b><span class="nth">Row 1</span><span class="clock">You start to walk at 8:00</span></p>
+      <div class="sheet" aria-hidden="true"><div class="cells"></div></div>
+    </div>
+  </div>
+  <div class="wrap road">
+    <input id="km" type="range" min="0" max="74100" step="100" value="0" aria-label="Your place on the paper">
+    <ol><li><button type="button" data-km="0">0 km<br>Start</button></li><li><button type="button" data-km="21.6">21.6 km<br>Manhattan</button></li><li><button type="button" data-km="33">33 km<br>England to France</button></li><li><button type="button" data-km="42.2">42.2 km<br>A marathon</button></li><li><button type="button" data-km="74.1">74.1 km<br>The last row</button></li></ol>
   </div>
 </section>
 

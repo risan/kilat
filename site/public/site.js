@@ -54,7 +54,7 @@ const bug = $(".bug");
 const info = $(".info");
 const buttons = all(".steps button");
 const cells = $("#csv .cells");
-const place = { x: 0, y: 0, turn: 0 };
+const place = { x: 0, y: 0 };
 let version = 0;
 let paused = still;
 let onScreen = false;
@@ -68,9 +68,9 @@ function show(scene, file, status, kind) {
   all(".tree li").forEach((li) => li.classList.toggle("on", li.dataset.file === file));
 }
 
-function put(x, y, turn) {
-  Object.assign(place, { x, y, turn });
-  bug.style.transform = `translate(${x}px, ${y}px) rotate(${turn}deg)`;
+function put(x, y) {
+  Object.assign(place, { x, y });
+  bug.style.transform = `translate(${x}px, ${y}px)`;
 }
 
 /** Each step is a list of awaits. When another step starts, the next await stops this one. */
@@ -94,18 +94,19 @@ function player(mine) {
     const far = Math.hypot(x - place.x, y - place.y);
 
     if (far > 4) {
-      let turn = Math.atan2(y - place.y, x - place.x) * 180 / Math.PI + 90;
-      turn = place.turn + ((turn - place.turn + 540) % 360) - 180;
+      const back = x < place.x;
+      const lean = (back ? -1 : 1) * Math.min(18, Math.abs(x - place.x) / 12);
+      bug.classList.toggle("back", back);
       bug.classList.add("run");
       const run = bug.animate(
         [
-          { transform: `translate(${place.x}px, ${place.y}px) rotate(${place.turn}deg)` },
-          { transform: `translate(${place.x}px, ${place.y}px) rotate(${turn}deg)`, offset: 0.18 },
-          { transform: `translate(${x}px, ${y}px) rotate(${turn}deg)` },
+          { transform: `translate(${place.x}px, ${place.y}px)` },
+          { transform: `translate(${(place.x + x) / 2}px, ${(place.y + y) / 2 - far / 12}px) rotate(${lean}deg)` },
+          { transform: `translate(${x}px, ${y}px)` },
         ],
         { duration: 260 + far * 0.9, easing: "ease-in-out" },
       );
-      put(x, y, turn);
+      put(x, y);
       await run.finished.catch(() => {}); // Another step has stopped the run.
       bug.classList.remove("run");
       check();
@@ -187,7 +188,7 @@ const steps = {
       const part = Math.min(1, (performance.now() - start) / 2200);
       const eased = part * part * (3 - 2 * part);
       jump(eased);
-      put(place.x, from + eased * road, 180);
+      put(place.x, from + eased * road);
       await wait(16);
 
       if (part === 1) {
@@ -314,7 +315,7 @@ pause.addEventListener("click", () => {
 });
 setPaused(paused);
 drawRows(cells, 1, 26);
-put(demo.clientWidth * 0.72, demo.clientHeight * 0.62, -20);
+put(demo.clientWidth * 0.72, demo.clientHeight * 0.62);
 
 new IntersectionObserver(([entry]) => {
   onScreen = entry.isIntersecting;
@@ -397,27 +398,160 @@ $("#start").addEventListener("click", () => {
   begin = performance.now();
 });
 
-/* The walk through one gigabyte */
+/* The flight along one gigabyte of paper */
 
-const km = $("#km");
-const big = $(".walk .cells");
+const END = 74.1; // km: 14,820,000 rows of 5 mm
+const STOPS = [21.6, 33, 42.2, END];
+const SKY = [ // hour, sky, horizon, far hills, near hills, light, night
+  [8, [255, 207, 159], [255, 241, 210], [203, 217, 160], [147, 194, 95], 1, 0],
+  [11, [143, 211, 255], [226, 246, 255], [169, 219, 160], [111, 191, 98], 1, 0],
+  [15.5, [140, 198, 245], [255, 236, 203], [179, 209, 140], [125, 179, 86], 1, 0],
+  [18, [138, 75, 143], [255, 154, 107], [167, 98, 127], [109, 63, 102], 0.85, 0.3],
+  [20, [27, 16, 38], [84, 50, 112], [66, 41, 90], [47, 29, 68], 0.58, 1],
+  [24, [27, 16, 38], [74, 45, 99], [58, 36, 80], [42, 26, 60], 0.58, 1],
+];
+const scene = $(".scene");
+const guide = $(".guide");
+const slider = $("#km");
+const flyButton = $("#fly");
+const clouds = all(".sky img");
+const farHills = $(".hills.far");
+const nearHills = $(".hills.near");
+const paperRows = $(".scene .cells");
+const rem = parseFloat(getComputedStyle(document.documentElement).fontSize);
+const SCALE = 5.6 * rem; // px for each km
+let at = 0;
+let flight = 0;
 
-function walk() {
-  const part = km.value / km.max;
-  const row = 1 + Math.round(part * (ROWS - 11));
-  const far = row * 0.005;
-  drawRows(big, row, 11);
-  $(".row b").textContent = `Row ${(part === 1 ? ROWS : row).toLocaleString("en")}`;
-  $(".far").textContent = part === 0
-    ? "On paper, with 5 mm for each row, you are at the start."
-    : part === 1
-      ? "On paper, with 5 mm for each row, you walked 74 km. That takes about 15 hours."
-      : `On paper, with 5 mm for each row, you are ${far < 1000 ? `${Math.round(far)} m` : `${(far / 1000).toFixed(1)} km`} from the start.`;
-  km.setAttribute("aria-valuetext", $(".row b").textContent);
+for (const spot of all(".spot")) {
+  spot.style.left = `${spot.dataset.km * SCALE}px`;
 }
 
-km.addEventListener("input", walk);
-walk();
+$(".paper").style.width = `${END * SCALE + 5 * rem}px`;
+
+function mix(a, b, part) {
+  const between = (from, to) => from + (to - from) * part;
+
+  return Array.isArray(a) ? `rgb(${a.map((v, i) => Math.round(between(v, b[i]))).join(" ")})` : between(a, b).toFixed(2);
+}
+
+function setPlace(km) {
+  at = km;
+  const row = Math.min(ROWS, 1 + Math.round(km / END * ROWS));
+  const moved = km * SCALE;
+  const width = scene.clientWidth;
+
+  // A walker makes 5 km in an hour.
+  const hour = 8 + km / 5;
+  const minutes = Math.round(hour * 60);
+  const time = `${Math.floor(minutes / 60)}:${String(minutes % 60).padStart(2, "0")}`;
+  const later = SKY.findIndex((line) => line[0] > hour);
+  const [from, to] = [SKY[later - 1], SKY[later]];
+  const part = (hour - from[0]) / (to[0] - from[0]);
+  const [sky, low, far, near, light, night] = from.slice(1).map((value, i) => mix(value, to[i + 1], part));
+
+  for (const [name, value] of Object.entries({ x: `${-moved}px`, sky, low, light, night })) {
+    scene.style.setProperty(`--${name}`, value);
+  }
+
+  farHills.style.backgroundColor = far;
+  farHills.style.maskPosition = `${-moved * 0.12}px 100%`;
+  nearHills.style.backgroundColor = near;
+  nearHills.style.maskPosition = `${-moved * 0.4}px 100%`;
+
+  const day = Math.min(1, (hour - 8) / 11.5);
+  $(".sun").style.transform = `translate(${width * (0.3 + 0.42 * day)}px, ${(1 + 26 * day ** 2.4) * rem}px)`;
+  clouds.forEach((cloud, i) => {
+    const loop = width + 12 * rem;
+    const x = width * (0.12 + i * 0.33) - moved * (0.05 + i * 0.02);
+    cloud.style.transform = `translateX(${(x % loop + loop) % loop - 10 * rem}px)`;
+  });
+
+  $(".count b").textContent = `${km.toFixed(1)} km`;
+  $(".nth").textContent = `Row ${row.toLocaleString("en")}`;
+  $(".clock").textContent = km === 0
+    ? "You start to walk at 8:00"
+    : `On foot, ${km === END ? "you arrive at" : "it is now"} ${time}`;
+  drawRows(paperRows, Math.min(row, ROWS - 5), 6);
+  slider.value = Math.round(km * 1000);
+  slider.setAttribute("aria-valuetext", `${km.toFixed(1)} km, row ${row.toLocaleString("en")}`);
+  $("span", flyButton).textContent = km === END ? "Fly again" : "Fly to the last row";
+}
+
+function land() {
+  flight++;
+  guide.classList.remove("busy");
+  guide.style.transform = "";
+}
+
+/** Flies to each of the places, and rests there for a moment. */
+async function flyTo(places) {
+  land();
+  const mine = flight;
+
+  for (const to of places) {
+    const from = at;
+    const time = still ? 0 : 700 + Math.abs(to - from) * 75;
+    const begun = performance.now();
+    let part = 0;
+    guide.classList.toggle("back", to < from);
+    guide.classList.add("busy");
+
+    while (part < 1) {
+      const now = await new Promise(requestAnimationFrame);
+
+      if (mine !== flight) {
+        return;
+      }
+
+      part = time ? Math.min(1, Math.max(0, now - begun) / time) : 1;
+      setPlace(part === 1 ? to : from + (to - from) * part * part * (3 - 2 * part));
+      guide.style.transform = `rotate(${Math.sign(to - from) * 64 * part * (1 - part)}deg)`;
+    }
+
+    guide.classList.remove("busy");
+    await new Promise((done) => setTimeout(done, still ? 0 : 1100));
+
+    if (mine !== flight) {
+      return;
+    }
+  }
+
+  guide.classList.remove("back");
+}
+
+slider.addEventListener("input", () => {
+  const km = slider.value / 1000;
+  land();
+  guide.classList.toggle("back", km < at);
+  setPlace(km);
+});
+
+flyButton.addEventListener("click", () => {
+  if (at === END) {
+    setPlace(0);
+  }
+
+  flyTo(STOPS.filter((km) => km > at));
+});
+
+all(".road button").forEach((b) => b.addEventListener("click", () => flyTo([+b.dataset.km])));
+addEventListener("resize", () => setPlace(at));
+setPlace(0);
+
+if (!still) {
+  // The first flight starts by itself, when the picture is on the screen.
+  const first = new IntersectionObserver(([entry]) => {
+    if (entry.isIntersecting) {
+      first.disconnect();
+
+      if (!paused && at === 0 && flight === 0) {
+        flyTo(STOPS);
+      }
+    }
+  }, { threshold: 0.7 });
+  first.observe(scene);
+}
 
 /* The collection looks at your pointer. */
 
