@@ -89,9 +89,12 @@ The first start after a while takes longer: 0.5 s, 1.3 s and 1.8 s.
 ## Limits
 
 - Text files up to 128 MB can be edited. Larger ones open as a read-only list of lines.
-- In a CSV file, cells above 1 MB and rows above 4 MB cannot be edited. A CSV file in UTF-16 opens as
-  text, up to 128 MB.
-- The search in a project skips files above 20 MB and stops at 20,000 results.
+- In CSV and TSV files, cells above 1 MB and rows above 4 MB cannot be edited.
+- Files in UTF-16, also CSV and TSV, open only as text and only up to 128 MB.
+- The search in a project skips files above 20 MB. It shows 1,000 results for each file and stops after
+  about 20,000. Above these numbers, "Replace all" is not possible.
+- Ctrl+Shift+L selects up to 10,000 places.
+- The diff compares files up to 20 MB and 500,000 lines.
 - Excel charts: column, bar, line, area, pie, doughnut, scatter and combinations. Other kinds show a
   message in their place. Pictures in Excel sheets are not shown.
 - Definitions are searched in the project and its dependencies, not in the standard libraries.

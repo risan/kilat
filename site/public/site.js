@@ -3,6 +3,25 @@ const all = (query, root = document) => [...root.querySelectorAll(query)];
 const still = matchMedia("(prefers-reduced-motion: reduce)").matches;
 document.documentElement.classList.add("js");
 
+/* One clock for all animations. It stands still while the visitor has paused the page. */
+
+let paused = false;
+let stoppedAt = 0;
+let lost = 0;
+const waiting = [];
+const clock = () => (paused ? stoppedAt : performance.now()) - lost;
+const resumed = () => new Promise((done) => (paused ? waiting.push(done) : done()));
+
+async function sleep(ms) {
+  await new Promise((done) => setTimeout(done, ms));
+  await resumed();
+}
+
+async function nextFrame() {
+  await new Promise(requestAnimationFrame);
+  await resumed();
+}
+
 /* The rows of the made-up table. The same number always gives the same row. */
 
 const ROWS = 14_820_000;
@@ -21,7 +40,7 @@ function cellsOf(row) {
   const two = (number) => String(number).padStart(2, "0");
 
   return [
-    (row + 1).toLocaleString("en"),
+    row.toLocaleString("en"),
     String(row).padStart(8, "0"),
     `2026-${two(1 + pick(1, 12))}-${two(1 + pick(2, 28))} ${two(12 + pick(3, 11))}:${two(pick(4, 60))}`,
     TOWNS[pick(5, 5)],
@@ -31,7 +50,7 @@ function cellsOf(row) {
 }
 
 function drawRows(cells, first, count) {
-  const lines = [["1", "id", "time", "station", "thunder", "note"]];
+  const lines = [["", "id", "time", "station", "thunder", "note"]];
 
   for (let row = first; row < first + count && row <= ROWS; row++) {
     lines.push(cellsOf(row));
@@ -56,8 +75,10 @@ const buttons = all(".steps button");
 const cells = $("#csv .cells");
 const place = { x: 0, y: 0 };
 let version = 0;
-let paused = still;
+let run = null;
 let onScreen = false;
+const PLAY = "M8 5l11 7-11 7z";
+const PAUSE = "M9 6v12M15 6v12";
 let next = "code"; // The step that waits until the demo is on the screen.
 
 function show(scene, file, status, kind) {
@@ -82,7 +103,7 @@ function player(mine) {
   };
 
   const wait = async (ms) => {
-    await new Promise((done) => setTimeout(done, ms));
+    await sleep(ms);
     check();
   };
 
@@ -98,7 +119,7 @@ function player(mine) {
       const lean = (back ? -1 : 1) * Math.min(18, Math.abs(x - place.x) / 12);
       bug.classList.toggle("back", back);
       bug.classList.add("run");
-      const run = bug.animate(
+      run = bug.animate(
         [
           { transform: `translate(${place.x}px, ${place.y}px)` },
           { transform: `translate(${(place.x + x) / 2}px, ${(place.y + y) / 2 - far / 12}px) rotate(${lean}deg)` },
@@ -108,8 +129,8 @@ function player(mine) {
       );
       put(x, y);
       await run.finished.catch(() => {}); // Another step has stopped the run.
-      bug.classList.remove("run");
       check();
+      bug.classList.remove("run");
     }
   };
 
@@ -120,7 +141,7 @@ function player(mine) {
     await wait(260);
   };
 
-  return { wait, go, click, check };
+  return { wait, go, click };
 }
 
 const file = (name) => $(`.tree [data-file="${name}"]`);
@@ -166,9 +187,10 @@ const steps = {
   async csv({ wait, go, click }) {
     const thumb = $(".thumb");
     const road = $(".track").clientHeight - thumb.clientHeight;
+    const fit = Math.floor(cells.clientHeight / cells.firstElementChild.getBoundingClientRect().height) - 1;
     const jump = (part) => {
       thumb.style.transform = `translateY(${part * road}px)`;
-      drawRows(cells, 1 + Math.round(part * (ROWS - 25)), 26);
+      drawRows(cells, 1 + Math.round(part * (ROWS - fit)), fit + 1);
     };
     jump(0);
     show("code", "storm.ts", "Ln 19, Col 1", "TypeScript");
@@ -178,26 +200,25 @@ const steps = {
       await click();
     }
 
-    show("csv", "flashes.csv", "14,820,001 rows, 5 columns", "Comma");
+    show("csv", "flashes.csv", "14,820,000 rows, 5 columns", "Comma");
     await wait(600);
     await go(thumb, -0.8, 0.5);
     const from = place.y;
     bug.classList.add("run");
 
-    for (const start = performance.now(); ;) {
-      const part = Math.min(1, (performance.now() - start) / 2200);
+    const start = clock();
+    let part = 0;
+
+    while (part < 1) {
+      part = still ? 1 : Math.min(1, (clock() - start) / 2200);
       const eased = part * part * (3 - 2 * part);
       jump(eased);
       put(place.x, from + eased * road);
       await wait(16);
-
-      if (part === 1) {
-        break;
-      }
     }
 
     bug.classList.remove("run");
-    const cell = $("div:nth-child(20) span:last-child", cells);
+    const cell = $(`div:nth-child(${fit - 3}) span:last-child`, cells);
     await go(cell, 0.6, 1.5);
     await click();
     cell.classList.add("edit");
@@ -222,7 +243,7 @@ const steps = {
     show("excel", "rain.xlsx", "14 rows, 3 columns", "Read-only");
     win.classList.add("grow");
     await wait(900);
-    await go($("#excel tr:nth-child(14) td:nth-child(4)"), 2.2, 0.2);
+    await go($(".chart"), 0.35, 0.8);
     await wait(2900);
   },
 
@@ -246,6 +267,7 @@ async function play(name) {
   next = null;
   bug.getAnimations().forEach((a) => a.cancel());
   bug.classList.remove("run");
+  $("#link").classList.remove("linked");
   buttons.forEach((b) => {
     if (b.dataset.step === name) {
       b.setAttribute("aria-current", "true");
@@ -257,7 +279,7 @@ async function play(name) {
 
   try {
     if (still) {
-      await steps[name]({ wait: async () => {}, click: async () => {}, check() {}, go: async () => {} });
+      await steps[name]({ wait: async () => {}, click: async () => {}, go: async () => {} });
 
       return;
     }
@@ -271,14 +293,12 @@ async function play(name) {
     return;
   }
 
-  if (!paused) {
-    next = names[(names.indexOf(name) + 1) % names.length];
-    playNext();
-  }
+  next = names[(names.indexOf(name) + 1) % names.length];
+  playNext();
 }
 
 function playNext() {
-  if (next && onScreen) {
+  if (next && onScreen && !paused && !still) {
     const name = next;
     next = null;
     play(name);
@@ -287,33 +307,50 @@ function playNext() {
 
 buttons.forEach((b) => {
   b.disabled = false;
-  b.addEventListener("click", () => play(b.dataset.step));
+  b.addEventListener("click", () => {
+    setPaused(false);
+    play(b.dataset.step);
+  });
 });
 
 for (const [name, step] of [["storm.ts", "code"], ["flashes.csv", "csv"], ["rain.xlsx", "excel"]]) {
-  file(name).setAttribute("role", "button");
-  file(name).addEventListener("click", () => play(step));
+  file(name).addEventListener("click", () => $(`[data-step="${step}"]`).click());
 }
 
 const pause = $(".pause");
+pause.hidden = still; // Then nothing moves by itself.
 
 function setPaused(value) {
+  if (value === paused) {
+    return;
+  }
+
+  if (value) {
+    stoppedAt = performance.now();
+
+    if (run?.playState === "running") {
+      run.pause();
+    }
+  } else {
+    lost += performance.now() - stoppedAt;
+
+    if (run?.playState === "paused") {
+      run.play();
+    }
+  }
+
   paused = value;
   document.body.classList.toggle("still", paused);
   $("span", pause).textContent = paused ? "Play animations" : "Pause animations";
-  $("path", pause).setAttribute("d", paused ? "M8 5l11 7-11 7z" : "M9 6v12M15 6v12");
-}
-
-pause.addEventListener("click", () => {
-  setPaused(!paused);
+  $("path", pause).setAttribute("d", paused ? PLAY : PAUSE);
 
   if (!paused) {
-    const now = buttons.findIndex((b) => b.hasAttribute("aria-current"));
-    next = names[(now + 1) % names.length];
+    waiting.splice(0).forEach((done) => done());
     playNext();
   }
-});
-setPaused(paused);
+}
+
+pause.addEventListener("click", () => setPaused(!paused));
 drawRows(cells, 1, 26);
 put(demo.clientWidth * 0.72, demo.clientHeight * 0.62);
 
@@ -346,13 +383,14 @@ const jars = all(".jar").map((li) => {
   return { li, flies, pen: canvas.getContext("2d"), label: $(".ms", li), text: $(".ms", li).innerHTML, light: 1 };
 });
 let lit = false;
-let begin = null;
+let begin = null; // The start of the race, and how much slower it is.
+let slower = 1;
 
-function drawJars(now) {
-  const slow = $("#slow").checked ? 10 : 1;
+function drawJars() {
+  const now = clock();
 
   for (const jar of jars) {
-    const passed = begin === null ? Infinity : (now - begin) / slow;
+    const passed = begin === null ? Infinity : (now - begin) / slower;
     const ready = passed >= +jar.li.dataset.ms;
 
     if (begin !== null && !ready) {
@@ -372,7 +410,7 @@ function drawJars(now) {
     pen.clearRect(0, 0, 480, 766);
 
     for (const f of jar.flies) {
-      const t = paused ? 0 : now / 1000 * f.pace;
+      const t = still ? 0 : now / 1000 * f.pace;
       const x = 58 + f.x * 364 + Math.sin(t + f.turn) * 16;
       const y = 252 + f.y * 440 + Math.cos(t * 0.8 + f.turn * 2) * 18;
       pen.globalAlpha = jar.light * (0.75 + 0.2 * Math.sin(t * 1.7 + f.turn * 3)) + 0.05;
@@ -395,7 +433,9 @@ new IntersectionObserver(([entry]) => {
 }).observe($(".jars"));
 
 $("#start").addEventListener("click", () => {
-  begin = performance.now();
+  setPaused(false);
+  begin = clock();
+  slower = $("#slow").checked ? 10 : 1;
 });
 
 /* The flight along one gigabyte of paper */
@@ -422,6 +462,7 @@ const rem = parseFloat(getComputedStyle(document.documentElement).fontSize);
 const SCALE = 5.6 * rem; // px for each km
 let at = 0;
 let flight = 0;
+let flying = false;
 
 for (const spot of all(".spot")) {
   spot.style.left = `${spot.dataset.km * SCALE}px`;
@@ -473,51 +514,62 @@ function setPlace(km) {
     ? "You start to walk at 8:00"
     : `On foot, ${km === END ? "you arrive at" : "it is now"} ${time}`;
   drawRows(paperRows, Math.min(row, ROWS - 5), 6);
+  nameButton();
   slider.value = Math.round(km * 1000);
   slider.setAttribute("aria-valuetext", `${km.toFixed(1)} km, row ${row.toLocaleString("en")}`);
-  $("span", flyButton).textContent = km === END ? "Fly again" : "Fly to the last row";
+}
+
+function nameButton() {
+  $("span", flyButton).textContent = flying ? "Stop" : at === END ? "Fly again" : "Fly to the last row";
+  $("path", flyButton).setAttribute("d", flying ? PAUSE : PLAY);
 }
 
 function land() {
   flight++;
-  guide.classList.remove("busy");
+  flying = false;
+  guide.classList.remove("busy", "back");
   guide.style.transform = "";
+  nameButton();
 }
 
 /** Flies to each of the places, and rests there for a moment. */
 async function flyTo(places) {
   land();
   const mine = flight;
+  flying = true;
 
-  for (const to of places) {
+  for (const to of still ? places.slice(-1) : places) {
     const from = at;
-    const time = still ? 0 : 700 + Math.abs(to - from) * 75;
-    const begun = performance.now();
+    const time = 700 + Math.abs(to - from) * 75;
+    const begun = clock();
     let part = 0;
     guide.classList.toggle("back", to < from);
     guide.classList.add("busy");
 
     while (part < 1) {
-      const now = await new Promise(requestAnimationFrame);
+      await nextFrame();
 
       if (mine !== flight) {
         return;
       }
 
-      part = time ? Math.min(1, Math.max(0, now - begun) / time) : 1;
+      part = still ? 1 : Math.min(1, (clock() - begun) / time);
       setPlace(part === 1 ? to : from + (to - from) * part * part * (3 - 2 * part));
       guide.style.transform = `rotate(${Math.sign(to - from) * 64 * part * (1 - part)}deg)`;
     }
 
     guide.classList.remove("busy");
-    await new Promise((done) => setTimeout(done, still ? 0 : 1100));
+
+    if (to !== places.at(-1)) {
+      await sleep(1100);
+    }
 
     if (mine !== flight) {
       return;
     }
   }
 
-  guide.classList.remove("back");
+  land();
 }
 
 slider.addEventListener("input", () => {
@@ -528,6 +580,14 @@ slider.addEventListener("input", () => {
 });
 
 flyButton.addEventListener("click", () => {
+  if (flying) {
+    land();
+
+    return;
+  }
+
+  setPaused(false);
+
   if (at === END) {
     setPlace(0);
   }
@@ -535,21 +595,29 @@ flyButton.addEventListener("click", () => {
   flyTo(STOPS.filter((km) => km > at));
 });
 
-all(".road button").forEach((b) => b.addEventListener("click", () => flyTo([+b.dataset.km])));
+all(".road button").forEach((b) => {
+  b.disabled = false;
+  b.addEventListener("click", () => {
+    setPaused(false);
+    flyTo([+b.dataset.km]);
+  });
+});
 addEventListener("resize", () => setPlace(at));
 setPlace(0);
 
 if (!still) {
-  // The first flight starts by itself, when the picture is on the screen.
+  // The first flight starts by itself, when most of the picture is on the screen.
   const first = new IntersectionObserver(([entry]) => {
-    if (entry.isIntersecting) {
+    const seen = entry.intersectionRect.height / Math.min(scene.clientHeight, innerHeight);
+
+    if (seen > 0.7) {
       first.disconnect();
 
       if (!paused && at === 0 && flight === 0) {
         flyTo(STOPS);
       }
     }
-  }, { threshold: 0.7 });
+  }, { threshold: [0.3, 0.4, 0.5, 0.6, 0.71, 0.8, 0.9] });
   first.observe(scene);
 }
 
