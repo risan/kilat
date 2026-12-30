@@ -63,6 +63,7 @@ The first start after a while takes longer: 0.5 s, 1.3 s and 1.8 s.
 - Excel charts: column, bar, line, area, pie, doughnut, scatter and combinations. Other kinds show a
   message in their place. Pictures in Excel sheets are not shown.
 - Definitions are searched in the project and its dependencies, not in the standard libraries.
+  Links to folders outside the opened project are not followed.
 
 ## Build
 
