@@ -1,0 +1,173 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Kilat: a fast text editor for Windows</title>
+  <meta name="description" content="Kilat is a free text and code editor for Windows. It opens in about 60 ms, needs 3 MB of memory and is one small file. It also opens CSV files of 1 GB.">
+  <link rel="canonical" href="https://kilat.risanb.com/">
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="https://kilat.risanb.com/">
+  <meta property="og:title" content="Kilat: ready before the thunder">
+  <meta property="og:description" content="A free text and code editor for Windows that opens in about 60 ms.">
+  <meta property="og:image" content="https://kilat.risanb.com/img/og.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="theme-color" content="#0C3B38">
+  <link rel="icon" href="/favicon.ico" sizes="48x48">
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png">
+  <link rel="preload" href="/fonts/corben.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="/site.css">
+  <script src="/site.js" defer></script>
+</head>
+<body>
+  <svg class="defs" aria-hidden="true"><symbol id="bolt" overflow="visible"><path d="M25.88 15.02A2.4 2.4 0 0 0 23.81 11.4L21.7 11.4A3.2 3.2 0 0 1 18.5 8.2L18.5 8.2A3.2 3.2 0 0 1 21.7 5L26.86 5A2.5 2.5 0 0 1 27.75 5.17L31.57 6.63A1.2 1.2 0 0 0 32.43 6.63L36.25 5.17A2.5 2.5 0 0 1 37.14 5L42.3 5A3.2 3.2 0 0 1 45.5 8.2L45.5 8.2A3.2 3.2 0 0 1 42.3 11.4L40.53 11.4A2.4 2.4 0 0 0 38.35 12.78L32.4 25.51A0.8 0.8 0 0 0 33.22 26.64L49.92 24.79A1.3 1.3 0 0 1 51.19 26.74L38.12 48.98A2.4 2.4 0 0 0 40.19 52.6L42.3 52.6A3.2 3.2 0 0 1 45.5 55.8L45.5 55.8A3.2 3.2 0 0 1 42.3 59L37.14 59A2.5 2.5 0 0 1 36.25 58.83L32.43 57.37A1.2 1.2 0 0 0 31.57 57.37L27.75 58.83A2.5 2.5 0 0 1 26.86 59L21.7 59A3.2 3.2 0 0 1 18.5 55.8L18.5 55.8A3.2 3.2 0 0 1 21.7 52.6L23.47 52.6A2.4 2.4 0 0 0 25.65 51.22L31.6 38.49A0.8 0.8 0 0 0 30.78 37.36L14.08 39.21A1.3 1.3 0 0 1 12.81 37.26Z"/></symbol></svg>
+  <a class="skip" href="#main">Skip to the content</a>
+
+  <header class="top wrap">
+    <a class="brand" href="/" aria-label="Kilat, home"><svg class="mark" viewBox="12 4 40 56" aria-hidden="true"><use href="#bolt"/></svg>Kilat</a>
+      <nav aria-label="Main">
+        <a href="#speed">Speed</a>
+        <a href="#files">Files</a>
+        <a href="#details">Details</a>
+        <a href="https://github.com/risan/kilat">GitHub</a>
+      </nav>
+  </header>
+
+  <main id="main">
+    <section class="storm">
+      <div class="hero wrap">
+        <div class="words">
+          <h1>Ready before the <span class="last">thunder<svg class="caret" viewBox="12 4 40 56" aria-hidden="true"><use href="#bolt"/></svg></span></h1>
+          <p class="lead">Kilat is a free text and code editor for Windows. It opens in about 60 milliseconds, even with a 1&nbsp;GB table.</p>
+          <p class="actions"><a class="button" href="https://github.com/risan/kilat/releases/latest/download/kilat.exe">Download for Windows</a></p>
+          <p class="facts">One file under 6 MB. No installer, no account.</p>
+        </div>
+        <button class="sky" type="button" aria-label="Make lightning">
+          <img src="/img/cloud.svg" width="840" height="492" alt="">
+          <svg class="strike" viewBox="12 4 40 56" aria-hidden="true"><use href="#bolt"/></svg>
+        </button>
+      </div>
+    </section>
+
+  <section class="paper" id="speed">
+    <div class="wrap">
+      <h2>Count until it opens</h2>
+      <p class="intro">After a flash, you count until the thunder. Here you count until you see your text.</p>
+      <div class="race">
+        <div class="controls">
+          <button class="button" type="button" id="run">Open all three</button>
+          <label><input type="checkbox" id="slow" checked> 10 times slower</label>
+        </div>
+        <ol class="lanes">
+          <li class="lane kilat" data-ms="61">
+            <div class="desk"><div class="window"><i></i><i></i><i></i><i></i><i></i></div></div>
+            <h3>Kilat</h3>
+            <p class="time">59–63 <span>ms</span></p>
+            <div class="bar"><b></b></div>
+            <p class="memory">3 MB of memory</p>
+          </li>
+          <li class="lane sublime" data-ms="225">
+            <div class="desk"><div class="window"><i></i><i></i><i></i><i></i><i></i></div></div>
+            <h3>Sublime Text</h3>
+            <p class="time">220–229 <span>ms</span></p>
+            <div class="bar"><b></b></div>
+            <p class="memory">55–56 MB of memory</p>
+          </li>
+          <li class="lane zed" data-ms="512">
+            <div class="desk"><div class="window"><i></i><i></i><i></i><i></i><i></i></div></div>
+            <h3>Zed</h3>
+            <p class="time">497–527 <span>ms</span></p>
+            <div class="bar"><b></b></div>
+            <p class="memory">261–465 MB of memory</p>
+          </li>
+        </ol>
+      </div>
+      <p class="note">Time from the start until the text is visible, on one PC on 30 December 2026, with the same small project. These are second and later starts. The first start after a while takes longer: 0.5, 1.3 and 1.8 seconds. <a href="https://github.com/risan/kilat#speed">How it was measured</a></p>
+    </div>
+  </section>
+
+  <section class="green" id="files">
+    <div class="wrap">
+      <h2>It opens the other files too</h2>
+      <p class="intro">Code, big tables, Excel and Word, all in one window.</p>
+      <div class="viewer">
+        <div role="tablist" aria-label="What Kilat opens">
+          <button role="tab" id="tab-code" aria-controls="panel-code" aria-selected="true">Code</button>
+          <button role="tab" id="tab-diff" aria-controls="panel-diff" aria-selected="false" tabindex="-1">Changes</button>
+          <button role="tab" id="tab-search" aria-controls="panel-search" aria-selected="false" tabindex="-1">Search</button>
+          <button role="tab" id="tab-csv" aria-controls="panel-csv" aria-selected="false" tabindex="-1">CSV</button>
+          <button role="tab" id="tab-excel" aria-controls="panel-excel" aria-selected="false" tabindex="-1">Excel</button>
+          <button role="tab" id="tab-word" aria-controls="panel-word" aria-selected="false" tabindex="-1">Word</button>
+        </div>
+        <figure role="tabpanel" id="panel-code" aria-labelledby="tab-code">
+          <figcaption>Colours for about 30 languages. Ctrl+click on a name goes to its definition, without a language server.</figcaption>
+          <img src="/img/code.webp" width="2240" height="1400" alt="A TypeScript file in Kilat with the project files on the left">
+        </figure>
+        <figure role="tabpanel" id="panel-diff" aria-labelledby="tab-diff">
+          <figcaption>The margin marks changed lines. Alt+D shows the file before and after, side by side.</figcaption>
+          <img src="/img/diff.webp" width="2240" height="1400" alt="Old and new version of a file next to each other" loading="lazy">
+        </figure>
+        <figure role="tabpanel" id="panel-search" aria-labelledby="tab-search">
+          <figcaption>Search and replace in the whole project, with regular expressions. It skips what .gitignore skips.</figcaption>
+          <img src="/img/search.webp" width="2240" height="1400" alt="Six results in three files in the side bar" loading="lazy">
+        </figure>
+        <figure role="tabpanel" id="panel-csv" aria-labelledby="tab-csv">
+          <figcaption>This file has 14.8 million rows and is 1 GB. It opens in 56 ms and needs 5 MB of memory. You can edit the cells.</figcaption>
+          <img src="/img/csv.webp" width="2240" height="1400" alt="A large CSV file as a table" loading="lazy">
+        </figure>
+        <figure role="tabpanel" id="panel-excel" aria-labelledby="tab-excel">
+          <figcaption>Sheets with their formats and charts, to read. You don’t need Office.</figcaption>
+          <img src="/img/excel.webp" width="2240" height="1400" alt="An Excel sheet with a bar chart and a line chart" loading="lazy">
+        </figure>
+        <figure role="tabpanel" id="panel-word" aria-labelledby="tab-word">
+          <figcaption>Documents with headings, lists and tables, to read.</figcaption>
+          <img src="/img/word.webp" width="2240" height="1400" alt="A Word document with a heading, a list and a table" loading="lazy">
+        </figure>
+      </div>
+    </div>
+  </section>
+
+  <section class="paper" id="details">
+    <div class="wrap">
+      <h2>What you get, and what you don’t</h2>
+      <div class="lists">
+        <div>
+          <h3>In the file</h3>
+          <ul>
+            <li><b>Many carets.</b> Ctrl+D adds the next same word.</li>
+            <li><b>Go to anything.</b> Ctrl+P finds files, Ctrl+Shift+O finds symbols.</li>
+            <li><b>Git.</b> Changed lines, changed files and a diff.</li>
+            <li><b>WSL.</b> Linux projects open directly and use their own git.</li>
+            <li><b>Recovery.</b> Unsaved text is kept after a crash.</li>
+            <li><b>Updates.</b> Kilat replaces its own file after you say yes.</li>
+          </ul>
+        </div>
+        <div>
+          <h3>Left out</h3>
+          <ul>
+            <li><b>Extensions.</b> There is nothing to install, and no plugin system.</li>
+            <li><b>Tracking.</b> The daily update check sends nothing about you or your files, and you can turn it off.</li>
+            <li><b>Office editing.</b> Excel and Word files are read-only.</li>
+            <li><b>Huge text edits.</b> Text files above 128 MB are read-only. CSV files have no such limit.</li>
+            <li><b>A code signature.</b> Windows may warn you at the first start.</li>
+            <li><b>Mac and Linux.</b> Kilat is only for Windows.</li>
+          </ul>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  </main>
+
+  <footer class="green end">
+    <div class="wrap">
+      <p class="meaning"><b>kilat</b> means lightning in Indonesian. The clouds follow <span lang="id">megamendung</span>, the rain cloud pattern of batik from Cirebon.</p>
+      <p class="actions"><a class="button" href="https://github.com/risan/kilat/releases/latest/download/kilat.exe">Download for Windows</a></p>
+      <p class="facts"><a href="https://github.com/risan/kilat">Source code</a> <a href="https://github.com/risan/kilat/releases">All versions</a> <a href="https://github.com/risan/kilat/blob/main/LICENSE">MIT licence</a> <a href="https://risanb.com/">Made by Risan</a></p>
+    </div>
+  </footer>
+</body>
+</html>

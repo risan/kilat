@@ -2,6 +2,8 @@
 
 A small, fast text editor for Windows. It also opens large CSV files, Excel and Word files.
 
+[Homepage](https://kilat.risanb.com/) · [Download](https://github.com/risan/kilat/releases/latest/download/kilat.exe)
+
 - One program file of about 5 MB. No installer, no runtime, no extensions.
 - Colours for JavaScript, TypeScript, React, Vue, PHP, Blade, Go, Rust, Python, C, C++, C#, Java,
   Kotlin, Swift, Dart, Ruby, Lua, HTML, CSS, SCSS, Markdown, JSON, YAML, TOML, SQL, Terraform,
@@ -121,6 +123,11 @@ scripts/ui-test.sh         # from WSL: keys and clicks in the real program, with
   band. There is no GPU device, so it starts fast and needs little memory.
 - `src/update.rs`: the check for a new version and the update.
 - `src/script.rs`: the script mode for the tests, only in builds with `--features script`.
+
+## Homepage
+
+The folder `site/public` is the homepage, without a build step. Each push to `main` that changes `site/`
+publishes it to Cloudflare. `python3 -m http.server -d site/public` shows it on your own machine.
 
 ## Licence
 
