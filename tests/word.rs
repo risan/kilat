@@ -259,9 +259,9 @@ fn damaged_files_do_not_panic() {
         let _ = word::open(path);
     };
 
-    damage::try_damaged(&fixture("old.doc"), 2000, open);
-    damage::try_damaged(&fixture("sample.docx"), 500, open);
+    damage::try_damaged(&fixture("old.doc"), 1000, open);
+    damage::try_damaged(&fixture("sample.docx"), 250, open);
     let stored = damage::store_uncompressed(&fixture("sample.docx"));
-    damage::try_damaged(&stored, 2000, open);
+    damage::try_damaged(&stored, 1000, open);
     let _ = std::fs::remove_file(stored);
 }

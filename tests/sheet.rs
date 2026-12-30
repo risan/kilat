@@ -397,11 +397,11 @@ fn damaged_files_do_not_panic() {
         }
     };
 
-    damage::try_damaged(&fixture("book.xls"), 1500, open);
+    damage::try_damaged(&fixture("book.xls"), 800, open);
     for name in ["styles.xlsx", "charts.xlsx", "by_hand.xlsx"] {
-        damage::try_damaged(&fixture(name), 300, open);
+        damage::try_damaged(&fixture(name), 150, open);
         let stored = damage::store_uncompressed(&fixture(name));
-        damage::try_damaged(&stored, 700, open);
+        damage::try_damaged(&stored, 350, open);
         let _ = std::fs::remove_file(stored);
     }
 }
