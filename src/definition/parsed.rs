@@ -15,6 +15,9 @@ pub struct Import {
     pub name: Option<String>,
 }
 
+/// No real path is longer. Lists of names repeat their module, so this also bounds the memory.
+pub const MAX_MODULE: usize = 500;
+
 #[derive(Clone, Debug)]
 pub struct Decl {
     pub name: Range<usize>,
@@ -33,6 +36,8 @@ pub struct Decl {
     /// The type that is written next to a variable: `x: Type` or `x = new Type`.
     pub type_name: Option<Range<usize>>,
     pub import: Option<Import>,
+    /// Marked with `export` in JavaScript.
+    pub exported: bool,
 }
 
 /// `export { original as name } from 'module'`; no name means `export *`.
@@ -310,6 +315,7 @@ impl<'a> Reader<'a> {
             owner: place.owner.clone(),
             type_name: None,
             import: None,
+            exported: false,
         });
         let last = self.out.decls.len() - 1;
         &mut self.out.decls[last]
@@ -322,6 +328,10 @@ impl<'a> Reader<'a> {
     }
 
     pub fn add_import(&mut self, index: usize, module: &str, name: Option<&str>, place: &Place) {
+        if module.len() > MAX_MODULE {
+            return;
+        }
+
         let import = Import {
             module: module.to_owned(),
             name: name.map(str::to_owned),

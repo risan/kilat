@@ -940,7 +940,11 @@ fn find(needle: &[u8], text: &[u8]) -> Option<usize> {
 fn find_closing_tag(name: &[u8], text: &[u8]) -> Option<usize> {
     memchr_iter(b'<', text).find(|&at| {
         let rest = &text[at + 1..];
+        // `</scripture>` ends no script.
+        let ends = matches!(rest.get(name.len() + 1), None | Some(b'>' | b'/' | b' ' | b'\t'));
+
         rest.first() == Some(&b'/')
+            && ends
             && rest
                 .get(1..=name.len())
                 .is_some_and(|found| found.eq_ignore_ascii_case(name))

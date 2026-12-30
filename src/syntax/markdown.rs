@@ -8,6 +8,9 @@ use memchr::{memchr, memchr_iter};
 /// Only the first line of a file can open front matter.
 pub const FIRST_LINE: u8 = 1;
 
+/// The line before is plain text, so that `---` below it makes it a heading.
+const PARAGRAPH: u8 = 2;
+
 /// How long the address of a link may be, so that long lines stay fast.
 const MAX_ADDRESS: usize = 2000;
 
@@ -19,8 +22,14 @@ pub fn start_line(lx: &mut Lexer) {
     }
 
     let first = lx.top.flags & FIRST_LINE != 0;
-    lx.top.flags = 0;
+    let below_text = lx.top.flags & PARAGRAPH != 0;
     let line = lx.src.trim_ascii_end();
+    lx.top.flags = if is_paragraph(line) { PARAGRAPH } else { 0 };
+
+    if below_text && line.len() > 1 && line.iter().all(|byte| *byte == b'-') {
+        lx.to(lx.src.len(), Kind::Heading);
+        return;
+    }
 
     if first && matches!(line, b"---" | b"+++") {
         lx.to(lx.src.len(), Kind::Punctuation);
@@ -54,6 +63,22 @@ pub fn start_line(lx: &mut Lexer) {
     lx.spaces();
     lx.to(lx.src.len(), Kind::Attribute);
     open_fence(lx, mark, count, lang);
+}
+
+/// Whether the line is text that is not in a list, a quote, a table or a block of HTML.
+fn is_paragraph(line: &[u8]) -> bool {
+    let Some(&first) = line.first() else {
+        return false;
+    };
+    let gap = line.get(1).is_none_or(|byte| is_space(*byte));
+    let digits = line.iter().take_while(|byte| is_digit(**byte)).count();
+
+    let block = match first {
+        b'#' | b'>' | b'|' | b'<' | b'`' | b'~' => true,
+        b'-' | b'*' | b'+' => gap,
+        _ => digits > 0 && matches!(line.get(digits), Some(b'.' | b')')),
+    };
+    !block && !is_space(first) && !is_rule(line)
 }
 
 fn open_fence(lx: &mut Lexer, mark: u8, count: usize, lang: Lang) {

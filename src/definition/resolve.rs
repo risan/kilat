@@ -32,6 +32,20 @@ const WEB_EXTENSIONS: [&str; 11] = [
     "ts", "tsx", "d.ts", "js", "jsx", "vue", "mjs", "cjs", "mts", "cts", "json",
 ];
 
+/// Maps of big PHP projects have some megabytes.
+const MAX_CONFIG: u64 = 16 << 20;
+
+/// So many files may a chain of `extends` lead through.
+const MAX_CONFIGS: usize = 50;
+
+/// Adds a path that comes from the text of a project. An absolute path, a drive or a network share
+/// would replace the folder, and only to look for a file on a share already sends the name and
+/// the password hash of the user to that server.
+fn inside(folder: &Path, path: &str) -> Option<PathBuf> {
+    let safe = !path.starts_with(['/', '\\']) && !path.contains(':');
+    safe.then(|| folder.join(path))
+}
+
 /// Takes `.` and `..` out of a path without asking the disk.
 pub fn normalize(path: &Path) -> PathBuf {
     let mut result = PathBuf::new();
@@ -59,8 +73,15 @@ fn folders<'a>(root: Option<&'a Path>, file: &'a Path) -> impl Iterator<Item = &
         .take(30)
 }
 
+fn read_text(path: &Path) -> Option<String> {
+    let info = std::fs::metadata(path).ok()?;
+    (info.is_file() && info.len() <= MAX_CONFIG)
+        .then(|| std::fs::read_to_string(path).ok())
+        .flatten()
+}
+
 fn read_json(path: &Path) -> Option<Json> {
-    Json::parse(&std::fs::read_to_string(path).ok()?)
+    Json::parse(&read_text(path)?)
 }
 
 fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
@@ -106,29 +127,31 @@ pub fn web_module(root: Option<&Path>, file: &Path, module: &str) -> Option<Path
     let folder = file.parent()?;
 
     if module.starts_with('.') {
-        return web_file(&folder.join(module));
+        return web_file(&inside(folder, module)?);
     }
 
     if let Some(path) = module.strip_prefix('/') {
-        return [root?.join(path), root?.join("public").join(path)]
+        return [root?.to_owned(), root?.join("public")]
             .iter()
-            .find_map(|path| web_file(path));
+            .find_map(|folder| web_file(&inside(folder, path)?));
     }
 
     alias(root, file, module)
         .or_else(|| {
             let path = module.strip_prefix("@/").or_else(|| module.strip_prefix("~/"))?;
-            folders(root, file).find_map(|folder| web_file(&folder.join("src").join(path)))
+            folders(root, file).find_map(|folder| web_file(&inside(&folder.join("src"), path)?))
         })
         .or_else(|| package(root, file, module))
 }
 
 /// `paths` and `baseUrl` of the nearest tsconfig.json or jsconfig.json.
 fn alias(root: Option<&Path>, file: &Path, module: &str) -> Option<PathBuf> {
+    let mut seen = Vec::new();
+
     for folder in folders(root, file) {
         // Vite projects keep the paths in tsconfig.app.json.
         for name in ["tsconfig.json", "jsconfig.json", "tsconfig.app.json"] {
-            if let Some(found) = config_alias(&folder.join(name), module, 0) {
+            if let Some(found) = config_alias(folder.join(name), module, &mut seen) {
                 return Some(found);
             }
         }
@@ -137,14 +160,19 @@ fn alias(root: Option<&Path>, file: &Path, module: &str) -> Option<PathBuf> {
     None
 }
 
-fn config_alias(config: &Path, module: &str, depth: usize) -> Option<PathBuf> {
-    let json = read_json(config)?;
+fn config_alias(config: PathBuf, module: &str, seen: &mut Vec<PathBuf>) -> Option<PathBuf> {
+    if seen.len() >= MAX_CONFIGS || seen.contains(&config) {
+        return None;
+    }
+
+    let json = read_json(&config)?;
+    seen.push(config.clone());
     let folder = config.parent()?;
     let options = json.get("compilerOptions");
     let base = options
         .and_then(|options| options.get("baseUrl"))
         .and_then(Json::as_str);
-    let base_folder = folder.join(base.unwrap_or("."));
+    let base_folder = inside(folder, base.unwrap_or("."))?;
 
     for (pattern, targets) in options
         .and_then(|options| options.get("paths"))
@@ -164,7 +192,7 @@ fn config_alias(config: &Path, module: &str, depth: usize) -> Option<PathBuf> {
             let found = targets
                 .strings()
                 .iter()
-                .find_map(|target| web_file(&base_folder.join(target.replacen('*', middle, 1))));
+                .find_map(|target| web_file(&inside(&base_folder, &target.replacen('*', middle, 1))?));
 
             if found.is_some() {
                 return found;
@@ -173,7 +201,7 @@ fn config_alias(config: &Path, module: &str, depth: usize) -> Option<PathBuf> {
     }
 
     if base.is_some()
-        && let Some(found) = web_file(&base_folder.join(module))
+        && let Some(found) = inside(&base_folder, module).and_then(|path| web_file(&path))
     {
         return Some(found);
     }
@@ -182,15 +210,15 @@ fn config_alias(config: &Path, module: &str, depth: usize) -> Option<PathBuf> {
 
     parents
         .into_iter()
-        .filter(|parent| parent.starts_with('.') && depth < 5)
+        .filter(|parent| parent.starts_with('.'))
         .find_map(|parent| {
-            let path = folder.join(parent);
+            let path = normalize(&inside(folder, parent)?);
             let path = if path.extension().is_some() {
                 path
             } else {
                 with_suffix(&path, ".json")
             };
-            config_alias(&path, module, depth + 1)
+            config_alias(path, module, seen)
         })
 }
 
@@ -213,7 +241,7 @@ pub fn package_folder(root: Option<&Path>, file: &Path, module: &str) -> Option<
     }
 
     folders(root, file)
-        .map(|folder| folder.join("node_modules").join(name))
+        .filter_map(|folder| inside(&folder.join("node_modules"), name))
         .find(|folder| folder.is_dir())
 }
 
@@ -229,8 +257,8 @@ fn package(root: Option<&Path>, file: &Path, module: &str) -> Option<PathBuf> {
             let entry = read_json(&folder.join("package.json"))
                 .and_then(|json| export_entry(json.get("exports")?.get(&format!("./{inner}"))?, 0));
             entry
-                .and_then(|entry| types_file(&folder.join(entry)))
-                .or_else(|| types_file(&folder.join(inner)))
+                .and_then(|entry| types_file(&inside(folder, &entry)?))
+                .or_else(|| types_file(&inside(folder, inner)?))
         });
     }
 
@@ -279,7 +307,7 @@ fn package_entry(folder: &Path) -> Option<PathBuf> {
     ]
     .into_iter()
     .flatten()
-    .find_map(|entry| types_file(&folder.join(entry)))
+    .find_map(|entry| types_file(&inside(folder, &entry)?))
 }
 
 /// The best target in the conditions of an `exports` entry: types before code.
@@ -318,7 +346,7 @@ pub fn php_class(root: Option<&Path>, file: &Path, class: &str) -> Option<PathBu
                         paths
                             .strings()
                             .into_iter()
-                            .map(|path| (prefix.clone(), folder.join(path))),
+                            .filter_map(|path| Some((prefix.clone(), inside(folder, path)?))),
                     );
                 }
             }
@@ -333,7 +361,7 @@ fn psr4(rules: &mut [(String, PathBuf)], class: &str) -> Option<PathBuf> {
 
     rules.iter().find_map(|(prefix, folder)| {
         let rest = class.strip_prefix(prefix.as_str())?;
-        let path = normalize(&folder.join(format!("{}.php", rest.replace('\\', "/"))));
+        let path = normalize(&inside(folder, &format!("{}.php", rest.replace('\\', "/")))?);
         path.is_file().then_some(path)
     })
 }
@@ -357,7 +385,7 @@ fn installed_class(folder: &Path, class: &str) -> Option<PathBuf> {
     };
 
     let mut rules = Vec::new();
-    let map = std::fs::read_to_string(vendor.join("composer/autoload_psr4.php")).unwrap_or_default();
+    let map = read_text(&vendor.join("composer/autoload_psr4.php")).unwrap_or_default();
 
     for line in map.lines() {
         let Some((prefix, paths)) = line.split_once("=>") else {
@@ -372,7 +400,8 @@ fn installed_class(folder: &Path, class: &str) -> Option<PathBuf> {
         };
 
         for path in quoted(paths) {
-            rules.push((prefix.clone(), base(line).join(path.trim_start_matches('/'))));
+            rules
+                .extend(inside(&base(line), path.trim_start_matches('/')).map(|path| (prefix.clone(), path)));
         }
     }
 
@@ -380,11 +409,11 @@ fn installed_class(folder: &Path, class: &str) -> Option<PathBuf> {
         return Some(path);
     }
 
-    let map = std::fs::read_to_string(vendor.join("composer/autoload_classmap.php")).ok()?;
+    let map = read_text(&vendor.join("composer/autoload_classmap.php"))?;
     let key = format!("'{}' =>", class.replace('\\', "\\\\"));
     let line = map.lines().find(|line| line.trim_start().starts_with(&key))?;
     let path = quoted(line).pop()?;
-    let path = base(line).join(path.trim_start_matches('/'));
+    let path = inside(&base(line), path.trim_start_matches('/'))?;
     path.is_file().then_some(path)
 }
 
@@ -437,7 +466,7 @@ pub fn site_packages(folder: &Path) -> Option<PathBuf> {
 /// The folder of a Go package in the module of this file.
 pub fn go_package(root: Option<&Path>, file: &Path, module: &str) -> Option<PathBuf> {
     folders(root, file).find_map(|folder| {
-        let text = std::fs::read_to_string(folder.join("go.mod")).ok()?;
+        let text = read_text(&folder.join("go.mod"))?;
         let name = text
             .lines()
             .find_map(|line| line.trim().strip_prefix("module "))?
@@ -449,7 +478,7 @@ pub fn go_package(root: Option<&Path>, file: &Path, module: &str) -> Option<Path
             return None;
         }
 
-        let path = folder.join(rest.trim_start_matches('/'));
+        let path = inside(folder, rest.trim_start_matches('/'))?;
         path.is_dir().then_some(path)
     })
 }
@@ -470,7 +499,7 @@ pub fn rust_path(root: Option<&Path>, file: &Path, path: &str) -> Option<(PathBu
     let mut rest = rest;
 
     let mut current = match *first {
-        "crate" => entry(&source)?,
+        "crate" => rust_root(&source, file)?,
         "self" => file.to_owned(),
         "super" => {
             let mut current = rust_parent(file)?;
@@ -507,9 +536,64 @@ pub fn rust_path(root: Option<&Path>, file: &Path, path: &str) -> Option<(PathBu
     Some((current, rest.iter().map(|part| (*part).to_owned()).collect()))
 }
 
+/// The file that `crate` means: a package may have a library and several programs.
+fn rust_root(source: &Path, file: &Path) -> Option<PathBuf> {
+    if is_rust_program(file) {
+        return Some(file.to_owned());
+    }
+
+    // `src/bin/tool/main.rs` and `tests/suite/main.rs`
+    let package = source.parent()?;
+    let folders = file.ancestors().skip(1);
+    let own = folders
+        .take_while(|folder| *folder != source && *folder != package)
+        .map(|folder| folder.join("main.rs"))
+        .find(|path| path.is_file());
+
+    if own.is_some() {
+        return own;
+    }
+
+    let [library, program] = ["lib.rs", "main.rs"].map(|name| source.join(name));
+
+    if !library.is_file() || !program.is_file() {
+        return [library, program].into_iter().find(|path| path.is_file());
+    }
+
+    if file == library || file == program {
+        return Some(file.to_owned());
+    }
+
+    // The one that has the module with this file.
+    let top = file.strip_prefix(source).ok()?.components().next()?;
+    let module = format!("mod {};", Path::new(&top).file_stem()?.to_str()?);
+    let has_module = |path: &Path| read_text(path).is_some_and(|text| text.contains(&module));
+    let use_program = has_module(&program) && !has_module(&library);
+    Some(if use_program { program } else { library })
+}
+
+/// Whether the file is a program or a test of its own: `src/bin/tool.rs` or `tests/store.rs`.
+fn is_rust_program(file: &Path) -> bool {
+    let Some(folder) = file.parent() else {
+        return false;
+    };
+    let named = |name: &str| folder.file_name().is_some_and(|folder| folder == name);
+
+    let package = if folder.ends_with("src/bin") {
+        folder.ancestors().nth(2)
+    } else if named("tests") || named("examples") || named("benches") {
+        folder.parent()
+    } else {
+        None
+    };
+    package.is_some_and(|package| package.join("Cargo.toml").is_file())
+}
+
+/// Whether the modules of this file are next to it, not in a folder with its name.
 fn is_rust_entry(file: &Path) -> bool {
     file.file_name()
         .is_some_and(|name| name == "mod.rs" || name == "lib.rs" || name == "main.rs")
+        || is_rust_program(file)
 }
 
 /// The file of `mod name;` in this file.
@@ -530,25 +614,28 @@ fn rust_child(file: &Path, name: &str) -> Option<PathBuf> {
 
 /// The file that says `mod` for this one.
 fn rust_parent(file: &Path) -> Option<PathBuf> {
+    if is_rust_program(file) {
+        return None;
+    }
+
     let folder = file.parent()?;
     let folder = if is_rust_entry(file) {
         folder.parent()?
     } else {
         folder
     };
-    let beside = folder.with_extension("rs");
+    let is_file = |path: &PathBuf| path.is_file();
 
-    ["mod.rs", "lib.rs", "main.rs"]
-        .iter()
-        .map(|name| folder.join(name))
-        .chain([beside])
-        .find(|path| path.is_file())
+    Some(folder.join("mod.rs"))
+        .filter(is_file)
+        .or_else(|| rust_root(folder, file))
+        .or_else(|| Some(folder.with_extension("rs")).filter(is_file))
 }
 
 /// The `src` folder of a crate with this name: the own one, or one near in the workspace.
 fn rust_crate(root: &Path, own: &Path, name: &str) -> Option<PathBuf> {
     let named = |folder: &Path| {
-        let text = std::fs::read_to_string(folder.join("Cargo.toml")).ok()?;
+        let text = read_text(&folder.join("Cargo.toml"))?;
         let line = text
             .lines()
             .filter(|line| line.trim_start().starts_with("name"))
@@ -592,8 +679,8 @@ pub fn linked_file(root: Option<&Path>, file: &Path, lang: Lang, link: &str) -> 
     let folder = file.parent()?;
     let is_file = |path: PathBuf| Some(normalize(&path)).filter(|path| path.is_file());
 
-    let near = is_file(folder.join(path.trim_start_matches('/')))
-        .or_else(|| is_file(root?.join(path.trim_start_matches('/'))));
+    let below = |folder: &Path| is_file(inside(folder, path.trim_start_matches('/'))?);
+    let near = below(folder).or_else(|| below(root?));
 
     if near.is_some() {
         return near;
@@ -603,7 +690,7 @@ pub fn linked_file(root: Option<&Path>, file: &Path, lang: Lang, link: &str) -> 
         // Bare names in strings are only modules when they look like a path or a package.
         Family::Web => web_module(root, file, link),
         Family::Css => {
-            let path = folder.join(path.trim_start_matches("~"));
+            let path = inside(folder, path.trim_start_matches('~'))?;
             let name = path.file_name()?.to_str()?.to_owned();
 
             ["scss", "css", "less"].iter().find_map(|ext| {
@@ -641,4 +728,30 @@ pub fn go_files(folder: &Path) -> Vec<PathBuf> {
         .collect();
     files.sort();
     files
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `Path` knows the forms of Windows only on Windows, so this does not ask it.
+    #[test]
+    fn a_project_cannot_name_a_drive_or_a_share() {
+        let folder = Path::new("project");
+
+        for path in [
+            "/etc/x",
+            "//server/share",
+            r"\\server\share",
+            r"\x",
+            r"\\?\C:\x",
+            "C:/x",
+            "c:x",
+            "./C:/x",
+        ] {
+            assert_eq!(inside(folder, path), None, "{path}");
+        }
+
+        assert_eq!(inside(folder, "../shared/x"), Some(folder.join("../shared/x")));
+    }
 }

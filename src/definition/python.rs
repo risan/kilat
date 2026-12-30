@@ -278,8 +278,7 @@ fn modules(reader: &mut Reader, keyword: usize, place: &Place) {
         } else {
             // `import a.b` binds `a`, but the way to `b` is what a reader wants.
             for at in (index..after).step_by(2) {
-                let part = reader.text[reader.span(index, at)].to_owned();
-                reader.add_import(at, &part, None, place);
+                reader.add_import(at, &reader.text[reader.span(index, at)], None, place);
             }
 
             index = after + 1;
@@ -312,11 +311,10 @@ fn names_from(reader: &mut Reader, keyword: usize, place: &Place) {
 
     for at in keyword + 1..after {
         if reader.is_name(at) {
-            let part = reader.text[reader.span(keyword + 1, at)].to_owned();
             // Not a name of this file, but the cursor may be on it.
             reader.add_import(
                 at,
-                &part,
+                &reader.text[reader.span(keyword + 1, at)],
                 None,
                 &Place {
                     scope: reader.range(at),
@@ -368,6 +366,16 @@ fn attribute(reader: &mut Reader, index: usize, place: &Place) {
 
 /// `name = ...`, `name: Type = ...` and `a, b = ...`
 fn assignment(reader: &mut Reader, start: usize, place: &Place, class: bool) {
+    let mut start = Some(start);
+
+    // `a = b = 1`
+    while let Some(target) = start {
+        start = assignment_target(reader, target, place, class);
+    }
+}
+
+/// Adds the names before one `=`. Returns where the next target starts, if there is one.
+fn assignment_target(reader: &mut Reader, start: usize, place: &Place, class: bool) -> Option<usize> {
     let line = reader.line(start);
     let annotated = reader.is(start + 1, b':') && reader.is_name(start) && !reader.is(start + 2, b'=');
     let equals = (start..reader.len().min(start + 60))
@@ -379,7 +387,7 @@ fn assignment(reader: &mut Reader, start: usize, place: &Place, class: bool) {
     let end = match equals {
         Some(at) if !reader.is(at + 1, b'=') && (at == start + 1 || reader.sign(at - 1) == 0) => at,
         _ if annotated => start + 1,
-        _ => return,
+        _ => return None,
     };
 
     for index in start..end {
@@ -401,8 +409,6 @@ fn assignment(reader: &mut Reader, start: usize, place: &Place, class: bool) {
         }
     }
 
-    // `a = b = 1`
-    if equals.is_some() && reader.is(end + 2, b'=') && !reader.is(end + 3, b'=') {
-        assignment(reader, end + 1, place, class);
-    }
+    let chained = equals.is_some() && reader.is(end + 2, b'=') && !reader.is(end + 3, b'=');
+    chained.then_some(end + 1)
 }

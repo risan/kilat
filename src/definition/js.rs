@@ -1,7 +1,7 @@
 //! JavaScript and TypeScript.
 
 use super::DefKind;
-use super::parsed::{Export, Place, Reader};
+use super::parsed::{Export, MAX_MODULE, Place, Reader};
 use crate::syntax::Kind;
 use std::collections::HashMap;
 
@@ -120,6 +120,7 @@ impl Parser<'_, '_> {
         }
 
         let keyword = self.reader.kind(index) == Some(Kind::Keyword);
+        let first = self.reader.out.decls.len();
 
         match self.reader.word(index) {
             "import" if keyword => self.import(index),
@@ -139,6 +140,43 @@ impl Parser<'_, '_> {
             }
             _ if self.reader.is_name(index) => self.name(index),
             _ => {}
+        }
+
+        if keyword && self.reader.out.decls.len() > first && self.is_exported(index) {
+            for decl in &mut self.reader.out.decls[first..] {
+                decl.exported = !decl.local;
+            }
+        }
+    }
+
+    /// Whether `export` stands before the keyword of a declaration.
+    fn is_exported(&self, keyword: usize) -> bool {
+        let mut words = (keyword.saturating_sub(5)..keyword)
+            .rev()
+            .map(|at| self.reader.word(at));
+        let modifier = |word: &str| matches!(word, "default" | "declare" | "abstract" | "async" | "const");
+        words.find(|word| !modifier(word)) == Some("export")
+    }
+
+    /// Whether a function or a class is a value: only the code inside knows its name then.
+    fn is_expression(&self, keyword: usize) -> bool {
+        let Some(before) = keyword.checked_sub(1) else {
+            return false;
+        };
+        let before = before.saturating_sub(usize::from(self.reader.word(before) == "async"));
+
+        match self.reader.sign(before) {
+            b'=' | b'(' | b',' | b':' | b'?' | b'!' | b'&' | b'|' | b'[' => true,
+            b'>' => before > 0 && self.reader.is(before - 1, b'='),
+            0 => {
+                // `(): void` may end the line above when there are no semicolons.
+                self.reader.line(before) == self.reader.line(keyword)
+                    && matches!(
+                        self.reader.word(before),
+                        "return" | "new" | "typeof" | "void" | "yield" | "await"
+                    )
+            }
+            _ => false,
         }
     }
 
@@ -451,12 +489,15 @@ impl Parser<'_, '_> {
         let start = name + usize::from(named);
         let place = self.place();
 
-        if named {
-            // The name of a function expression is only known inside of it.
-            let expression = index > 0 && matches!(self.reader.sign(index - 1), b'=' | b'(' | b',' | b':');
-            let mut own = place.clone();
-            own.local |= expression;
+        if named && self.is_expression(index) {
+            let close = self.reader.close(self.reader.skip_generics(start));
+            let end = self
+                .find_body(close + 1)
+                .map_or(close, |body| self.reader.close(body));
+            let own = place.function(self.reader.span(name, end));
             self.reader.add(name, DefKind::Function, &own);
+        } else if named {
+            self.reader.add(name, DefKind::Function, &place);
         }
 
         if self.reader.is(self.reader.skip_generics(start), b'(') {
@@ -774,7 +815,8 @@ impl Parser<'_, '_> {
         let close = self.reader.close(open);
         let module = (self.reader.word(close + 1) == "from")
             .then(|| self.reader.string(close + 2))
-            .flatten();
+            .flatten()
+            .filter(|module| module.len() <= MAX_MODULE);
         let mut index = open + 1;
 
         while index < close {
@@ -809,7 +851,9 @@ impl Parser<'_, '_> {
         let named = self.reader.is_name(name);
         let place = self.place();
 
-        if named {
+        let expression = named && self.is_expression(keyword);
+
+        if named && !expression {
             self.reader.add(name, DefKind::Type, &place);
         }
 
@@ -820,6 +864,11 @@ impl Parser<'_, '_> {
                 b'{' => {
                     let inner = place.function(self.reader.span(name, self.reader.close(index)));
                     self.reader.add_type_parameters(name + 1, &inner);
+
+                    if expression {
+                        self.reader.add(name, DefKind::Type, &inner);
+                    }
+
                     self.plan_body(index, named.then_some(name), context);
                     return;
                 }

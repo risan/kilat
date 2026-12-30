@@ -1,9 +1,11 @@
 //! One file with its tokens and its definitions.
 
-use super::parsed::{Decl, Parsed, Reader};
+use super::parsed::{Decl, Parsed, Place, Reader};
 use super::tokens::{self, Token};
 use super::{DefKind, Location, css, go, js, php, python, rust};
+use crate::buffer::decode;
 use crate::syntax::{Kind, Lang};
+use std::io::Read;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
@@ -50,23 +52,14 @@ impl Source {
 
     /// Reads a file from the disk, unless it is too big or not text.
     pub fn load(path: &Path) -> Option<Self> {
-        if std::fs::metadata(path).ok()?.len() > MAX_FILE {
-            return None;
-        }
-
-        let bytes = std::fs::read(path).ok()?;
-        Self::from_bytes(path, bytes)
+        // Decoded like in the editor, so that the columns are the same.
+        let (text, _, _) = decode(&read(path)?)?;
+        Some(Self::from_text(path, text))
     }
 
-    pub fn from_bytes(path: &Path, bytes: Vec<u8>) -> Option<Self> {
-        if bytes.iter().take(8000).any(|byte| *byte == 0) {
-            return None;
-        }
-
-        let text =
-            String::from_utf8(bytes).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
+    pub fn from_text(path: &Path, text: String) -> Self {
         let lang = Lang::detect(path, text.lines().next().unwrap_or_default());
-        Some(Self::new(path, lang, text))
+        Self::new(path, lang, text)
     }
 
     pub fn slice(&self, range: &Range<usize>) -> &str {
@@ -102,7 +95,7 @@ impl Source {
         self.parsed
             .decls
             .iter()
-            .filter(|decl| !decl.member && decl.scope.start <= offset && offset <= decl.scope.end)
+            .filter(|decl| !decl.member && decl.scope.contains(&offset))
             .filter(|decl| self.is_named(decl, name))
             .min_by_key(|decl| {
                 // In the same scope the last one before the cursor, for languages with shadowing.
@@ -117,7 +110,9 @@ impl Source {
         self.parsed
             .decls
             .iter()
-            .find(|decl| !decl.local && !decl.member && self.is_named(decl, name))
+            .filter(|decl| !decl.local && !decl.member && self.is_named(decl, name))
+            // A private name may stand before the one with `export`.
+            .min_by_key(|decl| !decl.exported)
     }
 
     pub fn members<'a>(&'a self, name: &'a str, owner: Option<&'a str>) -> impl Iterator<Item = &'a Decl> {
@@ -131,7 +126,7 @@ impl Source {
     /// The name of the innermost type around `offset`.
     pub fn enclosing_type(&self, offset: usize) -> Option<&str> {
         let bodies = self.parsed.bodies.iter();
-        let around = bodies.filter(|(_, body)| body.start <= offset && offset <= body.end);
+        let around = bodies.filter(|(_, body)| body.contains(&offset));
         around
             .min_by_key(|(_, body)| body.len())
             .map(|(name, _)| self.slice(name))
@@ -238,6 +233,20 @@ impl Source {
     }
 }
 
+/// Reads at most `MAX_FILE` bytes: a file may grow, and not every list of files has their sizes.
+pub fn read(path: &Path) -> Option<Vec<u8>> {
+    let file = std::fs::File::open(path).ok()?;
+    let info = file.metadata().ok()?;
+
+    if !info.is_file() || info.len() > MAX_FILE {
+        return None;
+    }
+
+    let mut bytes = Vec::with_capacity(info.len() as usize + 1);
+    file.take(MAX_FILE).read_to_end(&mut bytes).ok()?;
+    Some(bytes)
+}
+
 /// `example.com/app/db` and `example.com/db/v2` are both `db`.
 fn package_name(path: &str) -> &str {
     let mut parts = path.rsplit('/');
@@ -291,10 +300,12 @@ fn elements(text: &str, tokens: &[Token]) -> (Vec<Token>, Vec<Token>) {
         let opens = token.kind == Kind::Tag && text[..token.start as usize].ends_with('<');
         index += 1;
 
-        let target = match name {
-            "script" if opens => &mut scripts,
-            "style" if opens => &mut styles,
-            _ => continue,
+        let target = if opens && name.eq_ignore_ascii_case("script") {
+            &mut scripts
+        } else if opens && name.eq_ignore_ascii_case("style") {
+            &mut styles
+        } else {
+            continue;
         };
         let sign = |index: usize, sign: &str| {
             let token = tokens[index];
@@ -310,7 +321,8 @@ fn elements(text: &str, tokens: &[Token]) -> (Vec<Token>, Vec<Token>) {
         while index < tokens.len() {
             let closes = sign(index, "</")
                 && tokens.get(index + 2).is_some_and(|token| {
-                    token.kind == Kind::Tag && text[token.start as usize..].starts_with(name)
+                    let closing = &text[token.start as usize..token.end as usize];
+                    token.kind == Kind::Tag && closing.eq_ignore_ascii_case(name)
                 });
 
             if closes {
@@ -325,31 +337,90 @@ fn elements(text: &str, tokens: &[Token]) -> (Vec<Token>, Vec<Token>) {
     (scripts, styles)
 }
 
+/// Elements without a closing tag.
+const VOID: [&str; 13] = [
+    "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track", "wbr",
+];
+
 /// The names that `v-for="(item, index) in items"` and `#item="{ row }"` bring into a template.
+/// They live in the element with the attribute.
 fn template_names(reader: &mut Reader) {
     let whole = reader.whole_file();
+    // The name of each open element, and the declarations in its tag.
+    let mut open: Vec<(usize, Range<usize>)> = Vec::new();
 
-    for start in 0..reader.len() {
-        let word = reader.word(start);
-        let attribute = reader.kind(start) == Some(Kind::Attribute);
-        let directive = attribute && (word == "v-for" || word.starts_with('#') || word.starts_with("v-slot"));
-
-        if !directive || !reader.is(start + 1, b'=') {
+    for index in 0..reader.len() {
+        if !reader.is(index, b'<') {
             continue;
         }
 
-        let place = whole.function(reader.range(start).start..reader.text.len());
+        if reader.is(index + 1, b'/') && reader.kind(index + 2) == Some(Kind::Tag) {
+            let name = reader.word(index + 2);
+            let partner = open.iter().rev().take(200).position(|(tag, _)| {
+                // Case does not count in HTML.
+                reader.word(*tag).eq_ignore_ascii_case(name)
+            });
 
-        for index in start + 3..reader.len().min(start + 40) {
-            if matches!(reader.sign(index), b'"' | b'\'') || reader.kind(index) == Some(Kind::Keyword) {
-                break;
+            if let Some(steps) = partner {
+                for (_, decls) in open.drain(open.len() - 1 - steps..) {
+                    end_scopes(reader, decls, reader.range(index + 2).end);
+                }
             }
+        } else if reader.kind(index + 1) == Some(Kind::Tag) {
+            let place = whole.function(reader.range(index).start..reader.text.len());
+            let first = reader.out.decls.len();
+            let end = read_tag(reader, index + 2, &place);
+            let decls = first..reader.out.decls.len();
+            let name = reader.word(index + 1);
 
-            if reader.kind(index) == Some(Kind::Variable) {
-                reader.add(index, DefKind::Variable, &place);
+            if reader.is(end - 1, b'/') || VOID.iter().any(|void| name.eq_ignore_ascii_case(void)) {
+                end_scopes(reader, decls, reader.range(end).end);
+            } else {
+                open.push((index + 1, decls));
             }
         }
     }
+}
+
+fn end_scopes(reader: &mut Reader, decls: Range<usize>, end: usize) {
+    for decl in &mut reader.out.decls[decls] {
+        decl.scope.end = end;
+    }
+}
+
+/// Adds the names in the attributes from `start`. Returns the index of the `>`.
+fn read_tag(reader: &mut Reader, start: usize, place: &Place) -> usize {
+    let mut index = start;
+
+    while index < reader.len() && !reader.is(index, b'>') && !reader.is(index, b'<') {
+        let word = reader.word(index);
+        let attribute = reader.kind(index) == Some(Kind::Attribute);
+        let directive = attribute && (word == "v-for" || word.starts_with('#') || word.starts_with("v-slot"));
+        index += 1;
+
+        // Only code has its quotes on their own; other values are one string.
+        if !reader.is(index, b'=') || !matches!(reader.sign(index + 1), b'"' | b'\'') {
+            continue;
+        }
+
+        let quote = reader.sign(index + 1);
+        let mut names = directive;
+        index += 2;
+
+        while index < reader.len() && !reader.is(index, quote) {
+            names &= reader.kind(index) != Some(Kind::Keyword);
+
+            if names && reader.kind(index) == Some(Kind::Variable) {
+                reader.add(index, DefKind::Variable, place);
+            }
+
+            index += 1;
+        }
+
+        index += 1;
+    }
+
+    index
 }
 
 fn headings(reader: &mut Reader) {
@@ -362,7 +433,7 @@ fn headings(reader: &mut Reader) {
 
         let range = reader.range(index);
         let word = reader.word(index);
-        let underline = word.trim_end().bytes().all(|byte| byte == b'=');
+        let underline = word.trim_end().bytes().all(|byte| matches!(byte, b'=' | b'-'));
 
         // The name of an underlined heading is the line above.
         let (line, line_start, text) = if underline {
@@ -384,5 +455,38 @@ fn headings(reader: &mut Reader) {
         let decl = reader.add(index, DefKind::Heading, &place);
         decl.name = start..start + name.len();
         decl.line = line;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn long_module_paths_are_not_copied_for_each_name() {
+        let path = "a.".repeat(5000);
+        let names = "b, ".repeat(5000);
+        let cases = [
+            (Lang::Python, format!("import {path}b")),
+            (Lang::Python, format!("from {path}b import {names}c")),
+            (Lang::TypeScript, format!("export {{ {names} }} from \"{path}\"")),
+            (Lang::Rust, format!("use {}{{{names}}};", path.replace('.', "::"))),
+        ];
+
+        for (lang, text) in cases {
+            let source = Source::new(Path::new(""), lang, text);
+            let imports = source.parsed.decls.iter().filter_map(|decl| decl.import.as_ref());
+            let exports = source
+                .parsed
+                .exports
+                .iter()
+                .filter_map(|export| export.module.as_ref());
+            let copied: usize = imports
+                .map(|import| &import.module)
+                .chain(exports)
+                .map(String::len)
+                .sum();
+            assert!(copied < 1 << 20, "{lang:?} copied {copied} bytes");
+        }
     }
 }

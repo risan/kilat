@@ -570,6 +570,15 @@ fn html_with_scripts_and_styles() {
 }
 
 #[test]
+fn only_the_whole_closing_tag_ends_a_script() {
+    check(
+        Lang::Html,
+        "<script>\nlet a = \"</scripture>\"; let b;\n</script\n><b>",
+        &[("let", Keyword), ("let", Keyword), ("script", Tag), ("b", Tag)],
+    );
+}
+
+#[test]
 fn vue_files() {
     check(
         Lang::Vue,
@@ -697,6 +706,15 @@ fn markdown_blocks_and_text() {
             ("# c", Heading),
             ("---", Punctuation),
         ],
+    );
+}
+
+#[test]
+fn markdown_headings_with_a_line_below() {
+    check(
+        Lang::Markdown,
+        "Title\n---\n\n---\n- item\n---\n",
+        &[("---", Heading), ("---", Punctuation), ("---", Punctuation)],
     );
 }
 
