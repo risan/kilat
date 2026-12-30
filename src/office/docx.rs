@@ -839,7 +839,7 @@ fn complete_columns(table: &mut Table, node: Node, text_width: f32) {
     }
 }
 
-fn has_borders(borders: Node) -> bool {
+pub fn has_borders(borders: Node) -> bool {
     borders
         .children()
         .any(|edge| !matches!(edge.val(), None | Some("nil" | "none")))
