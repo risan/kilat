@@ -134,6 +134,9 @@ scripts/ui-test.sh         # from WSL: keys and clicks in the real program, with
 The folder `site/public` is the homepage, without a build step. Each push to `main` that changes `site/`
 publishes it to Cloudflare. `python3 -m http.server -d site/public` shows it on your own machine.
 
+[PagePatrol](https://github.com/risan/pagepatrol), the site owner's own server, counts the visits and the clicks on
+"Download", without cookies. It does nothing on your own machine. Kilat itself sends it nothing.
+
 The firefly, the icon and the other 3D pictures are drawn by the code in `art`. To change them, you need
 Node 20.11, and Python 3.9 with Pillow 8.2, or newer ones:
 
